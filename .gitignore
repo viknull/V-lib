@@ -1,0 +1,90 @@
+# dependencies
+/node_modules
+/.pnp
+.pnp.js
+.pnpm-store/
+
+# testing
+/coverage
+
+# next.js
+/.next/
+/out/
+
+# production
+/build
+
+# misc
+.DS_Store
+*.pem
+*.log
+Thumbs.db
+
+# debug
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# local env files
+.env*.local
+.env
+.env*.example
+
+# vercel
+.vercel
+
+# typescript
+*.tsbuildinfo
+next-env.d.ts
+
+# sqlite
+*.db
+*.db-shm
+*.db-wal
+*.db-journal
+
+# data and ext folders (fully excluded)
+data/
+ext/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.Python
+pip-log.txt
+pip-delete-this-directory.txt
+
+# AI assistants local config
+.claude/
+.qwen/
+
+# Build artifacts
+*.orig
+
+# djvujs library debug/stend
+djvujs/library/debug/
+djvujs/library/stend/
+
+# djvujs library other exclusions
+djvujs/library/app/
+djvujs/library/demo/
+djvujs/library/tests/
+djvujs/library/new/
+djvujs/library/orig/
+
+# pdfjs (excluded, use CDN or separate download)
+public/pdfjs/
+foliate-js/vendor/pdfjs/

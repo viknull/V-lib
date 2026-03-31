@@ -1,0 +1,577 @@
+'use client';
+
+import { useEffect, useRef, useState, useCallback } from 'react';
+import { useRouter } from 'next/navigation';
+import { Book, BookSection } from '@/types';
+import ProgressTracker, { useProgressTracker } from '@/components/ProgressTracker';
+import TOCSidebar from '@/components/TOCSidebar';
+import SettingsDialog from '@/components/reader/SettingsDialog';
+import DebugPanel from '@/components/DebugPanel';
+import { useReaderSettings } from '@/hooks/useReaderSettings';
+import { MdList, MdHome, MdArrowBack, MdArrowForward, MdSettings, MdSkipNext } from 'react-icons/md';
+
+interface FoliateViewerProps {
+  book: Book;
+  onProgress?: (progress: { cfi: string; fraction: number; sectionId: number }) => void;
+  onLoad?: () => void;
+}
+
+// Flatten nested TOC items into flat array with level info
+function flattenTOC(items: any[], bookId: number, level = 0): BookSection[] {
+  const result: BookSection[] = [];
+  let idx = 0;
+  function traverse(items: any[], level: number) {
+    for (const item of items) {
+      result.push({
+        id: idx,
+        bookId,
+        index: idx,
+        title: item.label || `Глава ${idx + 1}`,
+        href: item.href || '',
+        isLinear: true,
+        level,
+      });
+      idx++;
+      if (item.subitems?.length) {
+        traverse(item.subitems, level + 1);
+      }
+    }
+  }
+  traverse(items, level);
+  return result;
+}
+
+export default function FoliateViewer({ book, onProgress, onLoad }: FoliateViewerProps) {
+  const router = useRouter();
+  const containerRef = useRef<HTMLDivElement>(null);
+  const viewRef = useRef<any>(null);
+
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [currentSectionIndex, setCurrentSectionIndex] = useState(0);
+  const [currentTocHref, setCurrentTocHref] = useState('');
+  const [currentTocLabel, setCurrentTocLabel] = useState('');
+  const [tocOpen, setTocOpen] = useState(false);
+  const [sections, setSections] = useState<BookSection[]>([]);
+  const [fraction, setFraction] = useState(0);
+  const [locationCfi, setLocationCfi] = useState<string>('');
+  const [atScrollEnd, setAtScrollEnd] = useState(false);
+  const totalSectionsRef = useRef(0);
+
+  // Settings hook WITH viewRef so it can apply settings to the reader
+  const {
+    viewSettings,
+    updateSetting,
+    applyAllSettings,
+    isSettingsDialogOpen,
+    openSettingsDialog,
+    closeSettingsDialog,
+  } = useReaderSettings(undefined, viewRef);
+
+  // Load saved progress
+  const { progress: savedProgress, loading: progressLoading } = useProgressTracker(book.id!);
+
+  // Keep refs so initViewer can read latest values without being in its dep array
+  const savedProgressRef = useRef<typeof savedProgress>(null);
+  const progressLoadedRef = useRef(false);
+  useEffect(() => {
+    savedProgressRef.current = savedProgress;
+    if (!progressLoading) progressLoadedRef.current = true;
+  }, [savedProgress, progressLoading]);
+
+  useEffect(() => {
+    let mounted = true;
+
+    const initViewer = async () => {
+      if (!containerRef.current || !book) return;
+
+      try {
+        // @ts-ignore - foliate-js не имеет типов
+        const { View } = await import('foliate-js/view.js');
+        if (!mounted) return;
+
+        // Fetch file before touching the DOM — so StrictMode cleanup can abort early
+        const response = await fetch(`/api/books/${book.id}/file`);
+        if (!response.ok) throw new Error('Failed to load book file');
+        if (!mounted) return;
+
+        const blob = await response.blob();
+        if (!mounted) return;
+
+        // Wait for progress API (usually instant, max 3s)
+        if (!progressLoadedRef.current) {
+          await new Promise<void>((resolve) => {
+            const deadline = Date.now() + 3000;
+            const poll = () => {
+              if (progressLoadedRef.current || !mounted || Date.now() >= deadline) resolve();
+              else setTimeout(poll, 30);
+            };
+            poll();
+          });
+        }
+        if (!mounted) return;
+
+        if (!customElements.get('foliate-view')) {
+          customElements.define('foliate-view', View);
+        }
+
+        // Create the view element only after all async work is done
+        const view = document.createElement('foliate-view') as any;
+        containerRef.current.innerHTML = '';
+        containerRef.current.appendChild(view);
+        viewRef.current = view;
+
+        setLoading(true);
+
+        // readyToShow: true once navigation to saved position is complete.
+        // Prevents showing content at position 0 before jumping to saved position.
+        let settingsApplied = false;
+        let readyToShow = false;
+
+        const tryShowContent = () => {
+          if (readyToShow && !settingsApplied) {
+            settingsApplied = true;
+            applyAllSettings();
+            setLoading(false);
+            onLoad?.();
+          }
+        };
+
+        // Forward keyboard events from iframe documents to the parent handler
+        view.addEventListener('load', (e: any) => {
+          const doc: Document = e.detail?.doc;
+          if (doc) doc.addEventListener('keydown', handleKeyDown);
+        });
+
+        // Attach listeners BEFORE view.open() so initial relocate is captured
+        view.addEventListener('relocate', (e: any) => {
+          const detail = e.detail;
+          setFraction(detail.fraction ?? 0);
+          setLocationCfi(detail.cfi || '');
+
+          const sectionTotal = detail.section?.total ?? totalSectionsRef.current;
+          if (sectionTotal > 0) totalSectionsRef.current = sectionTotal;
+
+          if (detail.section?.current !== undefined) {
+            setCurrentSectionIndex(detail.section.current);
+          }
+
+          if (detail.tocItem) {
+            setCurrentTocHref(detail.tocItem.href || '');
+            setCurrentTocLabel(detail.tocItem.label || '');
+          }
+
+          if (onProgress && detail.cfi) {
+            onProgress({
+              cfi: detail.cfi,
+              fraction: detail.fraction || 0,
+              sectionId: detail.section?.current ?? 0,
+            });
+          }
+
+          tryShowContent();
+        });
+
+        view.addEventListener('error', (e: any) => {
+          console.error('[FoliateViewer] Error:', e);
+          if (mounted) {
+            setError(e.detail?.message || 'Failed to load book');
+            setLoading(false);
+          }
+        });
+
+        const file = new File([blob], `${book.id}.${(book.primaryFormat || 'epub').toLowerCase()}`, {
+          type: getMimeType(book.primaryFormat || 'EPUB'),
+        });
+
+        await view.open(file);
+        if (!mounted) return;
+
+        // Restore saved progress (or navigate to start to trigger initial render)
+        const savedProg = savedProgressRef.current;
+        if (savedProg) {
+          const cfi = savedProg.locationCfi || savedProg.cfi;
+          if (cfi) {
+            await view.goTo(cfi);
+          } else {
+            await view.goTo(savedProg.sectionIndex ?? 0);
+          }
+          if (!mounted) return;
+          setCurrentSectionIndex(savedProg.sectionIndex ?? 0);
+          setFraction(savedProg.fraction ?? 0);
+        } else {
+          // No saved progress — goTo(0) triggers the first page render
+          await view.goTo(0);
+          if (!mounted) return;
+        }
+
+        // All navigation done — show content (calls tryShowContent if relocate already fired,
+        // otherwise tryShowContent will fire on the next relocate event)
+        readyToShow = true;
+        tryShowContent();
+
+        // Load TOC sections
+        setTimeout(() => loadSections(view), 200);
+
+        // Fallback: show content after 5s regardless
+        setTimeout(() => {
+          if (!settingsApplied && mounted) {
+            settingsApplied = true;
+            applyAllSettings();
+            setLoading(false);
+            onLoad?.();
+          }
+        }, 5000);
+
+      } catch (err) {
+        console.error('Viewer init error:', err);
+        if (mounted) {
+          setError(err instanceof Error ? err.message : 'Не удалось инициализировать читалку');
+          setLoading(false);
+        }
+      }
+    };
+
+    initViewer();
+
+    return () => {
+      mounted = false;
+      if (viewRef.current) {
+        viewRef.current.close?.();
+        viewRef.current = null;
+      }
+    };
+  }, [book.id]);  // eslint-disable-line react-hooks/exhaustive-deps
+
+  const loadSections = async (view: any) => {
+    // Try API first (cached)
+    try {
+      const res = await fetch(`/api/books/${book.id}/sections`);
+      if (res.ok) {
+        const data = await res.json();
+        if (data.sections?.length > 0) {
+          setSections(data.sections);
+          return;
+        }
+      }
+    } catch {
+      // fall through
+    }
+
+    // Try TOC tree from view.book.toc
+    if (view.book?.toc?.length > 0) {
+      const tocSections = flattenTOC(view.book.toc, book.id!);
+      setSections(tocSections);
+      return;
+    }
+
+    // Fallback: flat sections from view.book.sections
+    if (view.book?.sections) {
+      const sectionsData: BookSection[] = view.book.sections.map((s: any, i: number) => ({
+        id: i,
+        bookId: book.id!,
+        index: i,
+        title: s.label || s.id || `Глава ${i + 1}`,
+        href: s.id || '',
+        isLinear: s.linear !== 'no',
+        level: 0,
+      }));
+      setSections(sectionsData);
+    }
+  };
+
+  const getMimeType = (format: string): string => {
+    const mimes: Record<string, string> = {
+      EPUB: 'application/epub+zip',
+      FB2: 'application/x-fictionbook+xml',
+      PDF: 'application/pdf',
+      MOBI: 'application/x-mobipocket-ebook',
+      AZW3: 'application/vnd.amazon.mobi8-ebook',
+      CBZ: 'application/vnd.comicbook+zip',
+      TXT: 'text/plain',
+      MD: 'text/markdown',
+    };
+    return mimes[format] || 'application/octet-stream';
+  };
+
+  const handlePrevSection = useCallback(async () => {
+    const view = viewRef.current;
+    if (!view) return;
+    const r = view.renderer;
+    if (r?.atStart && (r?.start ?? 1) <= 0) return;
+    try { await view.prev(); } catch (e) {
+      // ignore boundary errors to prevent renderer lock-up
+    }
+  }, []);
+
+  const handleNextSection = useCallback(async () => {
+    const view = viewRef.current;
+    if (!view) return;
+    // renderer.atEnd alone fires too early (pages-2 buffer), combine with scroll position
+    const r = view.renderer;
+    if (r?.atEnd && (r?.viewSize - r?.end) <= 5) return;
+    try { await view.next(); } catch (e) {
+      // ignore boundary errors to prevent renderer lock-up
+    }
+  }, []);
+
+  const tocOpenRef = useRef(false);
+  const settingsOpenRef = useRef(false);
+  useEffect(() => { tocOpenRef.current = tocOpen; }, [tocOpen]);
+  useEffect(() => { settingsOpenRef.current = isSettingsDialogOpen; }, [isSettingsDialogOpen]);
+
+  const handleKeyDown = useCallback((e: KeyboardEvent) => {
+    if (tocOpenRef.current || settingsOpenRef.current) return;
+    if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+    if (e.key === 'ArrowLeft') handlePrevSection();
+    if (e.key === 'ArrowRight') handleNextSection();
+  }, [handlePrevSection, handleNextSection]);
+
+  // Global keyboard: parent window
+  useEffect(() => {
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [handleKeyDown]);
+
+
+  const toggleScrollMode = () => {
+    if (viewSettings.scrolled) setAtScrollEnd(false);
+    updateSetting('scrolled', !viewSettings.scrolled);
+  };
+
+  // Poll scroll position in scroll mode to detect when the reader reaches the end of a section
+  useEffect(() => {
+    if (!viewSettings.scrolled) {
+      setAtScrollEnd(false);
+      return;
+    }
+
+    const check = () => {
+      const renderer = viewRef.current?.renderer;
+      if (!renderer) return;
+      setAtScrollEnd(renderer.viewSize - renderer.end <= 5 && !renderer.atEnd);
+    };
+
+    // Renderer dispatches 'scroll' on itself (paginator.js:559) and 'relocate' after scroll settles
+    // Wait for renderer to be ready (it's set asynchronously in initViewer)
+    const waitForRenderer = setInterval(() => {
+      const renderer = viewRef.current?.renderer;
+      if (!renderer) return;
+      clearInterval(waitForRenderer);
+      renderer.addEventListener('scroll', check);
+      renderer.addEventListener('relocate', check);
+      check();
+    }, 100);
+
+    return () => {
+      clearInterval(waitForRenderer);
+      const renderer = viewRef.current?.renderer;
+      renderer?.removeEventListener('scroll', check);
+      renderer?.removeEventListener('relocate', check);
+    };
+  }, [viewSettings.scrolled]);
+
+  // Determine the current title to display
+  const headerTitle = currentTocLabel || sections.find(s => s.href === currentTocHref)?.title || book.title;
+
+  const showClickZones = !loading && !viewSettings.scrolled && !viewSettings.disableClick;
+  // Zone width matches the foliate gap setting so they sit in the page margins
+  const zoneWidth = `${Math.max(viewSettings.gapPercent ?? 5, 4)}%`;
+  const topOffset = viewSettings.showHeader ? '3.5rem' : '0';
+  const bottomOffset = viewSettings.showProgressInfo ? '0.25rem' : '0';
+
+  return (
+    <div className="relative w-full h-full">
+
+      {/* Header */}
+      {viewSettings.showHeader && (
+        <div className="absolute top-0 left-0 right-0 h-14 bg-base-100 shadow-md z-30 flex items-center px-4 gap-1">
+          <button
+            className="btn btn-ghost btn-square flex-shrink-0"
+            onClick={() => router.back()}
+            title="Назад"
+          >
+            <MdHome size={22} />
+          </button>
+
+          <div
+            className="flex items-center gap-2 min-w-0 cursor-pointer flex-1"
+            onClick={() => setTocOpen(true)}
+            title="Содержание"
+          >
+            <div className="btn btn-ghost btn-square flex-shrink-0 pointer-events-none flex items-center justify-center">
+              <MdList size={24} />
+            </div>
+            <div className="min-w-0">
+              <p className="text-xs text-base-content/50 truncate">{book.title}</p>
+              <p className="font-semibold text-sm truncate">{headerTitle}</p>
+            </div>
+          </div>
+
+          {process.env.NODE_ENV === 'development' && (
+            <DebugPanel
+              book={book}
+              fraction={fraction}
+              locationCfi={locationCfi}
+              currentSectionIndex={currentSectionIndex}
+              sections={sections}
+              totalSections={totalSectionsRef.current || sections.length}
+              savedProgress={savedProgress}
+            />
+          )}
+
+          <div className="flex items-center gap-1 flex-shrink-0">
+            <button
+              className="btn btn-ghost btn-square"
+              onClick={() => openSettingsDialog('')}
+              title="Настройки читалки"
+            >
+              <MdSettings size={20} />
+            </button>
+            <button
+              className="btn btn-ghost btn-square"
+              onClick={toggleScrollMode}
+              title={viewSettings.scrolled ? 'Режим страниц' : 'Режим прокрутки'}
+            >
+              {viewSettings.scrolled ? (
+                <svg xmlns="http://www.w3.org/2000/svg" className="h-5 w-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                  <rect x="3" y="3" width="18" height="18" rx="2"/>
+                  <line x1="3" y1="9" x2="21" y2="9"/>
+                  <line x1="3" y1="15" x2="21" y2="15"/>
+                </svg>
+              ) : (
+                <svg xmlns="http://www.w3.org/2000/svg" className="h-5 w-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                  <rect x="3" y="3" width="18" height="18" rx="2"/>
+                </svg>
+              )}
+            </button>
+            <button
+              className="btn btn-ghost btn-square"
+              onClick={handlePrevSection}
+              title="Предыдущая страница"
+            >
+              <MdArrowBack size={20} />
+            </button>
+            <button
+              className="btn btn-ghost btn-square"
+              onClick={handleNextSection}
+              title="Следующая страница"
+            >
+              <MdArrowForward size={20} />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Progress bar */}
+      {viewSettings.showProgressInfo && (
+        <div className="absolute bottom-0 left-0 right-0 h-1 bg-base-300 z-30">
+          <div
+            className="h-full bg-primary transition-all duration-300"
+            style={{ width: `${fraction * 100}%` }}
+          />
+        </div>
+      )}
+
+      {/* Book container */}
+      <div
+        ref={containerRef}
+        className="w-full h-full"
+        style={{ paddingTop: topOffset, paddingBottom: bottomOffset }}
+      />
+
+      {/* Click zones — positioned over the book margins, not the text */}
+      {showClickZones && (
+        <>
+          <button
+            className="absolute z-20 flex items-center justify-center group cursor-pointer select-none
+                       bg-transparent border-none outline-none"
+            style={{ left: 0, top: topOffset, bottom: bottomOffset, width: zoneWidth }}
+            onClick={viewSettings.swapClickArea ? handleNextSection : handlePrevSection}
+            aria-label="Предыдущая страница"
+          >
+            <MdArrowBack
+              size={18}
+              className="opacity-0 group-hover:opacity-40 transition-opacity duration-200 text-base-content"
+            />
+          </button>
+
+          <button
+            className="absolute z-20 flex items-center justify-center group cursor-pointer select-none
+                       bg-transparent border-none outline-none"
+            style={{ right: 0, top: topOffset, bottom: bottomOffset, width: zoneWidth }}
+            onClick={viewSettings.swapClickArea ? handlePrevSection : handleNextSection}
+            aria-label="Следующая страница"
+          >
+            <MdArrowForward
+              size={18}
+              className="opacity-0 group-hover:opacity-40 transition-opacity duration-200 text-base-content"
+            />
+          </button>
+        </>
+      )}
+
+      {/* Loading overlay */}
+      {loading && (
+        <div className="absolute inset-0 flex items-center justify-center bg-base-200 z-20">
+          <div className="text-center">
+            <span className="loading loading-spinner loading-lg"></span>
+            <p className="mt-4 text-base-content/70">Загрузка...</p>
+          </div>
+        </div>
+      )}
+
+      {/* Error overlay */}
+      {error && (
+        <div className="absolute inset-0 flex items-center justify-center bg-base-200 z-20">
+          <div className="text-center text-error">
+            <p className="text-lg font-semibold">Ошибка</p>
+            <p className="text-sm">{error}</p>
+          </div>
+        </div>
+      )}
+
+      {/* Non-rendering components */}
+      <ProgressTracker
+        bookId={book.id!}
+        currentSectionIndex={currentSectionIndex}
+        fraction={fraction}
+        locationCfi={locationCfi}
+        autoSave={true}
+      />
+
+      <TOCSidebar
+        bookId={book.id!}
+        sections={sections}
+        currentSectionIndex={currentSectionIndex}
+        currentTocHref={currentTocHref}
+        onSectionSelect={(section) => {
+          if (section.href) {
+            viewRef.current?.goTo(section.href);
+          } else {
+            viewRef.current?.goTo(section.index);
+          }
+        }}
+        isOpen={tocOpen}
+        onClose={() => setTocOpen(false)}
+      />
+
+      <SettingsDialog
+        viewRef={viewRef}
+        isOpen={isSettingsDialogOpen}
+        onClose={closeSettingsDialog}
+      />
+
+      {/* Next section button — scroll mode, at the end of content */}
+      {viewSettings.scrolled && atScrollEnd && (
+        <button
+          className="fixed bottom-4 right-4 z-50 btn btn-primary btn-circle shadow-lg"
+          onClick={handleNextSection}
+          title="Следующая страница"
+        >
+          <MdSkipNext size={24} />
+        </button>
+      )}
+    </div>
+  );
+}

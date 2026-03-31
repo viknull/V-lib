@@ -1,0 +1,150 @@
+import { getDb } from '@/libs/database';
+
+export interface ReadingProgress {
+  userId: number;
+  bookId: number;
+  locationCfi?: string;
+  sectionId?: number;
+  sectionIndex?: number;
+  sectionHref?: string;
+  fraction?: number;
+  scrollPosition?: number;
+  isCompleted?: boolean;
+}
+
+export const progressService = {
+  /**
+   * Сохранить прогресс чтения
+   */
+  saveProgress(progress: ReadingProgress & { userId: number; bookId: number }): void {
+    const db = getDb();
+    
+    // Проверяем, есть ли уже прогресс
+    const existing = db.prepare(`
+      SELECT * FROM reading_progress 
+      WHERE user_id = ? AND book_id = ?
+    `).get(progress.userId, progress.bookId);
+    
+    if (existing) {
+      // Обновляем существующий прогресс
+      db.prepare(`
+        UPDATE reading_progress 
+        SET location_cfi = COALESCE(?, location_cfi),
+            section_id = COALESCE(?, section_id),
+            section_index = COALESCE(?, section_index),
+            section_href = COALESCE(?, section_href),
+            fraction = COALESCE(?, fraction),
+            scroll_position = COALESCE(?, scroll_position),
+            is_completed = COALESCE(?, is_completed),
+            last_read_at = CURRENT_TIMESTAMP
+        WHERE user_id = ? AND book_id = ?
+      `).run(
+        progress.locationCfi,
+        progress.sectionId,
+        progress.sectionIndex,
+        progress.sectionHref,
+        progress.fraction,
+        progress.scrollPosition,
+        progress.isCompleted ? 1 : 0,
+        progress.userId,
+        progress.bookId
+      );
+    } else {
+      // Создаём новую запись
+      db.prepare(`
+        INSERT INTO reading_progress 
+        (user_id, book_id, location_cfi, section_id, section_index, section_href, fraction, scroll_position, started_at, last_read_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+      `).run(
+        progress.userId,
+        progress.bookId,
+        progress.locationCfi || null,
+        progress.sectionId || null,
+        progress.sectionIndex || null,
+        progress.sectionHref || null,
+        progress.fraction || 0,
+        progress.scrollPosition || 0
+      );
+    }
+  },
+  
+  /**
+   * Получить прогресс чтения
+   */
+  getProgress(userId: number, bookId: number): ReadingProgress | null {
+    const db = getDb();
+    const progress = db.prepare(`
+      SELECT * FROM reading_progress 
+      WHERE user_id = ? AND book_id = ?
+    `).get(userId, bookId) as any;
+    
+    if (!progress) return null;
+    
+    return {
+      userId: progress.user_id,
+      bookId: progress.book_id,
+      locationCfi: progress.location_cfi,
+      sectionId: progress.section_id,
+      sectionIndex: progress.section_index,
+      sectionHref: progress.section_href,
+      fraction: progress.fraction,
+      scrollPosition: progress.scroll_position,
+      isCompleted: !!progress.is_completed,
+    };
+  },
+  
+  /**
+   * Получить прогресс для нескольких книг (для библиотеки)
+   */
+  getProgressForBooks(userId: number, bookIds: number[]): Record<number, ReadingProgress> {
+    const db = getDb();
+    const placeholders = bookIds.map(() => '?').join(',');
+    const progressList = db.prepare(`
+      SELECT * FROM reading_progress 
+      WHERE user_id = ? AND book_id IN (${placeholders})
+    `).all(userId, ...bookIds) as any[];
+    
+    const result: Record<number, ReadingProgress> = {};
+    for (const progress of progressList) {
+      result[progress.book_id] = {
+        userId: progress.user_id,
+        bookId: progress.book_id,
+        locationCfi: progress.location_cfi,
+        sectionId: progress.section_id,
+        sectionIndex: progress.section_index,
+        sectionHref: progress.section_href,
+        fraction: progress.fraction,
+        scrollPosition: progress.scroll_position,
+        isCompleted: !!progress.is_completed,
+      };
+    }
+    
+    return result;
+  },
+  
+  /**
+   * Отметить книгу как прочитанную
+   */
+  markAsCompleted(userId: number, bookId: number): void {
+    this.saveProgress({
+      userId,
+      bookId,
+      isCompleted: true,
+      fraction: 1,
+    });
+  },
+  
+  /**
+   * Получить список читаемых книг
+   */
+  getReadingBooks(userId: number): any[] {
+    const db = getDb();
+    return db.prepare(`
+      SELECT rp.*, b.title, b.author, b.cover_path
+      FROM reading_progress rp
+      JOIN books b ON rp.book_id = b.id
+      WHERE rp.user_id = ? AND rp.is_completed = 0 AND b.deleted_at IS NULL
+      ORDER BY rp.last_read_at DESC
+    `).all(userId) as any[];
+  },
+};

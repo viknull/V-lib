@@ -1,0 +1,8 @@
+.idea
+.vscode/
+node_modules
+_src
+build
+dist
+extension/web-ext-artifacts
+extension/manifest.json

@@ -1,0 +1,274 @@
+'use client';
+
+import { memo } from 'react';
+import { Book } from '@/types';
+import { MdDelete, MdStar, MdMenuBook, MdCalendarToday, MdEdit, MdFileDownload } from 'react-icons/md';
+import BookCoverPlaceholder from '@/components/BookCoverPlaceholder';
+import LazyCover from '@/components/LazyCover';
+
+const formatNames: Record<string, string> = {
+  EPUB: 'epub',
+  FB2: 'fb2',
+  FBZ: 'fbz',
+  PDF: 'pdf',
+  MOBI: 'mobi',
+  AZW: 'azw',
+  AZW3: 'azw3',
+  CBZ: 'cbz',
+  TXT: 'txt',
+  MD: 'md',
+  DJVU: 'djvu',
+};
+
+const formatColors: Record<string, string> = {
+  epub: 'badge-primary',
+  fb2: 'badge-secondary',
+  fbz: 'badge-secondary',
+  pdf: 'badge-error',
+  mobi: 'badge-warning',
+  azw: 'badge-warning',
+  azw3: 'badge-warning',
+  cbz: 'badge-accent',
+  txt: 'badge-ghost',
+  md: 'badge-ghost',
+  djvu: 'badge-info',
+};
+
+interface BookCardProps {
+  book: Book;
+  viewMode?: 'grid' | 'list';
+  onClick: (id: number) => void;
+  onDelete: (id: number) => void;
+  showProgress?: number; // 0–100
+}
+
+function BookCard({ book, viewMode = 'grid', onClick, onDelete, showProgress }: BookCardProps) {
+
+  // Режим списка
+  if (viewMode === 'list') {
+    const dateAdded = book.dateAdded
+      ? new Date(book.dateAdded * 1000).toLocaleDateString('ru-RU')
+      : book.createdAt
+        ? new Date(book.createdAt * 1000).toLocaleDateString('ru-RU')
+        : null;
+
+    return (
+      <div className="card bg-base-100 shadow-sm hover:shadow-md hover:bg-base-200/50 border border-base-200 transition-all cursor-pointer">
+        <div className="card-body p-4 flex-row gap-4">
+          {/* Обложка */}
+          <div
+            className="relative w-28 h-40 flex-shrink-0 rounded overflow-hidden"
+            onClick={() => onClick(book.id!)}
+          >
+            <div className="w-full h-full">
+              <BookCoverPlaceholder title={book.title} author={book.authors?.join(', ') || book.author} />
+            </div>
+            <LazyCover bookId={book.id!} alt={book.title} className="absolute inset-0 w-full h-full object-cover" />
+            {/* Формат */}
+            <div className="absolute bottom-1.5 left-1.5">
+              <span className={`badge ${(book.primaryFormat && formatColors[formatNames[book.primaryFormat] ?? '']) || 'badge-ghost'} badge-sm`}>
+                {(book.primaryFormat && formatNames[book.primaryFormat]) ?? book.primaryFormat}
+              </span>
+            </div>
+          </div>
+
+          {/* Основная информация */}
+          <div className="flex-1 min-w-0" onClick={() => onClick(book.id!)}>
+            {/* Серия */}
+            {book.series && (
+              <p className="text-xs text-primary mb-0.5 truncate">{book.series}</p>
+            )}
+
+            {/* Заголовок и автор */}
+            <h3 className="font-bold text-base leading-snug line-clamp-2 hover:text-primary transition-colors mb-0.5">
+              {book.title}
+            </h3>
+            {(book.authors?.length || book.author) && (
+              <p className="text-sm text-base-content/60 mb-2">
+                {book.authors && book.authors.length > 1
+                  ? book.authors.join(', ')
+                  : book.author}
+              </p>
+            )}
+
+            {/* Жанры */}
+            {book.genres && book.genres.length > 0 && (
+              <div className="flex flex-wrap gap-x-3 gap-y-0.5 mb-2">
+                {book.genres.slice(0, 4).map((genre) => (
+                  <span key={genre} className="text-sm text-primary hover:underline cursor-default">
+                    {genre}
+                  </span>
+                ))}
+              </div>
+            )}
+
+            {/* Метаданные */}
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-base-content/50 mb-2">
+              {book.year != null && (
+                <span className="flex items-center gap-1">
+                  <MdEdit size={13} />
+                  {book.year}
+                </span>
+              )}
+              {book.pages != null && (
+                <span className="flex items-center gap-1">
+                  <MdMenuBook size={13} />
+                  {book.pages} стр.
+                </span>
+              )}
+              {dateAdded && (
+                <span className="flex items-center gap-1">
+                  <MdFileDownload size={13} />
+                  {dateAdded}
+                </span>
+              )}
+              {book.language && (
+                <span className="uppercase">{book.language}</span>
+              )}
+            </div>
+
+            {/* Теги */}
+            {book.tags && book.tags.length > 0 && (
+              <div className="flex flex-wrap gap-1 mb-2">
+                {book.tags.slice(0, 6).map((tag) => (
+                  <span key={tag} className="badge badge-ghost badge-xs">#{tag}</span>
+                ))}
+                {book.tags.length > 6 && (
+                  <span className="text-xs text-base-content/40">+{book.tags.length - 6}</span>
+                )}
+              </div>
+            )}
+
+            {/* Описание */}
+            {book.description && (
+              <p className="text-sm text-base-content/60 line-clamp-2 mb-1">
+                {book.description}
+              </p>
+            )}
+
+            {/* Нижняя строка: рейтинг, просмотры, лайки */}
+            <div className="flex items-center gap-4 text-sm text-base-content/50 mt-2">
+              {book.rating != null && (
+                <span className="flex items-center gap-1 text-warning">
+                  <MdStar size={15} />
+                  {book.rating}/10
+                </span>
+              )}
+            </div>
+          </div>
+
+          {/* Кнопка удаления */}
+          <div className="flex-shrink-0">
+            <button
+              className="btn btn-ghost btn-square btn-sm text-base-content/30 hover:text-error hover:bg-error/10"
+              onClick={(e) => {
+                e.stopPropagation();
+                if (book.id) onDelete(book.id);
+              }}
+              title="Удалить книгу"
+            >
+              <MdDelete size={18} />
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // Режим сетки (по умолчанию)
+  const primaryGenre = book.genres?.[0];
+
+  return (
+    <div className="card bg-base-100 shadow-sm hover:shadow-md hover:bg-base-200/50 transition-all cursor-pointer group border border-base-200">
+      <figure
+        className="relative aspect-[2/3] overflow-hidden"
+        onClick={() => onClick(book.id!)}
+      >
+        <div className="w-full h-full">
+          <BookCoverPlaceholder title={book.title} author={book.authors?.join(', ') || book.author} />
+        </div>
+        <LazyCover bookId={book.id!} alt={book.title} className="absolute inset-0 w-full h-full object-cover" />
+
+        {/* Кнопка удаления */}
+        <div className="absolute top-1.5 right-1.5 opacity-0 group-hover:opacity-100 transition-opacity z-10">
+          <button
+            className="btn btn-error btn-xs btn-square"
+            onClick={(e) => {
+              e.stopPropagation();
+              if (book.id) onDelete(book.id);
+            }}
+            title="Удалить книгу"
+          >
+            <MdDelete size={14} />
+          </button>
+        </div>
+
+        {/* Формат */}
+        <div className="absolute top-1.5 left-1.5 z-10">
+          <span className={`badge ${(book.primaryFormat && formatColors[formatNames[book.primaryFormat] ?? '']) || 'badge-ghost'} badge-xs`}>
+            {(book.primaryFormat && formatNames[book.primaryFormat]) ?? book.primaryFormat}
+          </span>
+        </div>
+
+        {/* Прогресс чтения */}
+        {showProgress !== undefined && showProgress > 0 && (
+          <div className="absolute bottom-0 left-0 right-0 h-1 bg-black/30 z-10">
+            <div
+              className="h-full bg-primary transition-all"
+              style={{ width: `${Math.min(100, showProgress)}%` }}
+            />
+          </div>
+        )}
+      </figure>
+
+      <div className="card-body p-2.5 space-y-1" onClick={() => onClick(book.id!)}>
+        {/* Название */}
+        <h3 className="font-semibold text-sm line-clamp-2 leading-tight group-hover:text-primary transition-colors" title={book.title}>
+          {book.title}
+        </h3>
+
+        {/* Автор */}
+        {(book.authors?.length || book.author) && (
+          <p className="text-xs text-base-content/60 line-clamp-1" title={book.authors?.join(', ') || book.author}>
+            {book.authors && book.authors.length > 1
+              ? book.authors.join(', ')
+              : book.author}
+          </p>
+        )}
+
+        {/* Год + рейтинг */}
+        <div className="flex items-center justify-between gap-1">
+          <div className="flex items-center gap-1.5 min-w-0">
+            {book.year != null && (
+              <span className="text-[10px] text-base-content/50 flex-shrink-0">{book.year}</span>
+            )}
+            {primaryGenre && (
+              <span className="text-[10px] text-primary bg-primary/10 px-1.5 py-0.5 rounded truncate">
+                {primaryGenre}
+              </span>
+            )}
+          </div>
+          {book.rating != null && (
+            <span className="text-[10px] text-warning flex items-center gap-0.5 flex-shrink-0">
+              <MdStar size={10} />
+              {book.rating}
+            </span>
+          )}
+        </div>
+
+        {/* Серия */}
+        {book.series && (
+          <p className="text-[10px] text-base-content/40 line-clamp-1 italic">
+            {book.series}{book.seriesIndex != null ? ` #${book.seriesIndex}` : ''}
+          </p>
+        )}
+      </div>
+    </div>
+  );
+}
+
+export default memo(BookCard, (prev, next) =>
+  prev.book.id === next.book.id &&
+  prev.viewMode === next.viewMode &&
+  prev.showProgress === next.showProgress
+);
