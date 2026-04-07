@@ -9,7 +9,6 @@ export default function LibrarySwitcher() {
   const { libraries, fetchLibraries } = useLibrariesStore();
   const pathname = usePathname();
   const router = useRouter();
-  const { clearAll } = useLibraryFiltersStore();
 
   useEffect(() => {
     fetchLibraries();
@@ -22,7 +21,6 @@ export default function LibrarySwitcher() {
 
   const switchTo = (slug: string) => {
     if (slug === currentSlug) return;
-    clearAll();
     router.push(`/lib/${slug}`);
   };
 

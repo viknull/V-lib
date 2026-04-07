@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useState, useCallback } from 'react';
 import { useParams, useRouter } from 'next/navigation';
 import { Book, BookSection } from '@/types';
 import {
@@ -14,13 +14,18 @@ import {
   MdZoomIn,
   MdZoomOut,
   MdFileDownload,
+  MdChevronLeft,
+  MdChevronRight,
 } from 'react-icons/md';
 import EditBookModal from '@/components/EditBookModal';
 import BookCoverPlaceholder from '@/components/BookCoverPlaceholder';
 import MaterialsManager from '@/components/MaterialsManager';
+import BookmarkButton from '@/components/BookmarkButton';
 import { MdAttachFile } from 'react-icons/md';
-import { useLibraryFiltersStore } from '@/store/libraryFiltersStore';
 import { useLibrariesStore } from '@/store/librariesStore';
+import { useReadingListStore } from '@/store/readingListStore';
+import TopBar from '@/components/TopBar';
+import { usePageTitle } from '@/hooks/usePageTitle';
 
 const FORMAT_BADGE: Record<string, string> = {
   EPUB: 'badge-primary',
@@ -45,14 +50,18 @@ export default function BookDetailPage() {
   const [loading, setLoading] = useState(true);
   const [activeTab, setActiveTab] = useState<Tab>('annotation');
   const [isAdmin, setIsAdmin] = useState(false);
+  const [readingProgress, setReadingProgress] = useState<{ fraction: number; isCompleted: boolean } | null>(null);
   const [editOpen, setEditOpen] = useState(false);
   const [coverOpen, setCoverOpen] = useState(false);
   const [coverZoom, setCoverZoom] = useState(1);
+  const [coverVariants, setCoverVariants] = useState<{ url: string; label: string }[]>([]);
+  const [coverIndex, setCoverIndex] = useState(0);
 
   const bookId = params.id as string;
   const librarySlug = params.librarySlug as string | undefined;
-  const { setSelectedAuthors, setSelectedGenres, setSelectedTags, setSelectedSeries } = useLibraryFiltersStore();
   const { libraries, fetchLibraries } = useLibrariesStore();
+  const { refreshBook } = useReadingListStore();
+  usePageTitle(book?.title ?? null);
 
   // Ensure libraries are loaded (for slug lookup when no librarySlug in URL)
   useEffect(() => { if (!librarySlug) fetchLibraries(); }, [librarySlug, fetchLibraries]);
@@ -73,12 +82,7 @@ export default function BookDetailPage() {
   const filterBy = (type: 'author' | 'genre' | 'tag' | 'series', value: string, e: React.MouseEvent) => {
     if (e.ctrlKey || e.metaKey || e.shiftKey || e.button === 1) return; // let browser handle
     e.preventDefault();
-    if (type === 'author') setSelectedAuthors([value]);
-    else if (type === 'genre') setSelectedGenres([value]);
-    else if (type === 'tag') setSelectedTags([value]);
-    else if (type === 'series') setSelectedSeries([value]);
-    const slug = getLibrarySlug();
-    router.push(slug ? `/lib/${slug}` : '/library');
+    router.push(getFilterUrl(type, value));
   };
 
   useEffect(() => {
@@ -87,12 +91,52 @@ export default function BookDetailPage() {
       fetch(`/api/books/${bookId}`).then((r) => r.json()),
       fetch(`/api/books/${bookId}/sections`).then((r) => r.json()),
       fetch('/api/auth/me').then((r) => r.json()),
-    ]).then(([bookData, sectionsData, meData]) => {
+      fetch(`/api/books/${bookId}/covers`).then((r) => r.json()),
+      fetch(`/api/books/${bookId}/progress`).then((r) => r.json()).catch(() => ({})),
+    ]).then(([bookData, sectionsData, meData, coversData, progressData]) => {
       setBook(bookData.book ?? null);
       setSections(sectionsData.sections ?? []);
       setIsAdmin(meData.user?.username === 'admin');
+      setCoverVariants(coversData.variants ?? []);
+      const p = progressData.progress;
+      if (p) setReadingProgress({ fraction: p.fraction ?? 0, isCompleted: Boolean(p.isCompleted) });
     }).finally(() => setLoading(false));
+
+    // Свежо синхронизируем статус закладки — мог измениться на сервере (напр. авто-добавление при чтении)
+    refreshBook(parseInt(bookId, 10));
   }, [bookId]);
+
+  const openLightbox = useCallback(() => {
+    setCoverIndex(0);
+    setCoverZoom(1);
+    setCoverOpen(true);
+  }, []);
+
+  const closeLightbox = useCallback(() => {
+    setCoverOpen(false);
+    setCoverZoom(1);
+  }, []);
+
+  const prevCover = useCallback(() => {
+    setCoverIndex((i) => (i - 1 + coverVariants.length) % coverVariants.length);
+    setCoverZoom(1);
+  }, [coverVariants.length]);
+
+  const nextCover = useCallback(() => {
+    setCoverIndex((i) => (i + 1) % coverVariants.length);
+    setCoverZoom(1);
+  }, [coverVariants.length]);
+
+  useEffect(() => {
+    if (!coverOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') closeLightbox();
+      if (e.key === 'ArrowLeft') prevCover();
+      if (e.key === 'ArrowRight') nextCover();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [coverOpen, closeLightbox, prevCover, nextCover]);
 
   const handleDelete = async () => {
     if (!book?.id || !confirm('Удалить эту книгу?')) return;
@@ -142,23 +186,24 @@ export default function BookDetailPage() {
   const linearSections = sections.filter((s) => s.isLinear);
 
   return (
-    <div className="min-h-screen bg-base-200/50 -m-4 p-6">
-      {/* Кнопка назад */}
-      <button
-        className="btn btn-ghost btn-sm gap-1 mb-6 text-base-content/60 hover:text-base-content"
-        onClick={() => router.back()}
-      >
-        <MdArrowBack size={18} />
-        Назад
-      </button>
-
+    <div className="min-h-screen bg-base-200/50">
+      <TopBar>
+        <button
+          className="btn btn-ghost btn-sm gap-1 text-base-content/60 hover:text-base-content"
+          onClick={() => router.back()}
+        >
+          <MdArrowBack size={18} />
+          Назад
+        </button>
+      </TopBar>
+      <div className="px-4 pb-6 pt-2">
       <div className="grid grid-cols-1 lg:grid-cols-[260px_1fr] gap-8 lg:gap-12">
         {/* Левая колонка: обложка + действия */}
         <div className="space-y-4">
           {/* Обложка */}
           <div
-            className={`w-full aspect-[2/3] rounded-lg shadow-md overflow-hidden ${book.coverPath ? 'cursor-zoom-in' : ''}`}
-            onClick={() => book.coverPath && setCoverOpen(true)}
+            className={`w-full aspect-[2/3] rounded-lg shadow-md overflow-hidden ${book.coverPath || coverVariants.length > 0 ? 'cursor-zoom-in' : ''}`}
+            onClick={() => (book.coverPath || coverVariants.length > 0) && openLightbox()}
           >
             <img
               src={`/api/covers/${book.id}`}
@@ -175,10 +220,33 @@ export default function BookDetailPage() {
             </div>
           </div>
 
+          {/* Закладка + прогресс чтения */}
+          {book.id != null && (
+            <div className="space-y-1.5">
+              <BookmarkButton bookId={book.id} size="md" fullWidth />
+              {readingProgress && (
+                <div className="px-1">
+                  <div className="flex items-center justify-between text-xs text-base-content/60 mb-1">
+                    <span>{readingProgress.isCompleted ? 'Дочитано' : 'Прогресс чтения'}</span>
+                    <span className="font-medium text-base-content/80">
+                      {readingProgress.isCompleted ? '100%' : `${Math.round(readingProgress.fraction * 100)}%`}
+                    </span>
+                  </div>
+                  <div className="w-full h-2 bg-base-200 rounded-full overflow-hidden">
+                    <div
+                      className={`h-full rounded-full transition-all ${readingProgress.isCompleted ? 'bg-primary' : 'bg-success'}`}
+                      style={{ width: `${readingProgress.isCompleted ? 100 : Math.round(readingProgress.fraction * 100)}%` }}
+                    />
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
           {/* Читать */}
           <a
             href={`/reader/${book.id}`}
-            className="btn btn-success w-full text-base font-semibold"
+            className="btn btn-success w-full text-base font-semibold text-white"
             onClick={(e) => {
               if (e.ctrlKey || e.metaKey || e.shiftKey || e.button === 1) return;
               e.preventDefault();
@@ -225,7 +293,7 @@ export default function BookDetailPage() {
               {book.rating != null && (
                 <span className="flex items-center gap-1 text-warning">
                   <MdStar size={16} />
-                  {book.rating}/10
+                  {book.rating}/5
                 </span>
               )}
               {book.ageRestriction != null && book.ageRestriction > 0 && (
@@ -244,20 +312,31 @@ export default function BookDetailPage() {
             {book.title}
           </h1>
 
-          {/* Серия */}
-          {book.series && (
-            <p className="text-sm text-base-content/50">
-              Серия:{' '}
-              <a
-                href={getFilterUrl('series', book.series!)}
-                className="text-info hover:underline hover:text-info/80 transition-colors"
-                onClick={(e) => filterBy('series', book.series!, e)}
-              >
-                {book.series}
-                {book.seriesIndex != null && ` (книга ${book.seriesIndex})`}
-              </a>
-            </p>
-          )}
+          {/* Серии */}
+          {(() => {
+            const list = book.seriesList && book.seriesList.length > 0
+              ? book.seriesList
+              : book.series ? [{ name: book.series, index: book.seriesIndex, position: 0 }] : [];
+            if (list.length === 0) return null;
+            return (
+              <p className="text-sm text-base-content/50">
+                {list.length === 1 ? 'Серия' : 'Серии'}:{' '}
+                {list.map((s, i) => (
+                  <span key={s.name}>
+                    <a
+                      href={getFilterUrl('series', s.name)}
+                      className="text-info hover:underline hover:text-info/80 transition-colors"
+                      onClick={(e) => filterBy('series', s.name, e)}
+                    >
+                      {s.name}
+                      {s.index != null && ` (книга ${s.index})`}
+                    </a>
+                    {i < list.length - 1 && <span className="text-base-content/30">, </span>}
+                  </span>
+                ))}
+              </p>
+            );
+          })()}
 
           {/* Автор */}
           {(book.authors?.length || book.author) && (
@@ -420,7 +499,7 @@ export default function BookDetailPage() {
                 {book.rating != null && (
                   <div className="card bg-base-100 shadow-sm p-4 text-center">
                     <MdStar size={24} className="mx-auto text-warning mb-1" />
-                    <div className="text-2xl font-bold">{book.rating}/10</div>
+                    <div className="text-2xl font-bold">{book.rating}/5</div>
                     <div className="text-xs text-base-content/50">Рейтинг</div>
                   </div>
                 )}
@@ -454,49 +533,121 @@ export default function BookDetailPage() {
         onClose={() => setEditOpen(false)}
         onSave={handleSave}
         sections={sections}
+        libraryId={libraries.find(l => l.slug === getLibrarySlug())?.id}
       />
 
       {/* Лайтбокс обложки */}
-      {coverOpen && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm cursor-zoom-out"
-          onClick={() => { setCoverOpen(false); setCoverZoom(1); }}
-        >
-          <img
-            src={`/api/covers/${book.id}`}
-            alt={book.title}
-            className="max-h-[90vh] max-w-[90vw] rounded-lg shadow-2xl object-contain transition-transform duration-200"
-            style={{ transform: `scale(${coverZoom})` }}
-            onClick={(e) => e.stopPropagation()}
-          />
-          <div className="absolute bottom-6 left-1/2 -translate-x-1/2 flex gap-2" onClick={(e) => e.stopPropagation()}>
-            <button
-              className="btn btn-circle btn-sm bg-black/50 border-0 text-white hover:bg-black/70"
-              onClick={() => setCoverZoom((z) => Math.max(0.25, z - 0.25))}
+      {coverOpen && (() => {
+        const activeUrl = coverVariants.length > 0
+          ? coverVariants[coverIndex].url
+          : `/api/covers/${book.id}`;
+        const activeLabel = coverVariants.length > 0
+          ? coverVariants[coverIndex].label
+          : undefined;
+        return (
+          <div
+            className="fixed inset-0 z-50 flex flex-col items-center justify-center bg-black/85 backdrop-blur-sm"
+            onClick={closeLightbox}
+          >
+            {/* Изображение */}
+            <div className="relative flex items-center justify-center w-full h-full" onClick={(e) => e.stopPropagation()}>
+              {/* Стрелка влево */}
+              {coverVariants.length > 1 && (
+                <button
+                  className="absolute left-4 z-10 btn btn-circle bg-black/50 border-0 text-white hover:bg-black/70"
+                  onClick={prevCover}
+                >
+                  <MdChevronLeft size={28} />
+                </button>
+              )}
+
+              <img
+                key={activeUrl}
+                src={activeUrl}
+                alt={book.title}
+                className="max-h-[80vh] max-w-[80vw] rounded-lg shadow-2xl object-contain transition-transform duration-200 cursor-zoom-out"
+                style={{ transform: `scale(${coverZoom})` }}
+                onClick={closeLightbox}
+              />
+
+              {/* Стрелка вправо */}
+              {coverVariants.length > 1 && (
+                <button
+                  className="absolute right-4 z-10 btn btn-circle bg-black/50 border-0 text-white hover:bg-black/70"
+                  onClick={nextCover}
+                >
+                  <MdChevronRight size={28} />
+                </button>
+              )}
+            </div>
+
+            {/* Нижняя панель: подпись + зум + миниатюры */}
+            <div
+              className="absolute bottom-0 left-0 right-0 flex flex-col items-center gap-3 pb-5 pt-4 bg-gradient-to-t from-black/70 to-transparent"
+              onClick={(e) => e.stopPropagation()}
             >
-              <MdZoomOut size={18} />
-            </button>
+              {/* Миниатюры вариантов */}
+              {coverVariants.length > 1 && (
+                <div className="flex gap-2 max-w-full overflow-x-auto px-4">
+                  {coverVariants.map((v, i) => (
+                    <button
+                      key={v.url}
+                      onClick={() => { setCoverIndex(i); setCoverZoom(1); }}
+                      className={`shrink-0 w-12 h-16 rounded overflow-hidden border-2 transition-all ${
+                        i === coverIndex ? 'border-white scale-110' : 'border-white/30 opacity-60 hover:opacity-90'
+                      }`}
+                      title={v.label}
+                    >
+                      <img src={v.url} alt={v.label} className="w-full h-full object-cover" />
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {/* Подпись + счётчик */}
+              {(activeLabel || coverVariants.length > 1) && (
+                <div className="text-white/70 text-sm text-center">
+                  {activeLabel && <span>{activeLabel}</span>}
+                  {coverVariants.length > 1 && (
+                    <span className="ml-2 text-white/40">{coverIndex + 1} / {coverVariants.length}</span>
+                  )}
+                </div>
+              )}
+
+              {/* Зум */}
+              <div className="flex gap-2">
+                <button
+                  className="btn btn-circle btn-sm bg-black/50 border-0 text-white hover:bg-black/70"
+                  onClick={() => setCoverZoom((z) => Math.max(0.25, z - 0.25))}
+                >
+                  <MdZoomOut size={18} />
+                </button>
+                <button
+                  className="btn btn-sm bg-black/50 border-0 text-white hover:bg-black/70 min-w-[3.5rem]"
+                  onClick={() => setCoverZoom(1)}
+                >
+                  {Math.round(coverZoom * 100)}%
+                </button>
+                <button
+                  className="btn btn-circle btn-sm bg-black/50 border-0 text-white hover:bg-black/70"
+                  onClick={() => setCoverZoom((z) => Math.min(5, z + 0.25))}
+                >
+                  <MdZoomIn size={18} />
+                </button>
+              </div>
+            </div>
+
+            {/* Закрыть */}
             <button
-              className="btn btn-sm bg-black/50 border-0 text-white hover:bg-black/70 min-w-[3.5rem]"
-              onClick={() => setCoverZoom(1)}
+              className="absolute top-4 right-4 btn btn-circle btn-sm bg-black/50 border-0 text-white hover:bg-black/70"
+              onClick={closeLightbox}
             >
-              {Math.round(coverZoom * 100)}%
-            </button>
-            <button
-              className="btn btn-circle btn-sm bg-black/50 border-0 text-white hover:bg-black/70"
-              onClick={() => setCoverZoom((z) => Math.min(5, z + 0.25))}
-            >
-              <MdZoomIn size={18} />
+              ✕
             </button>
           </div>
-          <button
-            className="absolute top-4 right-4 btn btn-circle btn-sm bg-black/50 border-0 text-white hover:bg-black/70"
-            onClick={() => { setCoverOpen(false); setCoverZoom(1); }}
-          >
-            ✕
-          </button>
-        </div>
-      )}
+        );
+      })()}
+      </div>
     </div>
   );
 }

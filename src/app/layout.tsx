@@ -22,7 +22,7 @@ export default function RootLayout({
         <link rel="stylesheet" href={googleFontsUrl} />
         <script
           dangerouslySetInnerHTML={{
-            __html: `(function(){try{var s=JSON.parse(localStorage.getItem('reader-settings')||'{}');var m=s.themeMode||'auto';var c=s.themeColor||'default';var d=m==='dark'||(m==='auto'&&matchMedia('(prefers-color-scheme:dark)').matches);var t=(c==='sepia'&&!d)?'sepia':d?'dark':'light';document.documentElement.setAttribute('data-theme',t)}catch(e){}})();`,
+            __html: `(function(){try{var s=JSON.parse(localStorage.getItem('reader-settings')||'{}');var t=s.theme||'sepia';var d=t==='night'?'dim':t;document.documentElement.setAttribute('data-theme',d)}catch(e){}})();`,
           }}
         />
       </head>

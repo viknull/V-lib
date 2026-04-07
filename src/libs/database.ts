@@ -77,6 +77,20 @@ export function getDb(): Database {
     db.exec(`CREATE INDEX IF NOT EXISTS idx_books_lib_year ON books(library_id, year DESC, id) WHERE deleted_at IS NULL`);
     db.exec(`CREATE INDEX IF NOT EXISTS idx_books_lib_dateadded ON books(library_id, date_added DESC, id) WHERE deleted_at IS NULL`);
 
+    // user_reading_list — закладки пользователя с типом (reading/want_to_read/read/not_interested)
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS user_reading_list (
+        id         INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        book_id    INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+        status     TEXT NOT NULL DEFAULT 'want_to_read',
+        created_at INTEGER DEFAULT (unixepoch()),
+        updated_at INTEGER DEFAULT (unixepoch()),
+        UNIQUE(user_id, book_id)
+      )
+    `);
+    db.exec(`CREATE INDEX IF NOT EXISTS idx_reading_list_user ON user_reading_list(user_id, status)`);
+
     // Auto-create book_materials table (added in v3)
     db.exec(`
       CREATE TABLE IF NOT EXISTS book_materials (

@@ -2,7 +2,6 @@
 
 import { useMemo, useState } from 'react';
 import Sidebar from '@/components/Sidebar';
-import TopBar from '@/components/TopBar';
 import { LayoutProvider } from '@/context/LayoutContext';
 
 export default function LibraryLayout({
@@ -27,9 +26,8 @@ export default function LibraryLayout({
           onClose={() => setIsSidebarOpen(false)}
           onLogout={handleLogout}
         />
-        <div className="lg:ml-72">
-          <TopBar />
-          <main className="p-4">{children}</main>
+        <div className="lg:ml-72 overflow-x-hidden">
+          <main className="px-4 pb-4">{children}</main>
         </div>
       </div>
     </LayoutProvider>

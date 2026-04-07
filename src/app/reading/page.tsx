@@ -4,12 +4,14 @@ import { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { Book, ReadingProgress } from '@/types';
 import { MdBook, MdPlayArrow } from 'react-icons/md';
+import { usePageTitle } from '@/hooks/usePageTitle';
 
 interface ReadingBook extends Book {
   progress?: ReadingProgress;
 }
 
 export default function ReadingPage() {
+  usePageTitle('Читаю');
   const router = useRouter();
   const [books, setBooks] = useState<ReadingBook[]>([]);
   const [loading, setLoading] = useState(true);

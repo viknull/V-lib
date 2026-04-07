@@ -371,6 +371,36 @@ export default function FilterPanel({
           />
         )}
 
+        {/* Выбранные фильтры */}
+        {totalSelected > 0 && (
+          <div className="flex flex-wrap gap-1 shrink-0">
+            {selectedGenres.map(genre => (
+              <span key={genre} className="badge badge-primary badge-sm gap-1 max-w-[140px]">
+                <span className="truncate">{genre}</span>
+                <button onClick={() => toggleGenre(genre)} className="hover:text-error flex-shrink-0">×</button>
+              </span>
+            ))}
+            {selectedAuthors.map(author => (
+              <span key={author} className="badge badge-secondary badge-sm gap-1 max-w-[140px]">
+                <span className="truncate">{author}</span>
+                <button onClick={() => toggleAuthor(author)} className="hover:text-error flex-shrink-0">×</button>
+              </span>
+            ))}
+            {selectedSeries.map(series => (
+              <span key={series} className="badge badge-accent badge-sm gap-1 max-w-[140px]">
+                <span className="truncate">{series}</span>
+                <button onClick={() => toggleSeries(series)} className="hover:text-error flex-shrink-0">×</button>
+              </span>
+            ))}
+            {selectedTags.map(tag => (
+              <span key={tag} className="badge badge-ghost badge-sm gap-1 max-w-[140px]">
+                <span className="truncate">#{tag}</span>
+                <button onClick={() => toggleTag(tag)} className="hover:text-error flex-shrink-0">×</button>
+              </span>
+            ))}
+          </div>
+        )}
+
         {/* Контент табов */}
         <div className="flex-1 overflow-y-auto">
           {/* Жанры */}
@@ -486,35 +516,6 @@ export default function FilterPanel({
           )}
         </div>
 
-        {/* Выбранные фильтры */}
-        {totalSelected > 0 && (
-          <div className="flex flex-wrap gap-1 pt-2 border-t border-base-200 shrink-0">
-            {selectedGenres.map(genre => (
-              <span key={genre} className="badge badge-primary badge-sm gap-1">
-                {genre}
-                <button onClick={() => toggleGenre(genre)} className="hover:text-error">×</button>
-              </span>
-            ))}
-            {selectedAuthors.map(author => (
-              <span key={author} className="badge badge-secondary badge-sm gap-1">
-                {author}
-                <button onClick={() => toggleAuthor(author)} className="hover:text-error">×</button>
-              </span>
-            ))}
-            {selectedSeries.map(series => (
-              <span key={series} className="badge badge-accent badge-sm gap-1">
-                {series}
-                <button onClick={() => toggleSeries(series)} className="hover:text-error">×</button>
-              </span>
-            ))}
-            {selectedTags.map(tag => (
-              <span key={tag} className="badge badge-ghost badge-sm gap-1">
-                #{tag}
-                <button onClick={() => toggleTag(tag)} className="hover:text-error">×</button>
-              </span>
-            ))}
-          </div>
-        )}
       </div>
     </div>
   );

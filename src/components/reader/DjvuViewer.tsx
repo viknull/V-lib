@@ -12,8 +12,21 @@ import {
   MdHome, MdList, MdSettings,
   MdArrowBack, MdArrowForward,
   MdAdd, MdRemove,
-  MdCropPortrait, MdViewStream, MdMenuBook,
+  MdCropPortrait, MdMenuBook, MdOutlineBook,
 } from 'react-icons/md';
+
+function IconScrollVertical({ size = 20 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" xmlns="http://www.w3.org/2000/svg">
+      <line x1="4" y1="2" x2="4" y2="9" />
+      <line x1="16" y1="2" x2="16" y2="9" />
+      <line x1="4" y1="9" x2="16" y2="9" />
+      <line x1="4" y1="11" x2="16" y2="11" />
+      <line x1="4" y1="11" x2="4" y2="18" />
+      <line x1="16" y1="11" x2="16" y2="18" />
+    </svg>
+  );
+}
 
 // ─── Типы ────────────────────────────────────────────────────────────────────
 
@@ -899,20 +912,19 @@ export default function DjvuViewer({ book, onProgress, onLoad }: DjvuViewerProps
           {/* Scroll mode + spread */}
           <div className="flex items-center gap-0.5 flex-shrink-0">
             <button
-              className={`btn btn-xs btn-square ${scrollMode === 'page' ? 'btn-primary' : 'btn-ghost'}`}
-              onClick={() => handleScrollModeChange('page')}
-              title="По страницам"
-            ><MdCropPortrait size={15} /></button>
+              className="btn btn-ghost btn-square"
+              onClick={() => handleScrollModeChange(scrollMode === 'page' ? 'scroll' : 'page')}
+              title={scrollMode === 'page' ? 'Прокрутка' : 'По страницам'}
+            >
+              {scrollMode === 'page' ? <IconScrollVertical size={20} /> : <MdCropPortrait size={20} />}
+            </button>
             <button
-              className={`btn btn-xs btn-square ${scrollMode === 'scroll' ? 'btn-primary' : 'btn-ghost'}`}
-              onClick={() => handleScrollModeChange('scroll')}
-              title="Прокрутка"
-            ><MdViewStream size={15} /></button>
-            <button
-              className={`btn btn-xs btn-square ${spreadMode ? 'btn-primary' : 'btn-ghost'}`}
+              className="btn btn-ghost btn-square"
               onClick={handleSpreadToggle}
               title={spreadMode ? 'Убрать разворот' : 'Разворот (2 страницы)'}
-            ><MdMenuBook size={15} /></button>
+            >
+              {spreadMode ? <MdOutlineBook size={20} /> : <MdMenuBook size={20} />}
+            </button>
           </div>
 
           {/* Settings / nav */}

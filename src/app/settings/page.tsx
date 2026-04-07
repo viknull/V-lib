@@ -2,6 +2,7 @@
 
 import React from 'react';
 import { useReaderSettings } from '@/hooks/useReaderSettings';
+import { usePageTitle } from '@/hooks/usePageTitle';
 import { RiFontSize, RiDashboardLine } from 'react-icons/ri';
 import { VscSymbolColor } from 'react-icons/vsc';
 import { LiaHandPointerSolid } from 'react-icons/lia';
@@ -21,6 +22,7 @@ const tabConfig = [
 ];
 
 export default function SettingsPage() {
+  usePageTitle('Настройки');
   const { activePanel, setActivePanel, resetPanelSettings, resetGlobalSettings } =
     useReaderSettings(undefined, undefined);
 

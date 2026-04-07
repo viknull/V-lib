@@ -10,8 +10,6 @@ interface PdfPanelProps {
 const SCROLL_MODES = [
   { value: 'vertical', label: 'Вертикальный' },
   { value: 'page', label: 'Постраничный' },
-  { value: 'horizontal', label: 'Горизонтальный' },
-  { value: 'wrapped', label: 'Сетка' },
 ] as const;
 
 const SPREAD_MODES = [
@@ -49,17 +47,17 @@ export default function PdfPanel({ viewRef }: PdfPanelProps) {
         <label className="label pb-1">
           <span className="label-text font-medium">Режим просмотра</span>
         </label>
-        <div className="grid grid-cols-2 gap-2">
-          {SCROLL_MODES.map(({ value, label }) => (
-            <button
-              key={value}
-              className={`btn btn-sm ${pdfScrollMode === value ? 'btn-primary' : 'btn-outline'}`}
-              onClick={() => updateSetting('pdfScrollMode', value)}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
+        <button
+          className="btn btn-sm btn-outline w-full"
+          onClick={() =>
+            updateSetting(
+              'pdfScrollMode',
+              pdfScrollMode === 'vertical' ? 'page' : 'vertical',
+            )
+          }
+        >
+          {pdfScrollMode === 'page' ? 'Постраничный' : 'Вертикальный скрол'}
+        </button>
       </div>
 
       {/* Разворот страниц */}

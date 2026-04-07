@@ -4,11 +4,14 @@ import { getDb, normalizeYo } from '@/libs/database';
 import { bookService, RELATION_SUBQUERIES } from '@/services/bookService';
 
 const SORT_MAP: Record<string, string> = {
-  title:    'b.title_sort ASC',
-  author:   'b.author_sort ASC, b.title_sort ASC',
-  newest:   'b.updated_at DESC',
-  oldest:   'b.created_at ASC',
-  dateAdded:'b.date_added DESC',
+  title:        'b.title_sort ASC',
+  title_desc:   'b.title_sort DESC',
+  author:       'b.author_sort ASC, b.title_sort ASC',
+  author_desc:  'b.author_sort DESC, b.title_sort ASC',
+  newest:       'b.year DESC, b.title_sort ASC',
+  oldest:       'b.year ASC, b.title_sort ASC',
+  dateAdded:    'b.date_added DESC',
+  dateAdded_asc:'b.date_added ASC',
 };
 
 /**
@@ -22,7 +25,6 @@ const SORT_MAP: Record<string, string> = {
 export async function GET(req: NextRequest) {
   const authResult = await requireAuth(req);
   if (authResult instanceof NextResponse) return authResult;
-  const user = authResult as { userId: number };
 
   const { searchParams } = new URL(req.url);
   const libraryId = Number(searchParams.get('libraryId') ?? 0);
@@ -42,6 +44,7 @@ export async function GET(req: NextRequest) {
   const db = getDb();
 
   // ── 1. Дочерние папки с подсчётом книг через Recursive CTE ──────────────
+  // Note: books table has no user_id column — filter by library_id only
   //
   // Для каждой папки считаем:
   //   directBookCount — книги прямо в ней
@@ -103,9 +106,9 @@ export async function GET(req: NextRequest) {
   if (categoryId == null) {
     const uncategorizedCount = (db.prepare(`
       SELECT COUNT(*) as c FROM books
-      WHERE user_id = ? AND library_id = ? AND deleted_at IS NULL
+      WHERE library_id = ? AND deleted_at IS NULL
         AND id NOT IN (SELECT book_id FROM books_to_categories)
-    `).get(user.userId, libraryId) as { c: number }).c;
+    `).get(libraryId) as { c: number }).c;
 
     if (uncategorizedCount > 0) {
       folders.push({
@@ -135,19 +138,19 @@ export async function GET(req: NextRequest) {
     const countRow = db.prepare(`
       SELECT COUNT(*) as c FROM books b
       JOIN books_to_categories btc ON btc.book_id = b.id
-      WHERE btc.category_id = ? AND b.user_id = ? AND b.deleted_at IS NULL
+      WHERE btc.category_id = ? AND b.library_id = ? AND b.deleted_at IS NULL
       ${searchCond}
-    `).get(categoryId, user.userId, ...searchParams) as { c: number };
+    `).get(categoryId, libraryId, ...searchParams) as { c: number };
     booksTotal = countRow.c;
 
     const rawBooks = db.prepare(`
       SELECT b.* ${RELATION_SUBQUERIES} FROM books b
       JOIN books_to_categories btc ON btc.book_id = b.id
-      WHERE btc.category_id = ? AND b.user_id = ? AND b.deleted_at IS NULL
+      WHERE btc.category_id = ? AND b.library_id = ? AND b.deleted_at IS NULL
       ${searchCond}
       ORDER BY ${orderBy}
       LIMIT ? OFFSET ?
-    `).all(categoryId, user.userId, ...searchParams, limit, offset) as any[];
+    `).all(categoryId, libraryId, ...searchParams, limit, offset) as any[];
     books = rawBooks.map((row) => bookService.mapRow(row));
   }
 

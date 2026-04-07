@@ -286,7 +286,7 @@ export async function runScan(jobId: number, libraryId: number, rootAbsPath: str
               primaryFilePath: file.absPath,
               totalFileSize: file.size,
               pages: metadata.pageCount,
-              dateAdded: Date.now(),
+              dateAdded: Math.floor(Date.now() / 1000),
               libraryId,
             });
 

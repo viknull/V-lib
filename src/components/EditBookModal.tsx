@@ -4,7 +4,7 @@ import { useState, useEffect } from 'react';
 import { Book, BookSection } from '@/types';
 import { Category } from '@/types/library';
 import { MdClose, MdSave, MdCancel, MdContentCopy } from 'react-icons/md';
-import { GENRES, getMainGenres, getSubGenres, getGenreName } from '@/utils/genres';
+import { getGenreName } from '@/utils/genres';
 import { useLibrariesStore } from '@/store/librariesStore';
 import MaterialsManager from '@/components/MaterialsManager';
 
@@ -14,6 +14,7 @@ interface EditBookModalProps {
   onClose: () => void;
   onSave: (bookId: number, updates: Partial<Book> & { categoryIds?: number[] }) => Promise<void>;
   sections?: BookSection[];
+  libraryId?: number;
 }
 
 function formatTs(ts?: number | null): string {
@@ -63,7 +64,7 @@ function CopyableField({ label, value }: { label?: string; value: unknown }) {
   );
 }
 
-export default function EditBookModal({ book, isOpen, onClose, onSave, sections = [] }: EditBookModalProps) {
+export default function EditBookModal({ book, isOpen, onClose, onSave, sections = [], libraryId: initialLibraryId }: EditBookModalProps) {
   const [formData, setFormData] = useState<Partial<Book>>({});
   const [selectedLibraryId, setSelectedLibraryId] = useState<number>(1);
   const [selectedCategoryIds, setSelectedCategoryIds] = useState<number[]>([]);
@@ -76,6 +77,7 @@ export default function EditBookModal({ book, isOpen, onClose, onSave, sections 
   const [expandedCategories, setExpandedCategories] = useState<Set<number>>(new Set());
   const [details, setDetails] = useState<any>(null);
   const [detailsLoading, setDetailsLoading] = useState(false);
+  const [genreGroups, setGenreGroups] = useState<{ group: string; genres: string[] }[]>([]);
 
   useEffect(() => {
     fetchLibraries();
@@ -84,12 +86,13 @@ export default function EditBookModal({ book, isOpen, onClose, onSave, sections 
   // Инициализация формы при открытии
   useEffect(() => {
     if (book && isOpen) {
-      const libId = book.libraryId ?? 1;
+      const libId = initialLibraryId ?? book.libraryId ?? 1;
       setFormData({
         title: book.title || '',
         author: book.author || '',
-        series: book.series || '',
-        seriesIndex: book.seriesIndex,
+        seriesList: book.seriesList && book.seriesList.length > 0
+          ? book.seriesList
+          : book.series ? [{ name: book.series, index: book.seriesIndex, position: 0 }] : [],
         language: book.language || 'ru',
         description: book.description || '',
         genres: book.genres || [],
@@ -102,8 +105,9 @@ export default function EditBookModal({ book, isOpen, onClose, onSave, sections 
       setDetails(null);
       setActiveTab('main');
 
-      // Загружаем категории для текущей библиотеки
+      // Загружаем категории и жанры для текущей библиотеки
       loadCategories(libId);
+      loadGenreGroups(libId);
 
       // Загружаем текущие категории книги
       fetch(`/api/books/${book.id}/categories`)
@@ -120,11 +124,19 @@ export default function EditBookModal({ book, isOpen, onClose, onSave, sections 
       .catch(() => setCategories([]));
   };
 
-  // При смене библиотеки перезагружаем категории и сбрасываем выбранные
+  const loadGenreGroups = (libId: number) => {
+    fetch(`/api/library/filters?libraryId=${libId}`)
+      .then((r) => r.json())
+      .then((d) => setGenreGroups(d.genreGroups || []))
+      .catch(() => setGenreGroups([]));
+  };
+
+  // При смене библиотеки перезагружаем категории/жанры и сбрасываем выбранные
   const handleLibraryChange = (libId: number) => {
     setSelectedLibraryId(libId);
     setSelectedCategoryIds([]);
     loadCategories(libId);
+    loadGenreGroups(libId);
   };
 
   const loadDetails = (bookId: number) => {
@@ -194,8 +206,6 @@ export default function EditBookModal({ book, isOpen, onClose, onSave, sections 
     s.has(id) ? s.delete(id) : s.add(id);
     setExpandedCategories(s);
   };
-
-  const mainGenres = getMainGenres();
 
   // Строим дерево категорий для отображения
   const rootCategories = categories.filter((c) => c.parentId == null);
@@ -310,27 +320,58 @@ export default function EditBookModal({ book, isOpen, onClose, onSave, sections 
                 />
               </div>
 
-              <div className="grid grid-cols-2 gap-4">
-                <div className="form-control">
-                  <label className="label"><span className="label-text font-medium">Серия</span></label>
-                  <input
-                    type="text"
-                    className="input input-bordered"
-                    value={formData.series ?? ''}
-                    onChange={(e) => handleChange('series', e.target.value)}
-                    placeholder="Название серии"
-                  />
-                </div>
-                <div className="form-control">
-                  <label className="label"><span className="label-text font-medium">№ в серии</span></label>
-                  <input
-                    type="number"
-                    className="input input-bordered"
-                    value={formData.seriesIndex || ''}
-                    onChange={(e) => handleChange('seriesIndex', e.target.value ? parseFloat(e.target.value) : undefined)}
-                    placeholder="0"
-                    min="0"
-                  />
+              <div className="form-control">
+                <label className="label">
+                  <span className="label-text font-medium">Серии</span>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-xs"
+                    onClick={() => handleChange('seriesList', [...(formData.seriesList || []), { name: '', index: undefined, position: (formData.seriesList?.length ?? 0) }])}
+                  >
+                    + Добавить серию
+                  </button>
+                </label>
+                <div className="space-y-2">
+                  {(formData.seriesList || []).map((s, i) => (
+                    <div key={i} className="grid grid-cols-[1fr_100px_auto] gap-2 items-center">
+                      <input
+                        type="text"
+                        className="input input-bordered input-sm"
+                        value={s.name}
+                        onChange={(e) => {
+                          const list = [...(formData.seriesList || [])];
+                          list[i] = { ...list[i], name: e.target.value };
+                          handleChange('seriesList', list);
+                        }}
+                        placeholder="Название серии"
+                      />
+                      <input
+                        type="number"
+                        className="input input-bordered input-sm"
+                        value={s.index ?? ''}
+                        onChange={(e) => {
+                          const list = [...(formData.seriesList || [])];
+                          list[i] = { ...list[i], index: e.target.value ? parseFloat(e.target.value) : undefined };
+                          handleChange('seriesList', list);
+                        }}
+                        placeholder="№"
+                        min="0"
+                      />
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm text-error px-2"
+                        onClick={() => {
+                          const list = (formData.seriesList || []).filter((_, j) => j !== i);
+                          handleChange('seriesList', list);
+                        }}
+                      >
+                        ×
+                      </button>
+                    </div>
+                  ))}
+                  {(!formData.seriesList || formData.seriesList.length === 0) && (
+                    <p className="text-sm text-base-content/40 italic">Нет серий</p>
+                  )}
                 </div>
               </div>
 
@@ -380,47 +421,41 @@ export default function EditBookModal({ book, isOpen, onClose, onSave, sections 
                   ))}
                 </div>
               )}
-              <div className="space-y-2">
-                {mainGenres.map((genre) => {
-                  const subs = getSubGenres(genre.id);
-                  const isExpanded = expandedGenres.has(genre.id);
-                  return (
-                    <div key={genre.id} className="border border-base-200 rounded-lg">
-                      <div className="flex items-center justify-between p-3">
-                        <label className="flex items-center gap-2 cursor-pointer flex-1">
-                          <input
-                            type="checkbox"
-                            className="checkbox checkbox-sm"
-                            checked={formData.genres?.includes(genre.id)}
-                            onChange={() => handleGenreToggle(genre.id)}
-                          />
-                          <span className="font-medium">{genre.name}</span>
-                        </label>
-                        {subs.length > 0 && (
-                          <button className="btn btn-ghost btn-xs" onClick={() => toggleGenreExpand(genre.id)}>
-                            {isExpanded ? '▲' : '▼'}
-                          </button>
+              {genreGroups.length === 0 ? (
+                <p className="text-sm text-base-content/40 italic py-4 text-center">Жанры не найдены</p>
+              ) : (
+                <div className="space-y-2">
+                  {genreGroups.map((group) => {
+                    const isExpanded = expandedGenres.has(group.group);
+                    return (
+                      <div key={group.group} className="border border-base-200 rounded-lg">
+                        <button
+                          className="flex items-center justify-between w-full p-3 text-left"
+                          onClick={() => toggleGenreExpand(group.group)}
+                        >
+                          <span className="font-medium">{group.group}</span>
+                          <span className="text-base-content/40 text-xs">{isExpanded ? '▲' : '▼'}</span>
+                        </button>
+                        {isExpanded && (
+                          <div className="p-3 pt-0 grid grid-cols-2 md:grid-cols-3 gap-2">
+                            {group.genres.map((genreId) => (
+                              <label key={genreId} className="flex items-center gap-2 cursor-pointer text-sm">
+                                <input
+                                  type="checkbox"
+                                  className="checkbox checkbox-xs"
+                                  checked={formData.genres?.includes(genreId)}
+                                  onChange={() => handleGenreToggle(genreId)}
+                                />
+                                <span>{getGenreName(genreId)}</span>
+                              </label>
+                            ))}
+                          </div>
                         )}
                       </div>
-                      {isExpanded && subs.length > 0 && (
-                        <div className="p-3 pt-0 grid grid-cols-2 md:grid-cols-3 gap-2">
-                          {subs.map((sub) => (
-                            <label key={sub.id} className="flex items-center gap-2 cursor-pointer text-sm">
-                              <input
-                                type="checkbox"
-                                className="checkbox checkbox-xs"
-                                checked={formData.genres?.includes(sub.id)}
-                                onChange={() => handleGenreToggle(sub.id)}
-                              />
-                              <span>{sub.name}</span>
-                            </label>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           )}
 

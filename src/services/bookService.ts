@@ -157,7 +157,7 @@ function clearBookRelations(db: any, bookId: number) {
   db.prepare(`DELETE FROM book_authors WHERE book_id = ?`).run(bookId);
   db.prepare(`DELETE FROM book_genres WHERE book_id = ?`).run(bookId);
   db.prepare(`DELETE FROM book_tags WHERE book_id = ?`).run(bookId);
-  db.prepare(`DELETE FROM book_series WHERE book_id = ?`).run(bookId);
+  // book_series is handled separately in the seriesChanged block
 }
 
 export const bookService = {
@@ -173,7 +173,7 @@ export const bookService = {
       authors?: string[];
       series?: string[];
       tags?: string[];
-      sortBy?: 'year' | 'year_asc' | 'title' | 'title_desc' | 'author' | 'author_desc' | 'dateAdded' | 'dateAdded_asc';
+      sortBy?: 'year' | 'year_asc' | 'newest' | 'oldest' | 'title' | 'title_desc' | 'author' | 'author_desc' | 'dateAdded' | 'dateAdded_asc';
       libraryId?: number;
     } = {}
   ): { books: Book[]; total: number } {
@@ -255,7 +255,9 @@ export const bookService = {
     // For year ASC we add CASE to push NULLs to the end.
     let orderBy = 'b.year DESC';
     switch (sortBy) {
-      case 'year_asc':      orderBy = 'CASE WHEN b.year IS NULL THEN 1 ELSE 0 END, b.year ASC'; break;
+      case 'newest':        orderBy = 'b.year DESC'; break;
+      case 'year_asc':
+      case 'oldest':        orderBy = 'CASE WHEN b.year IS NULL THEN 1 ELSE 0 END, b.year ASC'; break;
       case 'title':         orderBy = 'b.title_sort ASC'; break;
       case 'title_desc':    orderBy = 'b.title_sort DESC'; break;
       case 'author':        orderBy = 'b.author_sort ASC, b.title_sort ASC'; break;

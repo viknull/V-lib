@@ -18,10 +18,24 @@ export const progressService = {
    */
   saveProgress(progress: ReadingProgress & { userId: number; bookId: number }): void {
     const db = getDb();
-    
+
+    // Авто-добавление в закладки со статусом "reading",
+    // если записи ещё нет или статус "want_to_read"
+    const rlRow = db.prepare(
+      `SELECT status FROM user_reading_list WHERE user_id = ? AND book_id = ?`
+    ).get(progress.userId, progress.bookId) as { status: string } | undefined;
+
+    if (!rlRow || rlRow.status === 'want_to_read') {
+      db.prepare(`
+        INSERT INTO user_reading_list (user_id, book_id, status, updated_at)
+        VALUES (?, ?, 'reading', unixepoch())
+        ON CONFLICT(user_id, book_id) DO UPDATE SET status = 'reading', updated_at = unixepoch()
+      `).run(progress.userId, progress.bookId);
+    }
+
     // Проверяем, есть ли уже прогресс
     const existing = db.prepare(`
-      SELECT * FROM reading_progress 
+      SELECT * FROM reading_progress
       WHERE user_id = ? AND book_id = ?
     `).get(progress.userId, progress.bookId);
     

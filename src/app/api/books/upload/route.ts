@@ -17,6 +17,19 @@ import { mkdir, writeFile, stat } from 'fs/promises';
 
 const MAX_FILE_SIZE = 500 * 1024 * 1024; // 500 MB
 
+/** Returns the id of the virtual "upload" source, creating it if absent. */
+function getUploadSourceId(): number {
+  const db = getDb();
+  const existing = db.prepare(
+    `SELECT id FROM sources WHERE type = 'upload' LIMIT 1`
+  ).get() as { id: number } | undefined;
+  if (existing) return existing.id;
+  const result = db.prepare(
+    `INSERT INTO sources (type, name, config, status) VALUES ('upload', 'Direct Upload', '{}', 'active')`
+  ).run();
+  return result.lastInsertRowid as number;
+}
+
 const FORMAT_MAP: Record<string, string> = {
   epub: 'EPUB', fb2: 'FB2', fbz: 'FBZ', pdf: 'PDF',
   mobi: 'MOBI', azw: 'AZW', azw3: 'AZW3', cbz: 'CBZ',
@@ -110,6 +123,8 @@ export async function POST(request: NextRequest) {
     const fileMtime = Math.floor(stats.mtimeMs / 1000);
 
     // Check for duplicate by hash
+    const uploadSourceId = getUploadSourceId();
+
     const existingByHash = bookService.findByMd5(hash);
     if (existingByHash) {
       if (existingByHash.deletedAt) {
@@ -117,7 +132,7 @@ export async function POST(request: NextRequest) {
       }
       bookFileService.createIfNotExists({
         bookId: existingByHash.id!,
-        sourceId: 0,
+        sourceId: uploadSourceId,
         format: format.toLowerCase(),
         filePath,
         fileSize: file.size,
@@ -164,14 +179,14 @@ export async function POST(request: NextRequest) {
       seriesIndex: metadata.seriesIndex,
       coverPath: metadata.coverImageBlobUrl ? `/api/covers/${hash}` : null,
       pages: metadata.pageCount,
-      dateAdded: Date.now(),
+      dateAdded: Math.floor(Date.now() / 1000),
       libraryId,
     });
 
     // Create the book file entry
     bookFileService.create({
       bookId: book.id!,
-      sourceId: 0,
+      sourceId: uploadSourceId,
       format: format.toLowerCase(),
       filePath,
       fileSize: file.size,

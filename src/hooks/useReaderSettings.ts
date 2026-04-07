@@ -37,16 +37,14 @@ export function useReaderSettings(bookId?: string, viewRef?: RefObject<any>) {
       textIndent,
       fullJustification,
       hyphenation,
-      themeMode,
-      themeColor,
+      theme,
       customBgColor,
       customTextColor,
       overrideColor,
       invertImgColorInDark,
     } = settings;
 
-    const isDarkMode = themeMode === 'dark' ||
-      (themeMode === 'auto' && typeof window !== 'undefined' && window.matchMedia('(prefers-color-scheme: dark)').matches);
+    const isDarkMode = theme === 'dark' || theme === 'night';
 
     let css = `@import url('${getGoogleFontsUrl()}');\n`;
 
@@ -121,39 +119,10 @@ export function useReaderSettings(bookId?: string, viewRef?: RefObject<any>) {
 
     // Color/theme styles for book content
     if (overrideColor) {
-      type ThemeColors = { bg: string; text: string; };
-      const colorMap: Record<string, Record<string, ThemeColors>> = {
-        default: {
-          light: { bg: '#ffffff', text: '#1a1a1a' },
-          dark:  { bg: '#1a1a1a', text: '#e8e8e8' },
-        },
-        sepia: {
-          light: { bg: '#f8f1e3', text: '#4a3728' },
-          dark:  { bg: '#2d2015', text: '#d4b896' },
-        },
-        optimal: {
-          light: { bg: '#faf6ee', text: '#3d3427' },
-          dark:  { bg: '#2a2318', text: '#d6cbba' },
-        },
-        green: {
-          light: { bg: '#eaf5ea', text: '#1a3a1a' },
-          dark:  { bg: '#0f2010', text: '#b0d4b0' },
-        },
-        blue: {
-          light: { bg: '#eaf0fa', text: '#1a2a4a' },
-          dark:  { bg: '#0f1a2d', text: '#b0c4e8' },
-        },
-        custom: {
-          light: { bg: customBgColor, text: customTextColor },
-          dark:  { bg: customBgColor, text: customTextColor },
-        },
-      };
-      const mode = isDarkMode ? 'dark' : 'light';
-      const colors = colorMap[themeColor]?.[mode] || colorMap.default[mode];
       css += `
         html, body {
-          background-color: ${colors.bg} !important;
-          color: ${colors.text} !important;
+          background-color: ${customBgColor} !important;
+          color: ${customTextColor} !important;
         }
         * { color: inherit !important; }
         a { color: inherit !important; }
@@ -170,20 +139,8 @@ export function useReaderSettings(bookId?: string, viewRef?: RefObject<any>) {
 
   // Apply the DaisyUI app theme
   const applyAppTheme = useCallback((settings: ReaderViewSettings) => {
-    const { themeMode, themeColor } = settings;
-    const isDarkMode = themeMode === 'dark' ||
-      (themeMode === 'auto' && typeof window !== 'undefined' && window.matchMedia('(prefers-color-scheme: dark)').matches);
-
-    let theme: string;
-    if (themeColor === 'sepia' && !isDarkMode) {
-      theme = 'sepia';
-    } else if (isDarkMode) {
-      theme = 'dark';
-    } else {
-      theme = 'light';
-    }
-
-    document.documentElement.setAttribute('data-theme', theme);
+    const daisyTheme = settings.theme === 'night' ? 'dim' : settings.theme;
+    document.documentElement.setAttribute('data-theme', daisyTheme);
   }, []);
 
   // Apply all settings to the book renderer in one call
@@ -266,8 +223,7 @@ export function useReaderSettings(bookId?: string, viewRef?: RefObject<any>) {
 
   return {
     viewSettings,
-    themeMode: store.themeMode,
-    themeColor: store.themeColor,
+    theme: store.theme,
 
     updateSetting,
     applyAllSettings,
@@ -285,8 +241,7 @@ export function useReaderSettings(bookId?: string, viewRef?: RefObject<any>) {
     fontPanelView: store.fontPanelView,
     setFontPanelView: store.setFontPanelView,
 
-    setThemeMode: store.setThemeMode,
-    setThemeColor: store.setThemeColor,
+    setTheme: store.setTheme,
 
     resetPanelSettings: store.resetPanelSettings,
     resetGlobalSettings: store.resetGlobalSettings,

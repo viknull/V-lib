@@ -1,7 +1,7 @@
 'use client';
 
 import { create } from 'zustand';
-import { ReaderViewSettings, ThemeMode } from '@/types';
+import { ReaderViewSettings, AppTheme } from '@/types';
 
 const STORAGE_KEY = 'reader-settings';
 
@@ -45,8 +45,7 @@ const defaultViewSettings: ReaderViewSettings = {
   vertical: false,
 
   // Цвета и темы
-  themeMode: 'auto' as ThemeMode,
-  themeColor: 'sepia',
+  theme: 'sepia' as AppTheme,
   customBgColor: '#faf6ee',
   customTextColor: '#3d3427',
   overrideColor: true,
@@ -106,8 +105,7 @@ const defaultViewSettings: ReaderViewSettings = {
 
 interface ReaderSettingsState {
   // Глобальные настройки
-  themeMode: ThemeMode;
-  themeColor: string;
+  theme: AppTheme;
   globalViewSettings: ReaderViewSettings;
   
   // Настройки для конкретной книги (по bookId)
@@ -124,8 +122,7 @@ interface ReaderSettingsState {
   saveSettings: () => void;
   
   // Глобальные настройки
-  setThemeMode: (mode: ThemeMode) => void;
-  setThemeColor: (color: string) => void;
+  setTheme: (theme: AppTheme) => void;
   setGlobalViewSettings: (settings: Partial<ReaderViewSettings>) => void;
   
   // Настройки книги
@@ -166,8 +163,7 @@ const saveToStorage = (state: Partial<ReaderSettingsState>) => {
   
   try {
     const toSave = {
-      themeMode: state.themeMode,
-      themeColor: state.themeColor,
+      theme: state.theme,
       globalViewSettings: state.globalViewSettings,
       bookSettings: state.bookSettings,
     };
@@ -183,8 +179,7 @@ export const useReaderSettingsStore = create<ReaderSettingsState>((set, get) => 
   
   return {
     // Глобальные настройки
-    themeMode: stored.themeMode || 'auto',
-    themeColor: stored.themeColor || 'default',
+    theme: (stored as any).theme || 'sepia',
     // Merge with defaults so new fields added after a user's first save are populated
     globalViewSettings: stored.globalViewSettings
       ? { ...defaultViewSettings, ...stored.globalViewSettings }
@@ -210,8 +205,7 @@ export const useReaderSettingsStore = create<ReaderSettingsState>((set, get) => 
     loadSettings: () => {
       const stored = loadFromStorage();
       set({
-        themeMode: stored.themeMode || 'auto',
-        themeColor: stored.themeColor || 'default',
+        theme: (stored as any).theme || 'sepia',
         globalViewSettings: stored.globalViewSettings || { ...defaultViewSettings },
         bookSettings: stored.bookSettings || {},
       });
@@ -223,20 +217,26 @@ export const useReaderSettingsStore = create<ReaderSettingsState>((set, get) => 
     },
     
     // Глобальные настройки
-    setThemeMode: (mode) => {
-      set({ themeMode: mode });
-      const isDarkMode = mode === 'dark' || (mode === 'auto' && window.matchMedia('(prefers-color-scheme: dark)').matches);
-      const color = get().themeColor;
-      const theme = (color === 'sepia' && !isDarkMode) ? 'sepia' : isDarkMode ? 'dark' : 'light';
-      document.documentElement.setAttribute('data-theme', theme);
-      saveToStorage(get());
-    },
-
-    setThemeColor: (color) => {
-      set({ themeColor: color });
-      const isDarkMode = get().themeMode === 'dark' || (get().themeMode === 'auto' && window.matchMedia('(prefers-color-scheme: dark)').matches);
-      const theme = (color === 'sepia' && !isDarkMode) ? 'sepia' : isDarkMode ? 'dark' : 'light';
-      document.documentElement.setAttribute('data-theme', theme);
+    setTheme: (theme) => {
+      const themeDefaults: Record<string, { bg: string; text: string }> = {
+        light: { bg: '#faf6ee',  text: '#3d3427' },
+        dark:  { bg: '#1f2937',  text: '#e5e7eb' },
+        sepia: { bg: '#f8f1e3',  text: '#4a3728' },
+        night: { bg: '#1e2030',  text: '#c0caf5' },
+        nord:  { bg: '#eceff4',  text: '#2e3440' },
+      };
+      const colors = themeDefaults[theme] || themeDefaults.light;
+      set((state) => ({
+        theme,
+        globalViewSettings: {
+          ...state.globalViewSettings,
+          theme,
+          customBgColor: colors.bg,
+          customTextColor: colors.text,
+        },
+      }));
+      const daisyTheme = theme === 'night' ? 'dim' : theme;
+      document.documentElement.setAttribute('data-theme', daisyTheme);
       saveToStorage(get());
     },
     
@@ -301,10 +301,9 @@ export const useReaderSettingsStore = create<ReaderSettingsState>((set, get) => 
     
     // Сброс
     resetGlobalSettings: () => {
-      set({ 
+      set({
         globalViewSettings: { ...defaultViewSettings },
-        themeMode: 'auto',
-        themeColor: 'default',
+        theme: 'sepia',
       });
       saveToStorage(get());
     },
@@ -360,8 +359,7 @@ export const useReaderSettingsStore = create<ReaderSettingsState>((set, get) => 
           break;
         case 'Color':
           resetSettings = {
-            themeMode: defaultViewSettings.themeMode,
-            themeColor: defaultViewSettings.themeColor,
+            theme: defaultViewSettings.theme,
             overrideColor: defaultViewSettings.overrideColor,
             invertImgColorInDark: defaultViewSettings.invertImgColorInDark,
             backgroundTextureId: defaultViewSettings.backgroundTextureId,

@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
+import { usePageTitle } from '@/hooks/usePageTitle';
 import { Category, Library } from '@/types/library';
 import type { Source, SourceType, ImportJob } from '@/types/library';
 import {
@@ -272,6 +273,13 @@ function SourceConfigForm({
               placeholder="/data/books"
               value={config.books_path || ''}
               onChange={(e) => set('books_path', e.target.value)}/>
+          </div>
+          <div className="form-control">
+            <label className="label py-1"><span className="label-text text-sm">Путь к обложкам</span></label>
+            <input type="text" className="input input-bordered input-sm font-mono"
+              placeholder="/data/covers"
+              value={config.covers_path || ''}
+              onChange={(e) => set('covers_path', e.target.value)}/>
           </div>
         </>
       );
@@ -1024,6 +1032,7 @@ function SourceDetailPanel({ source }: { source: Source }) {
 type Tab = 'libraries' | 'categories' | 'sources';
 
 export default function AdminPage() {
+  usePageTitle('Администрирование');
   const router = useRouter();
   const { libraries, fetchLibraries, invalidate } = useLibrariesStore();
   const [activeTab, setActiveTab] = useState<Tab>('libraries');

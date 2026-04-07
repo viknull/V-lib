@@ -23,6 +23,7 @@ interface LibraryFiltersState {
   setAllFilters: (genres: string[], authors: string[], series: string[], tags: string[]) => void;
   setFiltersMeta: (genres: string[], genreGroups: GenreGroup[], authorCount: number, seriesCount: number, tagCount: number) => void;
   clearAll: () => void;
+  resetFilters: () => void;
 }
 
 export const useLibraryFiltersStore = create<LibraryFiltersState>((set) => ({
@@ -46,4 +47,8 @@ export const useLibraryFiltersStore = create<LibraryFiltersState>((set) => ({
     set({ availableGenres: genres, genreGroups, authorCount, seriesCount, tagCount }),
   clearAll: () =>
     set((s) => ({ selectedGenres: [], selectedAuthors: [], selectedSeries: [], selectedTags: [], filterVersion: s.filterVersion + 1 })),
+  // Сбрасывает фильтры без инкремента filterVersion — для переключения библиотеки,
+  // чтобы не триггерить URL-синхронизацию старой страницы
+  resetFilters: () =>
+    set({ selectedGenres: [], selectedAuthors: [], selectedSeries: [], selectedTags: [] }),
 }));

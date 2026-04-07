@@ -541,7 +541,8 @@ const GENRE_GROUP_TO_LIBRARY: Record<string, string> = {
   'Бизнес': 'business',
 
   // ── fiction ──
-  'Проза и поэзия': 'fiction',
+  'Проза и поэзия': 'fiction', // legacy name
+  'Проза': 'fiction',
   'Художественная литература': 'fiction', // legacy name
   'Фантастика': 'fiction',
   'Фэнтези': 'fiction',

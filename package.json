@@ -12,6 +12,9 @@
     "db:migrate-genres": "tsx scripts/migrate-genre-hierarchy.ts",
     "db:migrate-memberships": "tsx scripts/migrate-library-memberships.ts",
     "db:migrate-series": "tsx scripts/migrate-series-junction.ts",
+    "db:migrate-cover-check": "tsx scripts/migrate-catalog-cover-check.ts",
+    "catalog:match-covers": "tsx scripts/match-catalog-covers.ts",
+    "catalog:rename-covers": "tsx scripts/rename-catalog-covers.ts",
     "db:seed": "tsx scripts/seed.ts",
     "db:seed-v2": "tsx scripts/seed-libraries-v2.ts",
     "copy-foliate": "node scripts/copy-foliate.js"
@@ -29,6 +32,7 @@
     "foliate-js": "file:./foliate-js",
     "jose": "^6.2.1",
     "jsonwebtoken": "^9.0.2",
+    "marked": "^17.0.6",
     "mysql2": "^3.20.0",
     "next": "16.0.10",
     "node-7z": "^3.0.0",

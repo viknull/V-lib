@@ -6,19 +6,12 @@ import { Library, FolderItem, Category } from '@/types/library';
 import { Book } from '@/types';
 import FolderCard from '@/components/FolderCard';
 import BookCard from '@/components/BookCard';
-import { MdArrowBack, MdGridView, MdViewList, MdSort, MdSearch } from 'react-icons/md';
+import { MdArrowBack } from 'react-icons/md';
 import { useLibrariesStore } from '@/store/librariesStore';
 import TopBar from '@/components/TopBar';
+import BookListControls from '@/components/BookListControls';
 
-type SortBy = 'title' | 'author' | 'newest' | 'oldest' | 'dateAdded';
-
-const SORT_LABELS: Record<SortBy, string> = {
-  title:     'По названию',
-  author:    'По автору',
-  newest:    'Сначала новые',
-  oldest:    'Сначала старые',
-  dateAdded: 'По дате добавления',
-};
+type SortBy = 'title' | 'title_desc' | 'author' | 'author_desc' | 'newest' | 'oldest' | 'dateAdded' | 'dateAdded_asc';
 
 const LIMIT = 48;
 
@@ -133,9 +126,8 @@ export default function FolderPage({
     searchTimer.current = setTimeout(() => loadBooks(value, 1), 350);
   };
 
-  const handleSortChange = (s: SortBy) => {
-    setSortBy(s);
-    localStorage.setItem('folder_sortBy', s);
+  const handleSortChange = (s: string) => {
+    setSortBy(s as SortBy);
     setPage(1);
     // useEffect с sortBy сам вызовет loadBooks
   };
@@ -204,70 +196,38 @@ export default function FolderPage({
       </TopBar>
 
       {/* ── Панель инструментов ────────────────────────── */}
-      <div className="flex flex-wrap items-center gap-2 mb-6">
-        {/* Назад */}
-        <button
-          onClick={() => {
-            if (category?.parentId) {
-              router.push(`/lib/${librarySlug}/folders/${category.parentId}`);
-            } else {
-              router.push(`/lib/${librarySlug}/folders`);
-            }
-          }}
-          className="btn btn-ghost btn-sm gap-1"
-        >
-          <MdArrowBack size={16} />
-          Назад
-        </button>
-
-        {/* Поиск */}
-        <label className="input input-bordered input-sm flex items-center gap-2 flex-1 min-w-[180px]">
-          <MdSearch size={16} className="text-base-content/40 shrink-0" />
-          <input
-            type="search"
-            placeholder="Поиск по названию или автору..."
-            className="grow bg-transparent outline-none"
-            value={searchQuery}
-            onChange={(e) => handleSearchChange(e.target.value)}
-          />
-        </label>
-
-        {/* Сортировка */}
-        <div className="dropdown dropdown-end">
-          <div tabIndex={0} className="btn btn-sm btn-ghost gap-1">
-            <MdSort size={16} />
-            {SORT_LABELS[sortBy]}
-          </div>
-          <ul tabIndex={0} className="dropdown-content z-[50] menu p-2 shadow bg-base-100 rounded-box w-52">
-            {(Object.keys(SORT_LABELS) as SortBy[]).map((s) => (
-              <li key={s}>
-                <a
-                  className={sortBy === s ? 'active' : ''}
-                  onClick={() => handleSortChange(s)}
-                >
-                  {SORT_LABELS[s]}
-                </a>
-              </li>
-            ))}
-          </ul>
-        </div>
-
-        {/* Вид */}
-        <div className="flex items-center gap-1">
+      <BookListControls
+        className="mb-6"
+        searchQuery={searchQuery}
+        onSearchChange={handleSearchChange}
+        sortBy={sortBy}
+        onSortChange={handleSortChange}
+        sortStorageKey="folder_sortBy"
+        sortGroups={[
+          { base: 'year',      desc: 'newest',      asc: 'oldest',        label: 'Год выхода' },
+          { base: 'title',     desc: 'title_desc',  asc: 'title',         label: 'Название' },
+          { base: 'author',    desc: 'author_desc', asc: 'author',        label: 'Автор' },
+          { base: 'dateAdded', desc: 'dateAdded',   asc: 'dateAdded_asc', label: 'Дата добавления' },
+        ]}
+        viewMode={viewMode}
+        onViewModeChange={setViewMode}
+        viewModeStorageKey="library_viewMode"
+        leading={
           <button
-            className={`btn btn-sm ${viewMode === 'grid' ? 'btn-active' : 'btn-ghost'}`}
-            onClick={() => { setViewMode('grid'); localStorage.setItem('library_viewMode', 'grid'); }}
+            onClick={() => {
+              if (category?.parentId) {
+                router.push(`/lib/${librarySlug}/folders/${category.parentId}`);
+              } else {
+                router.push(`/lib/${librarySlug}/folders`);
+              }
+            }}
+            className="btn btn-ghost btn-sm gap-1"
           >
-            <MdGridView size={18} />
+            <MdArrowBack size={16} />
+            Назад
           </button>
-          <button
-            className={`btn btn-sm ${viewMode === 'list' ? 'btn-active' : 'btn-ghost'}`}
-            onClick={() => { setViewMode('list'); localStorage.setItem('library_viewMode', 'list'); }}
-          >
-            <MdViewList size={18} />
-          </button>
-        </div>
-      </div>
+        }
+      />
 
       {/* ── Дочерние папки (скрываем при поиске) ────────── */}
       {folders.length > 0 && !searchQuery && (
@@ -345,6 +305,7 @@ export default function FolderPage({
                     key={book.id}
                     book={book}
                     viewMode="grid"
+                    href={`/lib/${librarySlug}/book/${book.id}`}
                     onClick={() => router.push(`/lib/${librarySlug}/book/${book.id}`)}
                     onDelete={() => {}}
                   />
@@ -358,6 +319,7 @@ export default function FolderPage({
                     key={book.id}
                     book={book}
                     viewMode="list"
+                    href={`/lib/${librarySlug}/book/${book.id}`}
                     onClick={() => router.push(`/lib/${librarySlug}/book/${book.id}`)}
                     onDelete={() => {}}
                   />

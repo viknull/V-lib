@@ -4,7 +4,7 @@ import clsx from 'clsx';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import { useState, useEffect } from 'react';
-import { MdSettings, MdLogout, MdAdminPanelSettings } from 'react-icons/md';
+import { MdSettings, MdLogout, MdAdminPanelSettings, MdBookmarks } from 'react-icons/md';
 import { useLibraryFiltersStore } from '@/store/libraryFiltersStore';
 import { useLibrariesStore } from '@/store/librariesStore';
 import FilterPanel from '@/components/FilterPanel';
@@ -38,6 +38,7 @@ export default function Sidebar({ isOpen, onClose, onLogout }: SidebarProps) {
   } = useLibraryFiltersStore();
 
   const navItems = [
+    { href: '/bookmarks', label: 'Закладки', icon: MdBookmarks },
     { href: '/settings', label: 'Настройки', icon: MdSettings },
     ...(isAdmin ? [{ href: '/admin', label: 'Администрирование', icon: MdAdminPanelSettings }] : []),
   ];

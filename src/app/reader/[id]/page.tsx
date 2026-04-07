@@ -3,27 +3,35 @@
 import { useEffect, useState, useCallback, useRef } from 'react';
 import { useRouter, useParams } from 'next/navigation';
 import { Book, BookMaterial } from '@/types';
+import { usePageTitle } from '@/hooks/usePageTitle';
 import FoliateViewer from '@/components/FoliateViewer';
 import PdfViewer from '@/components/reader/PdfViewer';
 import DjvuViewer from '@/components/reader/DjvuViewer';
-import MaterialNotification from '@/components/reader/MaterialNotification';
+import MaterialFloatButton from '@/components/reader/MaterialFloatButton';
 import { MdArrowBack } from 'react-icons/md';
-
-const DISMISSED_KEY = (bookId: string) => `dismissed_materials_${bookId}`;
 
 export default function ReaderPage() {
   const router = useRouter();
   const params = useParams<{ id: string }>();
   const [book, setBook] = useState<Book | null>(null);
+  usePageTitle(book?.title ?? null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const saveTimeoutRef = useRef<NodeJS.Timeout | null>(null);
   const materialsRef = useRef<BookMaterial[]>([]);
+  const [allMaterials, setAllMaterials] = useState<BookMaterial[]>([]);
+  const dismissedRef = useRef<Set<number>>(new Set());
+  // true после onLoad — до этого прогресс-ивенты это начальная навигация, материалы не проверяем
+  const isReadyRef   = useRef(false);
   const [activeNotifications, setActiveNotifications] = useState<BookMaterial[]>([]);
-  // null = первый ивент (инициализация без показа уведомлений)
   const prevFractionRef = useRef<number | null>(null);
 
   useEffect(() => {
+    // Сброс при смене книги
+    isReadyRef.current = false;
+    prevFractionRef.current = null;
+    dismissedRef.current = new Set();
+    setActiveNotifications([]);
     loadBook();
     loadMaterials();
   }, [params.id]);
@@ -47,6 +55,7 @@ export default function ReaderPage() {
       if (res.ok) {
         const data = await res.json();
         materialsRef.current = data.materials ?? [];
+        setAllMaterials(data.materials ?? []);
       }
     } catch {
       // non-critical
@@ -63,44 +72,46 @@ export default function ReaderPage() {
       clearTimeout(saveTimeoutRef.current);
     }
 
-    // Check materials for notifications
-    const prev = prevFractionRef.current;
-    const curr = progress.fraction;
-    prevFractionRef.current = curr;
+    // Пока книга не закончила начальную навигацию — не трогаем материалы
+    if (isReadyRef.current) {
+      const prev = prevFractionRef.current;
+      const curr = progress.fraction;
+      prevFractionRef.current = curr;
 
-    // Первый ивент — только инициализируем позицию, ничего не показываем.
-    // Это предотвращает ретроактивный показ материалов при возврате к книге.
-    if (prev !== null) {
-      const dismissed = new Set<number>(
-        JSON.parse(sessionStorage.getItem(DISMISSED_KEY(params.id)) ?? '[]')
-      );
-      const triggered: BookMaterial[] = [];
-
-      for (const m of materialsRef.current) {
-        if (dismissed.has(m.id)) continue;
-        let match = false;
-
-        if (m.progressPercent != null) {
-          if (curr > prev) {
-            // Движение вперёд: показать если точка привязки попала в пройденный отрезок (prev, curr]
-            match = m.progressPercent > prev && m.progressPercent <= curr;
+      if (prev !== null) {
+        // ── Новые материалы ───────────────────────────────────────────────────
+        const triggered: BookMaterial[] = [];
+        for (const m of materialsRef.current) {
+          if (dismissedRef.current.has(m.id)) continue;
+          let match = false;
+          if (m.progressPercent != null) {
+            // Диапазон [progressPercent, progressPercent + 0.01] — работает в обе стороны
+            match = curr >= m.progressPercent && curr <= m.progressPercent + 0.01;
+          } else if (m.sectionIndex != null) {
+            match = m.sectionIndex === progress.sectionId;
+          } else if (m.locationCfi != null) {
+            match = m.locationCfi === progress.cfi;
           }
-          // При движении назад — не показываем (пользователь листает обратно)
-        } else if (m.sectionIndex != null) {
-          match = m.sectionIndex === progress.sectionId;
-        } else if (m.locationCfi != null) {
-          match = m.locationCfi === progress.cfi;
+          if (match) triggered.push(m);
         }
+        // В dismissed добавляем только locationCfi — точечные, показываем раз за сессию.
+        // sectionIndex и progressPercent диапазонные — показываем при каждом входе, cleanup убирает при уходе.
+        triggered.forEach((m) => { if (m.locationCfi != null) dismissedRef.current.add(m.id); });
 
-        if (match) triggered.push(m);
-      }
-
-      if (triggered.length > 0) {
-        const newDismissed = [...dismissed, ...triggered.map((m) => m.id)];
-        sessionStorage.setItem(DISMISSED_KEY(params.id), JSON.stringify(newDismissed));
-        setActiveNotifications((prev) => {
-          const existingIds = new Set(prev.map((m) => m.id));
-          return [...prev, ...triggered.filter((m) => !existingIds.has(m.id))];
+        // ── Очистка активных по типу привязки ────────────────────────────────
+        // sectionIndex:    убирать когда ушли с секции
+        // locationCfi:     убирать когда ушли с этой позиции
+        // progressPercent: убирать когда вышли за диапазон [p, p+0.01]
+        setActiveNotifications((cur) => {
+          const kept = cur.filter((m) => {
+            if (m.sectionIndex != null)    return m.sectionIndex === progress.sectionId;
+            if (m.locationCfi != null)     return m.locationCfi === progress.cfi;
+            if (m.progressPercent != null) return curr >= m.progressPercent && curr <= m.progressPercent + 0.01;
+            return false;
+          });
+          if (triggered.length === 0) return kept;
+          const existingIds = new Set(kept.map((m) => m.id));
+          return [...kept, ...triggered.filter((m) => !existingIds.has(m.id))];
         });
       }
     }
@@ -155,34 +166,26 @@ export default function ReaderPage() {
         <DjvuViewer
           book={book}
           onProgress={handleProgress}
-          onLoad={() => console.log('DjVu loaded')}
+          onLoad={() => { isReadyRef.current = true; }}
         />
       ) : isPdf ? (
         <PdfViewer
           book={book}
           onProgress={handleProgress}
-          onLoad={() => console.log('PDF loaded')}
+          onLoad={() => { isReadyRef.current = true; }}
         />
       ) : (
         <FoliateViewer
           book={book}
           onProgress={handleProgress}
-          onLoad={() => console.log('Book loaded')}
+          onLoad={() => { isReadyRef.current = true; }}
         />
       )}
-      {/* Material notifications */}
-      {activeNotifications.length > 0 && (
-        <div className="absolute bottom-6 left-1/2 -translate-x-1/2 flex flex-col gap-2 z-50 pointer-events-auto">
-          {activeNotifications.map((m) => (
-            <MaterialNotification
-              key={m.id}
-              material={m}
-              bookId={Number(params.id)}
-              onDismiss={() => setActiveNotifications((prev) => prev.filter((x) => x.id !== m.id))}
-            />
-          ))}
-        </div>
-      )}
+      <MaterialFloatButton
+        materials={activeNotifications}
+        allMaterials={allMaterials}
+        bookId={Number(params.id)}
+      />
     </div>
   );
 }

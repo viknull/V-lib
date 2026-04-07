@@ -75,7 +75,7 @@ function recordToBook(record: InpxRecord, sourceId: number, libraryId: number) {
     inpxInsideNo: record.insideNo || null,
     inpxSourceName: record.sourceLib || null,
     inpxRate: record.rate || null,
-    dateAdded: Date.now(),
+    dateAdded: Math.floor(Date.now() / 1000),
   };
 }
 

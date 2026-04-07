@@ -275,7 +275,7 @@ export default function BookCardExtended({ book, onClick, onDelete, showProgress
           {book.rating && (
             <span className="flex items-center gap-1 text-warning">
               <MdStar size={12} fill="currentColor" />
-              {book.rating}/10
+              {book.rating}/5
             </span>
           )}
         </div>

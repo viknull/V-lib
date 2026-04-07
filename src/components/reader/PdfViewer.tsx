@@ -11,8 +11,23 @@ import {
   MdHome, MdList, MdSettings,
   MdArrowBack, MdArrowForward,
   MdAdd, MdRemove,
-  MdViewStream, MdCropPortrait, MdMenuBook, MdGridView,
+  MdCropPortrait, MdMenuBook, MdOutlineBook,
 } from 'react-icons/md';
+function IconScrollVertical({ size = 20 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" xmlns="http://www.w3.org/2000/svg">
+      {/* Верхняя страница — без верхней и нижней грани */}
+      <line x1="4" y1="2" x2="4" y2="9" />
+      <line x1="16" y1="2" x2="16" y2="9" />
+      {/* Разрыв между страницами */}
+      <line x1="4" y1="9" x2="16" y2="9" />
+      <line x1="4" y1="11" x2="16" y2="11" />
+      {/* Нижняя страница — без верхней и нижней грани */}
+      <line x1="4" y1="11" x2="4" y2="18" />
+      <line x1="16" y1="11" x2="16" y2="18" />
+    </svg>
+  );
+}
 
 // ─── Типы ────────────────────────────────────────────────────────────────────
 
@@ -44,6 +59,16 @@ function ensurePdfViewerCss() {
     style.textContent = '.pdfViewer.scrollPageMode .page { margin-bottom: 0 !important; }';
     document.head.appendChild(style);
   }
+  // Tailwind preflight ставит box-sizing: border-box на все элементы, но pdf.js
+  // рассчитывает размеры страниц и слоёв в content-box модели. При border-box
+  // border страницы (9px solid transparent) включается в объявленную ширину,
+  // из-за чего textLayer оказывается шире canvas и слой выделения не совпадает с текстом.
+  if (!document.getElementById('pdfjs-boxsizing-fix')) {
+    const style = document.createElement('style');
+    style.id = 'pdfjs-boxsizing-fix';
+    style.textContent = '.pdfViewer .page, .pdfViewer .canvasWrapper, .pdfViewer .textLayer, .pdfViewer .annotationLayer, .pdfViewer .annotationEditorLayer { box-sizing: content-box !important; }';
+    document.head.appendChild(style);
+  }
   pdfViewerCssLoaded = true;
 }
 
@@ -65,12 +90,6 @@ const ZOOM_PRESETS = [
   { label: '200%', value: '2' },
 ];
 
-const SCROLL_MODES: { value: string; icon: React.ElementType; title: string }[] = [
-  { value: 'vertical',   icon: MdViewStream,   title: 'Вертикальный скролл' },
-  { value: 'page',       icon: MdCropPortrait, title: 'Постраничный' },
-  { value: 'horizontal', icon: MdArrowForward, title: 'Горизонтальный' },
-  { value: 'wrapped',    icon: MdGridView,     title: 'Сетка' },
-];
 
 const scrollModeToNum: Record<string, number> = {
   vertical: 0, horizontal: 1, wrapped: 2, page: 3,
@@ -358,21 +377,27 @@ export default function PdfViewer({ book, onProgress, onLoad }: PdfViewerProps) 
   const handleZoomIn = useCallback(() => {
     const v = pdfViewerRef.current;
     if (!v) return;
-    v.currentScaleValue = String(Math.round((v.currentScale + 0.05) * 100) / 100);
-  }, []);
+    const next = Math.round((v.currentScale + 0.05) * 100) / 100;
+    v.currentScaleValue = String(next);
+    updateSetting('pdfZoom', next);
+  }, [updateSetting]);
 
   const handleZoomOut = useCallback(() => {
     const v = pdfViewerRef.current;
     if (!v) return;
     const next = Math.round((v.currentScale - 0.05) * 100) / 100;
-    if (next >= 0.1) v.currentScaleValue = String(next);
-  }, []);
+    if (next >= 0.1) {
+      v.currentScaleValue = String(next);
+      updateSetting('pdfZoom', next);
+    }
+  }, [updateSetting]);
 
   const handleZoomPreset = useCallback((value: string) => {
     const v = pdfViewerRef.current;
     if (!v) return;
     v.currentScaleValue = value;
-  }, []);
+    updateSetting('pdfZoom', value as any);
+  }, [updateSetting]);
 
   // ─── Смена режима скролла ─────────────────────────────────────────────────
 
@@ -480,24 +505,23 @@ export default function PdfViewer({ book, onProgress, onLoad }: PdfViewerProps) 
 
           {/* ── Режим скролла ────────────────────────────────────────────── */}
           <div className="flex items-center gap-0.5 flex-shrink-0">
-            {SCROLL_MODES.map(({ value, icon: Icon, title }) => (
-              <button
-                key={value}
-                className={`btn btn-xs btn-square ${activeScroll === value ? 'btn-primary' : 'btn-ghost'}`}
-                onClick={() => handleScrollMode(value)}
-                title={title}
-              >
-                <Icon size={15} />
-              </button>
-            ))}
+            <button
+              className="btn btn-ghost btn-square"
+              onClick={() => handleScrollMode(activeScroll === 'vertical' ? 'page' : 'vertical')}
+              title={activeScroll === 'vertical' ? 'Постраничный' : 'Вертикальный скролл'}
+            >
+              {activeScroll === 'vertical'
+                ? <MdCropPortrait size={20} />
+                : <IconScrollVertical size={20} />}
+            </button>
 
             {/* Разворот */}
             <button
-              className={`btn btn-xs btn-square ${isSpread ? 'btn-primary' : 'btn-ghost'}`}
+              className="btn btn-ghost btn-square"
               onClick={handleSpreadToggle}
               title={isSpread ? 'Убрать разворот' : 'Разворот страниц'}
             >
-              <MdMenuBook size={15} />
+              {isSpread ? <MdOutlineBook size={20} /> : <MdMenuBook size={20} />}
             </button>
           </div>
 

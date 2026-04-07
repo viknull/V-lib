@@ -1,10 +1,18 @@
 'use client';
 
 import { memo } from 'react';
-import { Book } from '@/types';
-import { MdDelete, MdStar, MdMenuBook, MdCalendarToday, MdEdit, MdFileDownload } from 'react-icons/md';
+import Link from 'next/link';
+import { Book, ReadingListStatus } from '@/types';
+import { MdDelete, MdStar, MdMenuBook, MdCalendarToday, MdEdit, MdFileDownload, MdBookmark } from 'react-icons/md';
 import BookCoverPlaceholder from '@/components/BookCoverPlaceholder';
 import LazyCover from '@/components/LazyCover';
+
+const BOOKMARK_BG: Record<ReadingListStatus, string> = {
+  reading: 'bg-success text-success-content',
+  want_to_read: 'bg-info text-info-content',
+  read: 'bg-primary text-primary-content',
+  not_interested: 'bg-base-300 text-base-content/60',
+};
 
 const formatNames: Record<string, string> = {
   EPUB: 'epub',
@@ -37,12 +45,14 @@ const formatColors: Record<string, string> = {
 interface BookCardProps {
   book: Book;
   viewMode?: 'grid' | 'list';
+  href: string;
   onClick: (id: number) => void;
   onDelete: (id: number) => void;
   showProgress?: number; // 0–100
+  bookmarkStatus?: ReadingListStatus | null;
 }
 
-function BookCard({ book, viewMode = 'grid', onClick, onDelete, showProgress }: BookCardProps) {
+function BookCard({ book, viewMode = 'grid', href, onClick, onDelete, showProgress, bookmarkStatus }: BookCardProps) {
 
   // Режим списка
   if (viewMode === 'list') {
@@ -53,12 +63,11 @@ function BookCard({ book, viewMode = 'grid', onClick, onDelete, showProgress }: 
         : null;
 
     return (
-      <div className="card bg-base-100 shadow-sm hover:shadow-md hover:bg-base-200/50 border border-base-200 transition-all cursor-pointer">
+      <Link href={href} onClick={() => onClick(book.id!)} className="card bg-base-100 shadow-sm hover:shadow-md hover:bg-base-200/50 border border-base-200 transition-all cursor-pointer">
         <div className="card-body p-4 flex-row gap-4">
           {/* Обложка */}
           <div
             className="relative w-28 h-40 flex-shrink-0 rounded overflow-hidden"
-            onClick={() => onClick(book.id!)}
           >
             <div className="w-full h-full">
               <BookCoverPlaceholder title={book.title} author={book.authors?.join(', ') || book.author} />
@@ -73,7 +82,7 @@ function BookCard({ book, viewMode = 'grid', onClick, onDelete, showProgress }: 
           </div>
 
           {/* Основная информация */}
-          <div className="flex-1 min-w-0" onClick={() => onClick(book.id!)}>
+          <div className="flex-1 min-w-0">
             {/* Серия */}
             {book.series && (
               <p className="text-xs text-primary mb-0.5 truncate">{book.series}</p>
@@ -151,14 +160,19 @@ function BookCard({ book, viewMode = 'grid', onClick, onDelete, showProgress }: 
               {book.rating != null && (
                 <span className="flex items-center gap-1 text-warning">
                   <MdStar size={15} />
-                  {book.rating}/10
+                  {book.rating}/5
                 </span>
               )}
             </div>
           </div>
 
-          {/* Кнопка удаления */}
-          <div className="flex-shrink-0">
+          {/* Правые кнопки */}
+          <div className="flex-shrink-0 flex flex-col gap-1 items-center">
+            {bookmarkStatus && (
+              <span className={`rounded-full p-0.5 shadow-sm ${BOOKMARK_BG[bookmarkStatus]}`} title={bookmarkStatus}>
+                <MdBookmark size={16} />
+              </span>
+            )}
             <button
               className="btn btn-ghost btn-square btn-sm text-base-content/30 hover:text-error hover:bg-error/10"
               onClick={(e) => {
@@ -171,7 +185,7 @@ function BookCard({ book, viewMode = 'grid', onClick, onDelete, showProgress }: 
             </button>
           </div>
         </div>
-      </div>
+      </Link>
     );
   }
 
@@ -179,18 +193,17 @@ function BookCard({ book, viewMode = 'grid', onClick, onDelete, showProgress }: 
   const primaryGenre = book.genres?.[0];
 
   return (
-    <div className="card bg-base-100 shadow-sm hover:shadow-md hover:bg-base-200/50 transition-all cursor-pointer group border border-base-200">
+    <Link href={href} onClick={() => onClick(book.id!)} className="card bg-base-100 shadow-sm hover:shadow-md hover:bg-base-200/50 transition-all cursor-pointer group border border-base-200">
       <figure
         className="relative aspect-[2/3] overflow-hidden"
-        onClick={() => onClick(book.id!)}
       >
         <div className="w-full h-full">
           <BookCoverPlaceholder title={book.title} author={book.authors?.join(', ') || book.author} />
         </div>
         <LazyCover bookId={book.id!} alt={book.title} className="absolute inset-0 w-full h-full object-cover" />
 
-        {/* Кнопка удаления */}
-        <div className="absolute top-1.5 right-1.5 opacity-0 group-hover:opacity-100 transition-opacity z-10">
+        {/* Кнопка удаления — появляется при hover поверх закладки */}
+        <div className="absolute top-1.5 right-1.5 opacity-0 group-hover:opacity-100 transition-opacity z-20">
           <button
             className="btn btn-error btn-xs btn-square"
             onClick={(e) => {
@@ -210,18 +223,27 @@ function BookCard({ book, viewMode = 'grid', onClick, onDelete, showProgress }: 
           </span>
         </div>
 
+        {/* Закладка */}
+        {bookmarkStatus && (
+          <div className={`absolute bottom-1.5 left-1.5 z-10 rounded-full p-1 shadow-lg ${BOOKMARK_BG[bookmarkStatus]}`}>
+            <MdBookmark size={20} />
+          </div>
+        )}
+
         {/* Прогресс чтения */}
         {showProgress !== undefined && showProgress > 0 && (
-          <div className="absolute bottom-0 left-0 right-0 h-1 bg-black/30 z-10">
-            <div
-              className="h-full bg-primary transition-all"
-              style={{ width: `${Math.min(100, showProgress)}%` }}
-            />
+          <div className="absolute bottom-0 left-0 right-0 z-10">
+            <div className="h-1.5 bg-black/40">
+              <div
+                className="h-full bg-success shadow-sm transition-all"
+                style={{ width: `${Math.min(100, showProgress)}%` }}
+              />
+            </div>
           </div>
         )}
       </figure>
 
-      <div className="card-body p-2.5 space-y-1" onClick={() => onClick(book.id!)}>
+      <div className="card-body p-2.5 space-y-1">
         {/* Название */}
         <h3 className="font-semibold text-sm line-clamp-2 leading-tight group-hover:text-primary transition-colors" title={book.title}>
           {book.title}
@@ -263,12 +285,13 @@ function BookCard({ book, viewMode = 'grid', onClick, onDelete, showProgress }: 
           </p>
         )}
       </div>
-    </div>
+    </Link>
   );
 }
 
 export default memo(BookCard, (prev, next) =>
   prev.book.id === next.book.id &&
   prev.viewMode === next.viewMode &&
-  prev.showProgress === next.showProgress
+  prev.showProgress === next.showProgress &&
+  prev.bookmarkStatus === next.bookmarkStatus
 );

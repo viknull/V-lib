@@ -232,7 +232,7 @@ export class FlibImporter implements BookImporter {
         for (const r of rateRows) {
           if (r.avg_rate) {
             rateMap.set(r.BookId, {
-              avg: Math.round(r.avg_rate * 2), // Convert 1-5 to 0-10
+              avg: Math.round(r.avg_rate),
               count: r.cnt,
             });
           }

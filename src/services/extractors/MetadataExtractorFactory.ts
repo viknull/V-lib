@@ -4,6 +4,7 @@ import { EpubExtractor } from './EpubExtractor';
 import { Fb2Extractor } from './Fb2Extractor';
 import { PdfExtractor } from './PdfExtractor';
 import { DjvuExtractor } from './DjvuExtractor';
+import { PlainTextExtractor } from './PlainTextExtractor';
 
 /**
  * Фабрика экстракторов метаданных
@@ -15,6 +16,8 @@ export class MetadataExtractorFactory {
     fb2: new Fb2Extractor(),
     pdf: new PdfExtractor(),
     djvu: new DjvuExtractor(),
+    txt: new PlainTextExtractor(),
+    md: new PlainTextExtractor(),
   };
 
   /**
@@ -51,6 +54,9 @@ export class MetadataExtractorFactory {
       fbz: 'fb2',
       pdf: 'pdf',
       djvu: 'djvu',
+      txt: 'txt',
+      md: 'md',
+      markdown: 'md',
     };
 
     if (extMap[ext]) {
@@ -86,14 +92,14 @@ export class MetadataExtractorFactory {
    * Получить список поддерживаемых форматов
    */
   static getSupportedFormats(): string[] {
-    return ['epub', 'fb2', 'fbz', 'pdf', 'djvu'];
+    return ['epub', 'fb2', 'fbz', 'pdf', 'djvu', 'txt', 'md'];
   }
 
   /**
    * Получить строку поддерживаемых расширений для input accept
    */
   static getAcceptString(): string {
-    return '.epub,.fb2,.fbz,.pdf,.djvu';
+    return '.epub,.fb2,.fbz,.pdf,.djvu,.txt,.md';
   }
 }
 

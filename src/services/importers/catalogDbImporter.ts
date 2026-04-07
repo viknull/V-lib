@@ -2,6 +2,7 @@ import type { SourceConfig, CatalogDbSourceConfig } from '@/types/library';
 import type { BookImporter, ImportedBook, ValidationResult, ScanOptions } from './types';
 import { existsSync, readFileSync } from 'fs';
 import { join } from 'path';
+import { readCover } from '@/services/catalogDbCoverService';
 import Database from 'better-sqlite3';
 
 // ─── Compound title parser ──────────────────────────────────────────────────
@@ -244,7 +245,7 @@ export class CatalogDbImporter implements BookImporter {
           series: row.series || undefined,
           seriesIndex: row.series_vol ? parseInt(row.series_vol, 10) || undefined : undefined,
           pages: row.pages || undefined,
-          rating: row.rating ? Math.round(row.rating * 2) : undefined, // 1-5 → 0-10
+          rating: row.rating ? Math.round(row.rating) : undefined,
           genres: tags, // catalog.db uses tags as genre-like classification
           format,
           filePath,
@@ -286,26 +287,8 @@ export class CatalogDbImporter implements BookImporter {
   async getCover(config: SourceConfig, book: ImportedBook): Promise<Buffer | null> {
     const c = config as CatalogDbSourceConfig;
     if (!c.covers_path) return null;
-
-    // Try cover from coverPath metadata
-    if (book.coverPath) {
-      const coverFile = join(c.covers_path, book.coverPath);
-      if (existsSync(coverFile)) {
-        return readFileSync(coverFile);
-      }
-    }
-
-    // Try by catalog ID
     const catalogId = book.sourceMetadata?.catalogId;
-    if (catalogId) {
-      for (const ext of ['jpg', 'jpeg', 'png']) {
-        const coverPath = join(c.covers_path, `${catalogId}.${ext}`);
-        if (existsSync(coverPath)) {
-          return readFileSync(coverPath);
-        }
-      }
-    }
-
-    return null;
+    if (!catalogId) return null;
+    return readCover(c.covers_path, catalogId, book.coverPath);
   }
 }

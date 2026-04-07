@@ -25,6 +25,9 @@
     "paths": {
       "@/*": [
         "./src/*"
+      ],
+      "foliate-js/*": [
+        "./foliate-js/*"
       ]
     }
   },

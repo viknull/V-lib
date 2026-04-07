@@ -32,7 +32,7 @@ export interface Book {
   seriesIndex?: number;        // Номер в основной серии
   seriesList?: { name: string; index?: number; position: number }[];  // Все серии
   pages?: number;
-  rating?: number;             // Средний рейтинг 0-10
+  rating?: number;             // Средний рейтинг 0-5
   ratingCount?: number;
   ageRestriction?: number;     // 0, 16, 18
   coverPath?: string | null;   // Локальный путь к обложке
@@ -123,7 +123,7 @@ export interface Annotation {
 export interface UserSettings {
   id?: number;
   userId: number;
-  theme: 'light' | 'dark' | 'sepia';
+  theme: AppTheme;
   fontFamily?: string;
   fontSize: number;
   lineHeight: number;
@@ -135,7 +135,7 @@ export interface UserSettings {
 }
 
 // Настройки читалки (по аналогии с readest)
-export type ThemeMode = 'light' | 'dark' | 'auto';
+export type AppTheme = 'light' | 'dark' | 'sepia' | 'night' | 'nord';
 export type FontFamilyType = 'serif' | 'sans-serif' | 'monospace';
 export type WritingMode = 'auto' | 'horizontal-tb' | 'vertical-rl' | 'horizontal-rl';
 export type BackgroundSize = 'cover' | 'contain' | 'auto';
@@ -180,8 +180,7 @@ export interface ReaderViewSettings {
   vertical: boolean;
 
   // Цвета и темы
-  themeMode: ThemeMode;
-  themeColor: string;
+  theme: AppTheme;
   customBgColor: string;
   customTextColor: string;
   overrideColor: boolean;
@@ -243,8 +242,7 @@ export interface ReaderSettings {
   id?: number;
   userId: number;
   // Глобальные настройки
-  themeMode: ThemeMode;
-  themeColor: string;
+  theme: AppTheme;
   autoScreenBrightness: boolean;
   screenBrightness: number;
   keepScreenOn: boolean;
@@ -254,6 +252,28 @@ export interface ReaderSettings {
   // Глобальные настройки просмотра
   globalViewSettings: ReaderViewSettings;
 }
+
+// ─── Дополнительные материалы к книге ────────────────────────────────────────
+
+// ─── Список чтения / закладки ────────────────────────────────────────────────
+
+export type ReadingListStatus = 'reading' | 'want_to_read' | 'read' | 'not_interested';
+
+export interface ReadingListEntry {
+  id: number;
+  userId: number;
+  bookId: number;
+  status: ReadingListStatus;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export const READING_LIST_STATUS_LABELS: Record<ReadingListStatus, string> = {
+  reading: 'Читаю',
+  want_to_read: 'Буду читать',
+  read: 'Прочитано',
+  not_interested: 'Не интересно',
+};
 
 // ─── Дополнительные материалы к книге ────────────────────────────────────────
 

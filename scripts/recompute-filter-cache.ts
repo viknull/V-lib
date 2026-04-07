@@ -75,8 +75,8 @@ for (const lib of libs) {
   `).get() as { c: number }).c;
 
   const seriesCount = (db.prepare(`
-    SELECT COUNT(DISTINCT b.series_id) as c FROM books b
-    WHERE b.id IN (SELECT id FROM _tmp_lib_books) AND b.series_id IS NOT NULL
+    SELECT COUNT(DISTINCT bs.series_id) as c FROM book_series bs
+    WHERE bs.book_id IN (SELECT id FROM _tmp_lib_books)
   `).get() as { c: number }).c;
 
   let tagCount = 0;

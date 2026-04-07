@@ -301,16 +301,13 @@ export default function MaterialsManager({ bookId, sections = [], readOnly = fal
               ))}
             </div>
             {editState.attachmentMode === 'section' && (
-              <select
-                className="select select-bordered select-sm w-full"
+              <input
+                type="number" min="0"
+                className="input input-bordered input-sm w-32"
                 value={editState.sectionIndex}
                 onChange={(e) => setEditState({ ...editState, sectionIndex: e.target.value })}
-              >
-                <option value="">— выберите главу —</option>
-                {sections.filter((s) => s.isLinear).map((s) => (
-                  <option key={s.index} value={s.index}>{s.title || `Глава ${s.index}`}</option>
-                ))}
-              </select>
+                placeholder="Номер главы"
+              />
             )}
             {editState.attachmentMode === 'progress' && (
               <div className="flex items-center gap-2">
@@ -550,16 +547,13 @@ export default function MaterialsManager({ bookId, sections = [], readOnly = fal
                 </div>
 
                 {newAttachMode === 'section' && (
-                  <select
-                    className="select select-bordered select-sm w-full"
+                  <input
+                    type="number" min="0"
+                    className="input input-bordered input-sm w-32"
                     value={newSectionIndex}
                     onChange={(e) => setNewSectionIndex(e.target.value)}
-                  >
-                    <option value="">— выберите главу —</option>
-                    {sections.filter((s) => s.isLinear).map((s) => (
-                      <option key={s.index} value={s.index}>{s.title || `Глава ${s.index}`}</option>
-                    ))}
-                  </select>
+                    placeholder="Номер главы"
+                  />
                 )}
 
                 {newAttachMode === 'progress' && (

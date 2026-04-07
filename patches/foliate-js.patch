@@ -1,0 +1,19 @@
+diff --git a/foliate-js/view.js b/foliate-js/view.js
+index 23d8357..31ec514 100644
+--- a/foliate-js/view.js
++++ b/foliate-js/view.js
+@@ -117,6 +117,14 @@ export const makeBook = async file => {
+             const { makeFB2 } = await import('./fb2.js')
+             book = await makeFB2(file)
+         }
++        else if (file.name.endsWith('.txt')) {
++            const { makePlainText } = await import('./text.js')
++            book = await makePlainText(file)
++        }
++        else if (file.name.endsWith('.md') || file.name.endsWith('.markdown')) {
++            const { makeMarkdown } = await import('./markdown.js')
++            book = await makeMarkdown(file)
++        }
+     }
+     if (!book) throw new UnsupportedTypeError('File type not supported')
+     return book

@@ -2,8 +2,10 @@
 
 import { useState } from 'react';
 import { MdLogin } from 'react-icons/md';
+import { usePageTitle } from '@/hooks/usePageTitle';
 
 export default function LoginPage() {
+  usePageTitle('Вход');
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');

@@ -6,8 +6,11 @@ import { Book } from '@/types';
 import BookCard from '@/components/BookCard';
 import { useLibraryFiltersStore } from '@/store/libraryFiltersStore';
 import { useLibrariesStore } from '@/store/librariesStore';
-import { MdAddCircle, MdGridView, MdViewList, MdSort, MdFolder } from 'react-icons/md';
+import { MdAddCircle, MdFolder } from 'react-icons/md';
 import TopBar from '@/components/TopBar';
+import BookListControls from '@/components/BookListControls';
+import { useReadingListStore } from '@/store/readingListStore';
+import { usePageTitle } from '@/hooks/usePageTitle';
 
 interface Toast {
   id: number;
@@ -70,6 +73,8 @@ function LibraryPageInner({
   const reload = useCallback(() => setReloadKey((k) => k + 1), []);
   const searchTimeout = useRef<ReturnType<typeof setTimeout> | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const isFirstPageRender = useRef(true);
+  const scrollRestored = useRef(false);
   const LIMIT = 100;
 
   const {
@@ -80,7 +85,12 @@ function LibraryPageInner({
     filterVersion,
     setFiltersMeta,
     setAllFilters,
+    resetFilters,
   } = useLibraryFiltersStore();
+
+  const { statusMap, ensureLoaded: ensureReadingList } = useReadingListStore();
+  useEffect(() => { ensureReadingList(); }, [ensureReadingList]);
+  usePageTitle(library?.name ?? null);
   // Стабильный ключ для фильтров — примитив вместо массивов в deps
   const filtersKey = JSON.stringify([selectedGenres, selectedAuthors, selectedSeries, selectedTags]);
 
@@ -102,7 +112,10 @@ function LibraryPageInner({
   }, [loaded, library, router]);
 
   // Инициализация фильтров из URL (один раз при монтировании)
+  // resetFilters вызывается первым, чтобы очистить остатки от предыдущей библиотеки
+  // без инкремента filterVersion (иначе URL-синхронизация сработала бы на старом slug)
   useEffect(() => {
+    resetFilters();
     const genres = searchParams.getAll('genres');
     const authors = searchParams.getAll('authors');
     const series = searchParams.getAll('series');
@@ -211,12 +224,41 @@ function LibraryPageInner({
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [filterVersion, sortBy]);
 
-  // Scroll to top on page change
+  // Scroll to top on page change (skip on initial mount — scroll restore handles that)
   useEffect(() => {
-    if (page > 1 || initialLoaded) {
-      window.scrollTo({ top: 0, behavior: 'smooth' });
-    }
+    if (isFirstPageRender.current) { isFirstPageRender.current = false; return; }
+    window.scrollTo({ top: 0, behavior: 'smooth' });
   }, [page]);
+
+  // Restore scroll after initial books load (back-navigation)
+  // Only fires if handleBookClick set the intent flag before navigating away
+  useEffect(() => {
+    console.log('[scroll-restore] effect fired', { loading, initialLoaded, alreadyRestored: scrollRestored.current });
+    if (loading || !initialLoaded || scrollRestored.current) return;
+    scrollRestored.current = true;
+    const url = window.location.pathname + window.location.search;
+    const intent = sessionStorage.getItem(`scroll_intent:${url}`);
+    const saved = sessionStorage.getItem(`scroll:${url}`);
+    console.log('[scroll-restore] url:', url, '| intent:', intent, '| saved:', saved);
+    console.log('[scroll-restore] all sessionStorage keys:', Object.keys(sessionStorage));
+    if (!intent) return;
+    sessionStorage.removeItem(`scroll_intent:${url}`);
+    const y = parseInt(saved ?? '0', 10);
+    console.log('[scroll-restore] scrolling to y =', y);
+    if (y > 0) {
+      let attempts = 0;
+      const tryScroll = () => {
+        const docH = document.documentElement.scrollHeight;
+        console.log(`[scroll-restore] attempt ${attempts + 1}, docH=${docH}, scrollY=${window.scrollY}, target=${y}`);
+        window.scrollTo(0, y);
+        console.log(`[scroll-restore] after scrollTo: scrollY=${window.scrollY}`);
+        if (window.scrollY < y - 50 && ++attempts < 15) {
+          setTimeout(tryScroll, 50);
+        }
+      };
+      setTimeout(tryScroll, 0);
+    }
+  }, [loading, initialLoaded]);
 
   const handleSearchChange = (value: string) => {
     setSearchQuery(value);
@@ -258,9 +300,12 @@ function LibraryPageInner({
     }
   }, [reload]);
 
-  const handleBookClick = useCallback((bookId: number) => {
-    router.push(`/lib/${librarySlug}/book/${bookId}`);
-  }, [router, librarySlug]);
+  const handleBookClick = useCallback((_bookId: number) => {
+    const url = window.location.pathname + window.location.search;
+    console.log('[scroll-save] saving scrollY =', window.scrollY, 'for url =', url);
+    sessionStorage.setItem(`scroll:${url}`, String(window.scrollY));
+    sessionStorage.setItem(`scroll_intent:${url}`, '1');
+  }, []);
 
   const handleDragOver = (e: DragEvent<HTMLDivElement>) => { e.preventDefault(); setDragOver(true); };
   const handleDragLeave = () => setDragOver(false);
@@ -319,78 +364,45 @@ function LibraryPageInner({
         </div>
       </TopBar>
       {/* Панель действий */}
-      <div className="flex flex-wrap items-center gap-3 mb-2">
-        <label className="btn btn-primary">
-          {uploading ? <span className="loading loading-spinner" /> : <MdAddCircle className="mr-1" />}
-          Загрузить книгу
-          <input
-            type="file"
-            accept=".epub,.fb2,.fbz,.pdf,.mobi,.azw,.azw3,.cbz,.txt,.md"
-            onChange={(e) => { const f = e.target.files?.[0]; if (f) handleUpload(f); }}
-            className="hidden"
-            disabled={uploading}
-          />
-        </label>
-
-        <button
-          className="btn btn-outline gap-2"
-          onClick={() => router.push(`/lib/${librarySlug}/folders`)}
-        >
-          <MdFolder size={18} />
-          Папки
-        </button>
-
-        <input
-          type="search"
-          placeholder="Поиск по названию или автору..."
-          className="input input-bordered flex-1 min-w-[200px]"
-          value={searchQuery}
-          onChange={(e) => handleSearchChange(e.target.value)}
-        />
-
-        <div className="flex items-center gap-1 shrink-0">
-          <div className="dropdown dropdown-end">
-            <div className="btn btn-sm btn-ghost" tabIndex={0}><MdSort size={18} /></div>
-            <ul tabIndex={0} className="dropdown-content z-[50] menu p-2 shadow-lg bg-base-100 rounded-box w-56">
-              {([
-                { base: 'year', desc: 'year', asc: 'year_asc', label: 'Год выхода' },
-                { base: 'title', desc: 'title_desc', asc: 'title', label: 'Название' },
-                { base: 'author', desc: 'author_desc', asc: 'author', label: 'Автор' },
-                { base: 'dateAdded', desc: 'dateAdded', asc: 'dateAdded_asc', label: 'Дата добавления' },
-              ] as const).map(({ base, desc, asc, label }) => {
-                const isActive = sortBy === desc || sortBy === asc;
-                const isDesc = sortBy === desc;
-                const isAsc = sortBy === asc;
-                const pick = (v: string) => {
-                  setSortBy(v); localStorage.setItem('library_sortBy', v);
-                  if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
-                };
-                return (
-                  <li key={base}>
-                    <span className="flex items-center gap-1.5 px-2 py-1.5">
-                      <span className="inline-flex gap-0.5">
-                        <button
-                          className={`btn btn-xs btn-square text-base leading-none ${isDesc ? 'btn-primary' : 'btn-ghost opacity-40 hover:opacity-100'}`}
-                          onClick={(e) => { e.stopPropagation(); pick(desc); }}
-                          title="По убыванию"
-                        >&#9660;</button>
-                        <button
-                          className={`btn btn-xs btn-square text-base leading-none ${isAsc ? 'btn-primary' : 'btn-ghost opacity-40 hover:opacity-100'}`}
-                          onClick={(e) => { e.stopPropagation(); pick(asc); }}
-                          title="По возрастанию"
-                        >&#9650;</button>
-                      </span>
-                      <span className="flex-1" onClick={() => pick(isAsc ? asc : desc)}>{label}</span>
-                    </span>
-                  </li>
-                );
-              })}
-            </ul>
-          </div>
-          <button className={`btn btn-sm ${viewMode === 'grid' ? 'btn-active' : 'btn-ghost'}`} onClick={() => { setViewMode('grid'); localStorage.setItem('library_viewMode', 'grid'); }}><MdGridView size={18} /></button>
-          <button className={`btn btn-sm ${viewMode === 'list' ? 'btn-active' : 'btn-ghost'}`} onClick={() => { setViewMode('list'); localStorage.setItem('library_viewMode', 'list'); }}><MdViewList size={18} /></button>
-        </div>
-      </div>
+      <BookListControls
+        className="mb-2"
+        searchQuery={searchQuery}
+        onSearchChange={handleSearchChange}
+        sortBy={sortBy}
+        onSortChange={setSortBy}
+        sortStorageKey="library_sortBy"
+        sortGroups={[
+          { base: 'year',      desc: 'year',      asc: 'year_asc',      label: 'Год выхода' },
+          { base: 'title',     desc: 'title_desc', asc: 'title',        label: 'Название' },
+          { base: 'author',    desc: 'author_desc', asc: 'author',      label: 'Автор' },
+          { base: 'dateAdded', desc: 'dateAdded', asc: 'dateAdded_asc', label: 'Дата добавления' },
+        ]}
+        viewMode={viewMode}
+        onViewModeChange={setViewMode}
+        viewModeStorageKey="library_viewMode"
+        leading={
+          <>
+            <label className="btn btn-primary">
+              {uploading ? <span className="loading loading-spinner" /> : <MdAddCircle className="mr-1" />}
+              Загрузить книгу
+              <input
+                type="file"
+                accept=".epub,.fb2,.fbz,.pdf,.mobi,.azw,.azw3,.cbz,.txt,.md"
+                onChange={(e) => { const f = e.target.files?.[0]; if (f) handleUpload(f); }}
+                className="hidden"
+                disabled={uploading}
+              />
+            </label>
+            <button
+              className="btn btn-outline gap-2"
+              onClick={() => router.push(`/lib/${librarySlug}/folders`)}
+            >
+              <MdFolder size={18} />
+              Папки
+            </button>
+          </>
+        }
+      />
 
       <p className="text-sm text-base-content/60 mb-2">
         {total} книг{total === 1 ? 'а' : total < 5 ? 'и' : ''}
@@ -434,8 +446,10 @@ function LibraryPageInner({
                 <div className="grid grid-cols-3 md:grid-cols-5 xl:grid-cols-7 gap-2">
                   {books.map((book) => (
                     <BookCard key={book.id} book={book} viewMode="grid"
+                      href={`/lib/${librarySlug}/book/${book.id}`}
                       onClick={handleBookClick}
                       onDelete={handleDelete}
+                      bookmarkStatus={book.id ? statusMap.get(book.id) ?? null : null}
                     />
                   ))}
                 </div>
@@ -444,8 +458,10 @@ function LibraryPageInner({
                 <div className="space-y-2">
                   {books.map((book) => (
                     <BookCard key={book.id} book={book} viewMode="list"
+                      href={`/lib/${librarySlug}/book/${book.id}`}
                       onClick={handleBookClick}
                       onDelete={handleDelete}
+                      bookmarkStatus={book.id ? statusMap.get(book.id) ?? null : null}
                     />
                   ))}
                 </div>
