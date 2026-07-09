@@ -22,6 +22,10 @@ type ApiRouteHandler<TParams extends Record<string, string> = Record<string, str
   request: NextRequest,
   context: RouteContext<TParams>,
 ) => Response | Promise<Response>;
+type ApiRouteOptions = {
+  logLabel?: string;
+  internalMessage?: string;
+};
 
 export class ApiError extends Error {
   constructor(
@@ -42,7 +46,11 @@ export function internalError(): NextResponse {
   return jsonError('Internal server error', 500);
 }
 
-export function handleApiError(error: unknown, logLabel = 'API route error'): NextResponse {
+export function handleApiError(
+  error: unknown,
+  logLabel = 'API route error',
+  internalMessage = 'Internal server error',
+): NextResponse {
   if (error instanceof ApiError) {
     return NextResponse.json(
       { error: error.message, ...(error.detail == null ? {} : { detail: error.detail }) },
@@ -58,12 +66,12 @@ export function handleApiError(error: unknown, logLabel = 'API route error'): Ne
   }
 
   console.error(logLabel, error);
-  return internalError();
+  return jsonError(internalMessage, 500);
 }
 
 export function withApi<TParams extends Record<string, string> = Record<string, string>>(
   handler: ApiRouteHandler<TParams>,
-  options: { logLabel?: string } = {},
+  options: ApiRouteOptions = {},
 ) {
   return async (
     request: NextRequest,
@@ -72,7 +80,7 @@ export function withApi<TParams extends Record<string, string> = Record<string, 
     try {
       return await handler(request, context);
     } catch (error) {
-      return handleApiError(error, options.logLabel);
+      return handleApiError(error, options.logLabel, options.internalMessage);
     }
   };
 }
