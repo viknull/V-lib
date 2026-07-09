@@ -1,6 +1,7 @@
-import { NextRequest, NextResponse } from 'next/server';
-import { requireAdmin } from '@/libs/requireAdmin';
-import { adminStorageService, AdminStorageError } from '@/services/adminStorageService';
+import { NextResponse } from 'next/server';
+import { withAdmin } from '@/libs/apiResponse';
+import { adminStorageService } from '@/services/adminStorageService';
+import { rethrowAdminStorageError } from '@/app/api/admin/routeErrors';
 
 /**
  * POST /api/admin/migrate-storage
@@ -8,27 +9,18 @@ import { adminStorageService, AdminStorageError } from '@/services/adminStorageS
  * to new data/libraries/{slug}/_unsorted/{title} - {author}.{ext}.
  * Admin only. Safe to re-run (idempotent on already-migrated files).
  */
-export async function POST(req: NextRequest) {
-  const auth = await requireAdmin(req);
-  if (auth instanceof NextResponse) return auth;
-
+export const POST = withAdmin(async () => {
   try {
     return NextResponse.json(await adminStorageService.migrateLegacyStorage());
   } catch (error) {
-    if (error instanceof AdminStorageError) {
-      return NextResponse.json({ error: error.message }, { status: error.status });
-    }
-    throw error;
+    rethrowAdminStorageError(error);
   }
-}
+}, { logLabel: 'Admin migrate storage API error' });
 
 /**
  * GET /api/admin/migrate-storage
  * Returns info about the old storage: how many files exist, whether migration is needed.
  */
-export async function GET(req: NextRequest) {
-  const auth = await requireAdmin(req);
-  if (auth instanceof NextResponse) return auth;
-
+export const GET = withAdmin(() => {
   return NextResponse.json(adminStorageService.getLegacyStorageInfo());
-}
+}, { logLabel: 'Admin legacy storage info API error' });

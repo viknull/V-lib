@@ -1,13 +1,10 @@
-import { NextRequest, NextResponse } from 'next/server';
-import { requireAdmin } from '@/libs/requireAdmin';
+import { NextResponse } from 'next/server';
+import { ApiError, withAdmin } from '@/libs/apiResponse';
 import { adminJobService } from '@/services/adminJobService';
 import { inpxExportService } from '@/services/inpxExportService';
 import type { InpxExportJobPayload } from '@/types/admin';
 
-export async function POST(req: NextRequest) {
-  const auth = await requireAdmin(req);
-  if (auth instanceof NextResponse) return auth;
-
+export const POST = withAdmin(async (req) => {
   let body: Partial<InpxExportJobPayload> = {};
   try {
     body = await req.json();
@@ -24,7 +21,7 @@ export async function POST(req: NextRequest) {
   };
 
   if (!payload.outputDir) {
-    return NextResponse.json({ error: 'outputDir is required' }, { status: 400 });
+    throw new ApiError('outputDir is required', 400);
   }
 
   const running = adminJobService.findLatestRunning('inpx_export');
@@ -37,4 +34,4 @@ export async function POST(req: NextRequest) {
 
   const job = inpxExportService.startExport(payload);
   return NextResponse.json({ job }, { status: 202 });
-}
+}, { logLabel: 'Admin INPX export API error' });
