@@ -18,6 +18,10 @@ type TimedAuthRouteHandler<TParams extends Record<string, string> = Record<strin
   request: NextRequest,
   context: TimedAuthRouteContext<TParams>,
 ) => Response | Promise<Response>;
+type ApiRouteHandler<TParams extends Record<string, string> = Record<string, string>> = (
+  request: NextRequest,
+  context: RouteContext<TParams>,
+) => Response | Promise<Response>;
 
 export class ApiError extends Error {
   constructor(
@@ -55,6 +59,22 @@ export function handleApiError(error: unknown, logLabel = 'API route error'): Ne
 
   console.error(logLabel, error);
   return internalError();
+}
+
+export function withApi<TParams extends Record<string, string> = Record<string, string>>(
+  handler: ApiRouteHandler<TParams>,
+  options: { logLabel?: string } = {},
+) {
+  return async (
+    request: NextRequest,
+    context: RouteContext<TParams> = {},
+  ): Promise<Response> => {
+    try {
+      return await handler(request, context);
+    } catch (error) {
+      return handleApiError(error, options.logLabel);
+    }
+  };
 }
 
 export function withAuth<TParams extends Record<string, string> = Record<string, string>>(

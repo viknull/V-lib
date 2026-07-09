@@ -1,52 +1,36 @@
-import { NextRequest, NextResponse } from 'next/server';
+import { NextResponse } from 'next/server';
 import { userService } from '@/services/userService';
 import { verifyToken } from '@/libs/auth';
+import { ApiError, withApi } from '@/libs/apiResponse';
 
-export async function GET(request: NextRequest) {
-  try {
-    const token = request.cookies.get('auth-token')?.value;
+export const GET = withApi(async (request) => {
+  const token = request.cookies.get('auth-token')?.value;
 
-    if (!token) {
-      return NextResponse.json(
-        { error: 'Unauthorized' },
-        { status: 401 }
-      );
-    }
-
-    const payload = await verifyToken(token);
-    if (!payload) {
-      return NextResponse.json(
-        { error: 'Invalid token' },
-        { status: 401 }
-      );
-    }
-
-    if (!payload.userId) {
-      return NextResponse.json({ error: 'Invalid token payload' }, { status: 401 });
-    }
-
-    const user = userService.findById(payload.userId);
-    if (!user) {
-      return NextResponse.json(
-        { error: 'User not found' },
-        { status: 404 }
-      );
-    }
-
-    const settings = userService.getSettings(payload.userId);
-
-    return NextResponse.json({
-      user: {
-        id: user.id,
-        username: user.username,
-      },
-      settings,
-    });
-  } catch (error) {
-    console.error('Me error:', error);
-    return NextResponse.json(
-      { error: 'Internal server error' },
-      { status: 500 }
-    );
+  if (!token) {
+    throw new ApiError('Unauthorized', 401);
   }
-}
+
+  const payload = await verifyToken(token);
+  if (!payload) {
+    throw new ApiError('Invalid token', 401);
+  }
+
+  if (!payload.userId) {
+    throw new ApiError('Invalid token payload', 401);
+  }
+
+  const user = userService.findById(payload.userId);
+  if (!user) {
+    throw new ApiError('User not found', 404);
+  }
+
+  const settings = userService.getSettings(payload.userId);
+
+  return NextResponse.json({
+    user: {
+      id: user.id,
+      username: user.username,
+    },
+    settings,
+  });
+}, { logLabel: 'Me error' });
