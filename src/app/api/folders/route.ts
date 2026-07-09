@@ -1,6 +1,5 @@
-import { NextRequest, NextResponse } from 'next/server';
-import { jsonError, parseBoundedInt, parseNullablePositiveInt, parsePositiveInt } from '@/libs/apiResponse';
-import { requireAuth } from '@/libs/requireAuth';
+import { NextResponse } from 'next/server';
+import { ApiError, parseBoundedInt, parseNullablePositiveInt, parsePositiveInt, withAuth } from '@/libs/apiResponse';
 import { folderService } from '@/services/folderService';
 
 /**
@@ -11,10 +10,7 @@ import { folderService } from '@/services/folderService';
  *  - books: книги непосредственно в текущей категории (пагинированные)
  *  - booksTotal: общее количество книг для пагинации
  */
-export async function GET(req: NextRequest) {
-  const authResult = await requireAuth(req);
-  if (authResult instanceof NextResponse) return authResult;
-
+export const GET = withAuth((req) => {
   const { searchParams } = new URL(req.url);
   const libraryId = parsePositiveInt(searchParams.get('libraryId'));
   const categoryIdParam = searchParams.get('categoryId');
@@ -25,10 +21,10 @@ export async function GET(req: NextRequest) {
   const sortBy = searchParams.get('sortBy') ?? 'title';
 
   if (!libraryId) {
-    return jsonError('libraryId required');
+    throw new ApiError('libraryId required', 400);
   }
   if (categoryIdParam && categoryIdParam !== 'null' && !categoryId) {
-    return jsonError('Invalid categoryId');
+    throw new ApiError('Invalid categoryId', 400);
   }
 
   return NextResponse.json(folderService.browse({
@@ -39,4 +35,4 @@ export async function GET(req: NextRequest) {
     q,
     sortBy,
   }));
-}
+}, { logLabel: 'Folders API error' });

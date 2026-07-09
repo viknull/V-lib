@@ -1,25 +1,24 @@
-import { NextRequest, NextResponse } from 'next/server';
+import { NextResponse } from 'next/server';
 import { bookService } from '@/services/bookService';
-import { requireAuth } from '@/libs/requireAuth';
+import { ApiError, withAuth } from '@/libs/apiResponse';
 
-export async function GET(request: NextRequest) {
-  try {
-    const auth = await requireAuth(request);
-    if (auth instanceof NextResponse) return auth;
+const FILTER_TYPES = ['authors', 'series', 'tags'] as const;
+type FilterType = typeof FILTER_TYPES[number];
 
-    const { searchParams } = new URL(request.url);
-    const type = searchParams.get('type') as 'authors' | 'series' | 'tags';
-    const q = searchParams.get('q')?.trim() || '';
-    const libraryId = searchParams.get('libraryId') ? Number(searchParams.get('libraryId')) : undefined;
-
-    if (!type || !['authors', 'series', 'tags'].includes(type)) {
-      return NextResponse.json({ error: 'type must be authors, series, or tags' }, { status: 400 });
-    }
-
-    const items = bookService.searchFilters(type, q, libraryId);
-    return NextResponse.json({ items });
-  } catch (error) {
-    console.error('Filter search API error:', error);
-    return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
-  }
+function isFilterType(value: string | null): value is FilterType {
+  return FILTER_TYPES.includes(value as FilterType);
 }
+
+export const GET = withAuth((request) => {
+  const { searchParams } = new URL(request.url);
+  const type = searchParams.get('type');
+  const q = searchParams.get('q')?.trim() || '';
+  const libraryId = searchParams.get('libraryId') ? Number(searchParams.get('libraryId')) : undefined;
+
+  if (!isFilterType(type)) {
+    throw new ApiError('type must be authors, series, or tags', 400);
+  }
+
+  const items = bookService.searchFilters(type, q, libraryId);
+  return NextResponse.json({ items });
+}, { logLabel: 'Filter search API error' });
