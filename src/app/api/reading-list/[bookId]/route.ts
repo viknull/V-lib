@@ -1,45 +1,25 @@
-import { NextRequest, NextResponse } from 'next/server';
-import { requireAuth } from '@/libs/requireAuth';
+import { NextResponse } from 'next/server';
+import { ApiError, parsePositiveInt, readRouteParams, withAuth } from '@/libs/apiResponse';
 import { readingListService } from '@/services/readingListService';
 
+type Params = { bookId: string };
+
 // GET /api/reading-list/:bookId — вернуть статус книги для текущего пользователя
-export async function GET(
-  request: NextRequest,
-  { params }: { params: Promise<{ bookId: string }> }
-) {
-  try {
-    const auth = await requireAuth(request);
-    if (auth instanceof NextResponse) return auth;
+export const GET = withAuth<Params>(async (_request, context) => {
+  const { bookId } = await readRouteParams(context);
+  const id = parsePositiveInt(bookId);
+  if (!id) return NextResponse.json({ status: null });
 
-    const { bookId } = await params;
-    const id = parseInt(bookId, 10);
-    if (isNaN(id)) return NextResponse.json({ status: null });
-
-    return NextResponse.json({ status: readingListService.findStatus(auth.userId, id) });
-  } catch (error) {
-    console.error('reading-list GET/:bookId error:', error);
-    return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
-  }
-}
+  return NextResponse.json({ status: readingListService.findStatus(context.auth.userId, id) });
+}, { logLabel: 'reading-list GET/:bookId error' });
 
 // DELETE /api/reading-list/:bookId — удалить книгу из закладок
-export async function DELETE(
-  request: NextRequest,
-  { params }: { params: Promise<{ bookId: string }> }
-) {
-  try {
-    const auth = await requireAuth(request);
-    if (auth instanceof NextResponse) return auth;
+export const DELETE = withAuth<Params>(async (_request, context) => {
+  const { bookId } = await readRouteParams(context);
+  const id = parsePositiveInt(bookId);
+  if (!id) throw new ApiError('Invalid bookId', 400);
 
-    const { bookId } = await params;
-    const id = parseInt(bookId, 10);
-    if (isNaN(id)) return NextResponse.json({ error: 'Invalid bookId' }, { status: 400 });
+  readingListService.remove(context.auth.userId, id);
 
-    readingListService.remove(auth.userId, id);
-
-    return NextResponse.json({ success: true });
-  } catch (error) {
-    console.error('reading-list DELETE/:bookId error:', error);
-    return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
-  }
-}
+  return NextResponse.json({ success: true });
+}, { logLabel: 'reading-list DELETE/:bookId error' });

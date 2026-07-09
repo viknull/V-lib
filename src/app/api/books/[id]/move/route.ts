@@ -1,48 +1,42 @@
-import { NextRequest, NextResponse } from 'next/server';
-import { requireAuth } from '@/libs/requireAuth';
+import { NextResponse } from 'next/server';
+import { ApiError, parsePositiveInt, readRouteParams, withAuth } from '@/libs/apiResponse';
 import { bookService } from '@/services/bookService';
 import { libraryService } from '@/services/libraryService';
+
+type Params = { id: string };
 
 /**
  * POST /api/books/:id/move
  *
- * Move a book to a different library (replaces all current memberships).
+ * Move a book to a different library.
  * Body: { libraryId: number }
  */
-export async function POST(
-  req: NextRequest,
-  { params }: { params: Promise<{ id: string }> }
-) {
-  const auth = await requireAuth(req);
-  if (auth instanceof NextResponse) return auth;
-
-  const { id } = await params;
-  const bookId = parseInt(id, 10);
-  if (isNaN(bookId)) {
-    return NextResponse.json({ error: 'Invalid book id' }, { status: 400 });
-  }
+export const POST = withAuth<Params>(async (req, context) => {
+  const { id } = await readRouteParams(context);
+  const bookId = parsePositiveInt(id);
+  if (!bookId) throw new ApiError('Invalid book id', 400);
 
   let body: { libraryId?: unknown; mode?: unknown };
   try {
     body = await req.json();
   } catch {
-    return NextResponse.json({ error: 'Invalid JSON' }, { status: 400 });
+    throw new ApiError('Invalid JSON', 400);
   }
 
-  const libraryId = Number(body.libraryId);
-  if (!libraryId || isNaN(libraryId)) {
-    return NextResponse.json({ error: 'libraryId is required' }, { status: 400 });
+  const libraryId = parsePositiveInt(String(body.libraryId ?? ''));
+  if (!libraryId) {
+    throw new ApiError('libraryId is required', 400);
   }
 
   const library = libraryService.findById(libraryId);
   if (!library) {
-    return NextResponse.json({ error: 'Library not found' }, { status: 404 });
+    throw new ApiError('Library not found', 404);
   }
 
   // Validate book exists
   const book = bookService.findById(bookId);
   if (!book) {
-    return NextResponse.json({ error: 'Book not found' }, { status: 404 });
+    throw new ApiError('Book not found', 404);
   }
 
   bookService.moveBookToLibrary(bookId, libraryId);
@@ -54,4 +48,4 @@ export async function POST(
     librarySlug: library.slug,
     mode: 'move',
   });
-}
+}, { logLabel: 'Move book API error' });

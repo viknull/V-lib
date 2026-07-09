@@ -1,20 +1,13 @@
-import { NextRequest, NextResponse } from 'next/server';
-import { internalError, jsonError, parsePositiveInt } from '@/libs/apiResponse';
-import { requireAuth } from '@/libs/requireAuth';
+import { NextResponse } from 'next/server';
+import { ApiError, parsePositiveInt, readRouteParams, withAuth } from '@/libs/apiResponse';
 import { bookDetailsService } from '@/services/bookDetailsService';
 
-export async function GET(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
-  try {
-    const auth = await requireAuth(request);
-    if (auth instanceof NextResponse) return auth;
+type Params = { id: string };
 
-    const { id } = await params;
-    const bookId = parsePositiveInt(id);
-    if (!bookId) return jsonError('Invalid book ID');
+export const GET = withAuth<Params>(async (_request, context) => {
+  const { id } = await readRouteParams(context);
+  const bookId = parsePositiveInt(id);
+  if (!bookId) throw new ApiError('Invalid book ID', 400);
 
-    return NextResponse.json(bookDetailsService.getDetails(bookId));
-  } catch (error) {
-    console.error('Book details API error:', error);
-    return internalError();
-  }
-}
+  return NextResponse.json(bookDetailsService.getDetails(bookId));
+}, { logLabel: 'Book details API error' });
