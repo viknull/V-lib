@@ -1,6 +1,7 @@
 import { getDb } from '@/libs/database';
 import { bookFileService } from './bookFileService';
 import { isSafeTitleForDedup, titleQuality } from './extractors/filenameParser';
+import { assignBookLibrary, mirrorBookLibraryMembership } from './books/bookLibraryAssignment';
 
 // ─── Text normalization ─────────────────────────────────────────────────────
 
@@ -105,10 +106,6 @@ const MERGE_INSERT_IGNORE_TABLES: BookRelationTable[] = [
   {
     table: 'books_to_categories',
     columns: ['category_id'],
-  },
-  {
-    table: 'book_library_memberships',
-    columns: ['library_id', 'is_primary', 'added_at'],
   },
   {
     table: 'reading_progress',
@@ -444,10 +441,18 @@ export const deduplicationService = {
     // Move files from B to A
     const filesMoved = bookFileService.reassignFiles(mergeId, keepId);
 
-    // Move source links, junctions, memberships and per-user unique rows.
+    // Move source links, junctions and per-user unique rows.
     for (const spec of MERGE_INSERT_IGNORE_TABLES) {
       mergeBookRows(db, spec, keepId, mergeId);
     }
+
+    if (keep.library_id == null && merge.library_id != null) {
+      assignBookLibrary(db, keepId, merge.library_id);
+      fieldsUpdated.push('library_id');
+    } else {
+      mirrorBookLibraryMembership(db, keepId, keep.library_id);
+    }
+    db.prepare(`DELETE FROM book_library_memberships WHERE book_id = ?`).run(mergeId);
 
     // Rows without a book-level uniqueness constraint can be reassigned directly.
     for (const table of MERGE_UPDATE_BOOK_ID_TABLES) {

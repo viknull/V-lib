@@ -4,6 +4,7 @@ import { join } from 'path';
 import { getDb } from '@/libs/database';
 import { getDataDir, hashFile, resolveLibraryPath, resolveUniqueFilename, sanitizeFilename } from '@/utils/fileUtils';
 import { scanJobService } from '@/services/scanJobService';
+import { assignBookLibrary } from '@/services/books/bookLibraryAssignment';
 
 export class AdminStorageError extends Error {
   constructor(message: string, readonly status = 500) {
@@ -47,25 +48,23 @@ export const adminStorageService = {
       const rootAbsPath = resolveLibraryPath(rootPath);
 
       const bookCount = (db.prepare(`
-        SELECT COUNT(*) as c FROM books b
-        JOIN book_library_memberships blm ON blm.book_id = b.id AND blm.library_id = ?
-        WHERE b.deleted_at IS NULL
+        SELECT COUNT(*) as c
+        FROM books b
+        WHERE b.library_id = ? AND b.deleted_at IS NULL
       `).get(lib.id) as { c: number }).c;
 
       const totalSizeRow = db.prepare(`
         SELECT SUM(bf.file_size) as s
         FROM book_files bf
-        JOIN book_library_memberships blm ON blm.book_id = bf.book_id AND blm.library_id = ?
         JOIN books b ON b.id = bf.book_id
-        WHERE b.deleted_at IS NULL
+        WHERE b.library_id = ? AND b.deleted_at IS NULL
       `).get(lib.id) as { s: number | null };
 
       const lostCount = (db.prepare(`
         SELECT COUNT(*) as c
         FROM books b
-        JOIN book_library_memberships blm ON blm.book_id = b.id AND blm.library_id = ?
         JOIN book_files bf ON bf.book_id = b.id AND bf.is_primary = 1
-        WHERE b.deleted_at IS NULL
+        WHERE b.library_id = ? AND b.deleted_at IS NULL
           AND bf.file_path NOT LIKE ?
       `).get(lib.id, `${rootAbsPath}%`) as { c: number }).c;
 
@@ -131,7 +130,7 @@ export const adminStorageService = {
 
     const booksInOldPath = db.prepare(`
       SELECT b.id, b.title, b.author, bf.file_path,
-             (SELECT library_id FROM book_library_memberships WHERE book_id = b.id LIMIT 1) as library_id
+             b.library_id
       FROM books b
       JOIN book_files bf ON bf.book_id = b.id AND bf.is_primary = 1
       WHERE bf.file_path LIKE ? AND b.deleted_at IS NULL
@@ -172,10 +171,7 @@ export const adminStorageService = {
           WHERE book_id = ? AND is_primary = 1
         `).run(newPath, newHash, fileMtime, book.id);
         db.prepare(`UPDATE books SET updated_at = unixepoch() WHERE id = ?`).run(book.id);
-        db.prepare(`
-          INSERT OR REPLACE INTO book_library_memberships (book_id, library_id)
-          VALUES (?, ?)
-        `).run(book.id, defaultLibrary.id);
+        assignBookLibrary(db, book.id, defaultLibrary.id);
 
         migrated++;
       } catch (err) {
@@ -215,12 +211,9 @@ export const adminStorageService = {
 
     const { deleted } = db.transaction(() => {
       const exclusiveBookIds = (db.prepare(`
-        SELECT book_id as id FROM book_library_memberships
+        SELECT id FROM books
         WHERE library_id = ?
-          AND book_id NOT IN (
-            SELECT book_id FROM book_library_memberships WHERE library_id != ?
-          )
-      `).all(libraryId, libraryId) as { id: number }[]).map((book) => book.id);
+      `).all(libraryId) as { id: number }[]).map((book) => book.id);
 
       if (exclusiveBookIds.length > 0) {
         const ph = exclusiveBookIds.map(() => '?').join(',');
@@ -241,13 +234,12 @@ export const adminStorageService = {
         for (const id of exclusiveBookIds) {
           db.prepare(`INSERT INTO books_fts (books_fts, rowid, title, author_text, series_text) VALUES ('delete', ?, '', '', '')`).run(id);
         }
+        db.prepare(`DELETE FROM book_library_memberships WHERE book_id IN (${ph})`).run(...exclusiveBookIds);
         db.prepare(`DELETE FROM books WHERE id IN (${ph})`).run(...exclusiveBookIds);
       }
 
-      const result = db.prepare(
-        `DELETE FROM book_library_memberships WHERE library_id = ?`
-      ).run(libraryId);
-      return { deleted: result.changes };
+      db.prepare(`DELETE FROM book_library_memberships WHERE library_id = ?`).run(libraryId);
+      return { deleted: exclusiveBookIds.length };
     })();
 
     return { deleted, libraryName: library.name };

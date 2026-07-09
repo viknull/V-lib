@@ -14,7 +14,11 @@ export function createStatements(db: any) {
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, unixepoch(), unixepoch())
     `),
     insertMembership: db.prepare(
-      `INSERT OR IGNORE INTO book_library_memberships (book_id, library_id) VALUES (?, ?)`
+      `INSERT INTO book_library_memberships (book_id, library_id, is_primary, added_at)
+       VALUES (?, ?, 1, unixepoch())
+       ON CONFLICT(book_id) DO UPDATE SET
+         library_id = excluded.library_id,
+         is_primary = 1`
     ),
     insertSeriesLink: db.prepare(
       `INSERT OR IGNORE INTO book_series (book_id, series_id, series_index, position) VALUES (?, ?, ?, ?)`

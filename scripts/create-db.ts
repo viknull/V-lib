@@ -264,16 +264,15 @@ db.exec(`
 `);
 
 // ─── book_library_memberships ───────────────────────────────────────────────
-// Decoupled library assignment: a book can belong to one or more libraries.
-// Moving a book = DELETE old row + INSERT new row. book.id stays stable forever.
+// Legacy compatibility mirror of books.library_id.
+// A book can belong to exactly one library; books.library_id is canonical.
 
 db.exec(`
   CREATE TABLE book_library_memberships (
-    book_id    INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+    book_id    INTEGER PRIMARY KEY REFERENCES books(id) ON DELETE CASCADE,
     library_id INTEGER NOT NULL REFERENCES libraries(id) ON DELETE CASCADE,
     is_primary INTEGER NOT NULL DEFAULT 1,
-    added_at   INTEGER NOT NULL DEFAULT (unixepoch()),
-    PRIMARY KEY (book_id, library_id)
+    added_at   INTEGER NOT NULL DEFAULT (unixepoch())
   )
 `);
 

@@ -308,9 +308,8 @@ export async function runScan(jobId: number, libraryId: number, rootAbsPath: str
       const dbBooks = db.prepare(`
         SELECT b.id, bf.file_path
         FROM books b
-        JOIN book_library_memberships blm ON blm.book_id = b.id AND blm.library_id = ?
         JOIN book_files bf ON bf.book_id = b.id AND bf.is_primary = 1
-        WHERE b.deleted_at IS NULL
+        WHERE b.library_id = ? AND b.deleted_at IS NULL
       `).all(libraryId) as { id: number; file_path: string }[];
 
       for (const dbBook of dbBooks) {

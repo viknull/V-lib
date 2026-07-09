@@ -1,4 +1,5 @@
 import { basename } from 'path';
+import { assignBookLibrary } from '@/services/books/bookLibraryAssignment';
 import type { ImportedBook } from '../importers/types';
 import { cleanBookAuthors, cleanBookDescription, cleanBookTitle, isUsefulDescription } from '../importers/metadataNormalize';
 import type { LibraryRouter } from './libraryRouter';
@@ -74,18 +75,11 @@ export function assignBestPrimaryFile(db: any, bookId: number): void {
 }
 
 export function replaceBookLibrary(db: any, bookId: number, libraryId: number): void {
-  db.prepare(`UPDATE books SET library_id = ?, updated_at = unixepoch() WHERE id = ?`)
-    .run(libraryId, bookId);
-  db.prepare(`DELETE FROM book_library_memberships WHERE book_id = ?`).run(bookId);
-  db.prepare(`INSERT OR IGNORE INTO book_library_memberships (book_id, library_id) VALUES (?, ?)`)
-    .run(bookId, libraryId);
+  assignBookLibrary(db, bookId, libraryId);
 }
 
 export function ensureSingleBookLibrary(db: any, bookId: number, libraryId: number): void {
-  db.prepare(`DELETE FROM book_library_memberships WHERE book_id = ? AND library_id != ?`)
-    .run(bookId, libraryId);
-  db.prepare(`INSERT OR IGNORE INTO book_library_memberships (book_id, library_id) VALUES (?, ?)`)
-    .run(bookId, libraryId);
+  assignBookLibrary(db, bookId, libraryId);
 }
 
 export function shouldMoveMergedBookLibrary(params: {

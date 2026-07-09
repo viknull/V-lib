@@ -52,7 +52,7 @@ export interface Book {
   totalFileSize?: number;      // Суммарный размер всех файлов
 
   // Организационные
-  libraryId?: number;          // Контекстная библиотека (не хранится в books, заполняется по контексту запроса)
+  libraryId?: number;          // Каноническая библиотека книги (books.library_id)
 
   // Timestamps (unix)
   dateAdded?: number;

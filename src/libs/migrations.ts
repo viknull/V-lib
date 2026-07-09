@@ -19,7 +19,7 @@ import type Database from 'better-sqlite3';
 
 type Db = InstanceType<typeof Database> | any;
 
-export const CURRENT_DB_VERSION = 8;
+export const CURRENT_DB_VERSION = 9;
 
 // ─── Custom SQL functions ────────────────────────────────────────────────────
 // Registered here so both getDb() and CLI scripts share the same implementation.
@@ -44,6 +44,12 @@ export function registerDbFunctions(db: Db): void {
 function hasColumn(db: Db, table: string, column: string): boolean {
   return (db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[])
     .some((c) => c.name === column);
+}
+
+function hasTable(db: Db, table: string): boolean {
+  return db.prepare(`
+    SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?
+  `).get(table) != null;
 }
 
 // ─── Migration definitions ───────────────────────────────────────────────────
@@ -228,6 +234,91 @@ const MIGRATIONS: Migration[] = [
         )
       `);
       db.exec(`CREATE INDEX IF NOT EXISTS idx_admin_jobs_kind_status ON admin_jobs(kind, status, created_at DESC)`);
+    },
+  },
+
+  // ─── v9: single canonical book library ───────────────────────────────────
+  // books.library_id is the source of truth. book_library_memberships remains
+  // as a one-row-per-book compatibility mirror for older code paths and data.
+  {
+    version: 9,
+    description: 'book library assignment: canonical books.library_id + single membership mirror',
+    up: (db) => {
+      if (!hasColumn(db, 'books', 'library_id')) {
+        db.exec(`ALTER TABLE books ADD COLUMN library_id INTEGER REFERENCES libraries(id)`);
+      }
+
+      if (!hasTable(db, 'book_library_memberships')) {
+        db.exec(`
+          CREATE TABLE book_library_memberships (
+            book_id    INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+            library_id INTEGER NOT NULL REFERENCES libraries(id) ON DELETE CASCADE,
+            is_primary INTEGER NOT NULL DEFAULT 1,
+            added_at   INTEGER NOT NULL DEFAULT (unixepoch()),
+            PRIMARY KEY (book_id, library_id)
+          )
+        `);
+      }
+      if (!hasColumn(db, 'book_library_memberships', 'is_primary')) {
+        db.exec(`ALTER TABLE book_library_memberships ADD COLUMN is_primary INTEGER NOT NULL DEFAULT 1`);
+      }
+      if (!hasColumn(db, 'book_library_memberships', 'added_at')) {
+        db.exec(`ALTER TABLE book_library_memberships ADD COLUMN added_at INTEGER`);
+        db.exec(`UPDATE book_library_memberships SET added_at = unixepoch() WHERE added_at IS NULL`);
+      }
+
+      db.exec(`
+        UPDATE books
+        SET library_id = NULL
+        WHERE library_id IS NOT NULL
+          AND NOT EXISTS (SELECT 1 FROM libraries l WHERE l.id = books.library_id)
+      `);
+
+      db.exec(`
+        UPDATE books
+        SET library_id = (
+          SELECT blm.library_id
+          FROM book_library_memberships blm
+          WHERE blm.book_id = books.id
+            AND EXISTS (SELECT 1 FROM libraries l WHERE l.id = blm.library_id)
+          ORDER BY blm.is_primary DESC, blm.added_at ASC, blm.library_id ASC
+          LIMIT 1
+        )
+        WHERE library_id IS NULL
+          AND EXISTS (
+            SELECT 1
+            FROM book_library_memberships blm
+            WHERE blm.book_id = books.id
+              AND EXISTS (SELECT 1 FROM libraries l WHERE l.id = blm.library_id)
+          )
+      `);
+
+      db.exec(`DROP TABLE IF EXISTS book_library_memberships_single`);
+      db.exec(`
+        CREATE TABLE book_library_memberships_single (
+          book_id    INTEGER PRIMARY KEY REFERENCES books(id) ON DELETE CASCADE,
+          library_id INTEGER NOT NULL REFERENCES libraries(id) ON DELETE CASCADE,
+          is_primary INTEGER NOT NULL DEFAULT 1,
+          added_at   INTEGER NOT NULL DEFAULT (unixepoch())
+        )
+      `);
+      db.exec(`
+        INSERT OR REPLACE INTO book_library_memberships_single (book_id, library_id, is_primary, added_at)
+        SELECT
+          b.id,
+          b.library_id,
+          1,
+          COALESCE(
+            (SELECT MIN(blm.added_at) FROM book_library_memberships blm WHERE blm.book_id = b.id),
+            unixepoch()
+          )
+        FROM books b
+        WHERE b.library_id IS NOT NULL
+      `);
+      db.exec(`DROP TABLE book_library_memberships`);
+      db.exec(`ALTER TABLE book_library_memberships_single RENAME TO book_library_memberships`);
+      db.exec(`CREATE INDEX IF NOT EXISTS idx_blm_library ON book_library_memberships(library_id, book_id)`);
+      db.exec(`CREATE INDEX IF NOT EXISTS idx_books_lib_active ON books(library_id) WHERE deleted_at IS NULL`);
     },
   },
 ];

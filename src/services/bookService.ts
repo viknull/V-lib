@@ -6,6 +6,11 @@ import {
   getOrCreateSeriesId,
   saveBookRelations,
 } from '@/services/books/bookRelationWriter';
+import {
+  assignBookLibrary,
+  getBookLibraryIds,
+  mirrorBookLibraryMembership,
+} from '@/services/books/bookLibraryAssignment';
 import { LIST_BOOK_COLUMNS, mapBookRow, RELATION_SUBQUERIES } from '@/services/books/bookRowMapper';
 import { Book, BookSection } from '@/types';
 
@@ -283,6 +288,10 @@ export const bookService = {
     const languageId = book.language ? getOrCreateLanguageId(db, book.language) : null;
     const publisherId = book.publisher ? getOrCreatePublisherId(db, book.publisher) : null;
 
+    const libraryId = typeof book.libraryId === 'number' && Number.isFinite(book.libraryId) && book.libraryId > 0
+      ? book.libraryId
+      : null;
+
     const result = db.prepare(`
       INSERT INTO books (
         title, author,
@@ -313,19 +322,13 @@ export const bookService = {
       book.dataQuality || 0,
       book.primarySourceId || null,
       languageId,
-      (book as any).libraryId || null,
+      libraryId,
       now,
       now,
     );
 
     const bookId = result.lastInsertRowid as number;
-
-    // Assign to library if provided
-    if (book.libraryId != null) {
-      db.prepare(`
-        INSERT OR IGNORE INTO book_library_memberships (book_id, library_id) VALUES (?, ?)
-      `).run(bookId, book.libraryId);
-    }
+    mirrorBookLibraryMembership(db, bookId, libraryId);
 
     // Save series via junction table
     const seriesList = book.seriesList?.length
@@ -367,7 +370,7 @@ export const bookService = {
     if (!existing) return null;
 
     // Only scalar columns that live on the books table
-    // libraryId is NOT here — use moveBookToLibrary() or addBookToLibrary() instead
+    // libraryId is NOT here — use moveBookToLibrary() instead
     // series/seriesIndex/seriesList are NOT here — handled via book_series junction below
     const fieldToColumn: Record<string, string> = {
       title: 'title',
@@ -730,36 +733,36 @@ export const bookService = {
 
   // ─── Library membership helpers ───────────────────────────────────────────
 
-  /** Move a book to a different library (replaces all current memberships). */
+  /** Move a book to a different library. */
   moveBookToLibrary(bookId: number, libraryId: number): void {
     const db = getDb();
-    db.transaction(() => {
-      db.prepare(`UPDATE books SET library_id = ? WHERE id = ?`).run(libraryId, bookId);
-      db.prepare(`DELETE FROM book_library_memberships WHERE book_id = ?`).run(bookId);
-      db.prepare(`INSERT INTO book_library_memberships (book_id, library_id) VALUES (?, ?)`).run(bookId, libraryId);
-    })();
+    db.transaction(() => assignBookLibrary(db, bookId, libraryId))();
     invalidateFiltersCache();
   },
 
-  /** Add a book to an additional library without removing existing memberships. */
+  /** Assign a book to a library. Kept for compatibility with older callers. */
   addBookToLibrary(bookId: number, libraryId: number): void {
     const db = getDb();
-    db.prepare(`INSERT OR IGNORE INTO book_library_memberships (book_id, library_id) VALUES (?, ?)`).run(bookId, libraryId);
+    db.transaction(() => assignBookLibrary(db, bookId, libraryId))();
     invalidateFiltersCache();
   },
 
-  /** Remove a book from a specific library. */
+  /** Clear the book's library when it matches the requested one. */
   removeBookFromLibrary(bookId: number, libraryId: number): void {
     const db = getDb();
-    db.prepare(`DELETE FROM book_library_memberships WHERE book_id = ? AND library_id = ?`).run(bookId, libraryId);
+    const current = db.prepare(`SELECT library_id FROM books WHERE id = ?`)
+      .get(bookId) as { library_id: number | null } | undefined;
+    if (current?.library_id === libraryId) {
+      db.transaction(() => assignBookLibrary(db, bookId, null))();
+    } else {
+      db.prepare(`DELETE FROM book_library_memberships WHERE book_id = ? AND library_id = ?`).run(bookId, libraryId);
+    }
     invalidateFiltersCache();
   },
 
-  /** Get all library IDs a book belongs to. */
+  /** Get the single library ID a book belongs to, returned as an array for older callers. */
   getBookLibraries(bookId: number): number[] {
     const db = getDb();
-    return (db.prepare(
-      `SELECT library_id FROM book_library_memberships WHERE book_id = ? ORDER BY added_at`
-    ).all(bookId) as { library_id: number }[]).map(r => r.library_id);
+    return getBookLibraryIds(db, bookId);
   },
 };

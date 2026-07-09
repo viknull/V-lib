@@ -15,7 +15,7 @@ export const RELATION_SUBQUERIES = `
 export const LIST_BOOK_COLUMNS = `
   b.id, b.title, b.author, b.year, b.description, b.pages, b.rating, b.rating_count,
   b.cover_path, b.data_quality, b.primary_source_id, b.date_added, b.created_at,
-  b.updated_at, b.deleted_at
+  b.updated_at, b.deleted_at, b.library_id
 `;
 
 function splitJoined(v: string | null | undefined): string[] | undefined {
@@ -67,7 +67,8 @@ export function mapBookRow(row: any): Book {
         };
       } catch { return {}; }
     })(),
-    // Organization — libraryId is populated by query context when needed.
+    // Organization
+    libraryId: row.library_id ?? undefined,
     dateAdded: row.date_added,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
