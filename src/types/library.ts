@@ -1,6 +1,6 @@
 // ─── Source types ─────────────────────────────────────────────────────────────
 
-export type SourceType = 'filesystem' | 'inpx' | 'flib' | 'libgen' | 'catalog_db';
+export type SourceType = 'filesystem' | 'inpx' | 'flib' | 'libgen' | 'catalog_db' | 'upload';
 
 export interface FilesystemSourceConfig {
   root_path: string;
@@ -11,6 +11,8 @@ export interface FilesystemSourceConfig {
 export interface InpxSourceConfig {
   inpx_file: string;
   archives_path: string;
+  /** Legacy owner for /api/libraries/{slug}/inpx-sources compatibility. */
+  library_id?: number;
   covers_archive?: string;
   /** Directory containing per-folder cover archives ({folder}.zip/.7z with {filename} entries in JXL format). Defaults to {archives_path}/covers */
   covers_path?: string;
@@ -36,11 +38,16 @@ export interface CatalogDbSourceConfig {
   covers_archive?: string;
 }
 
+export interface UploadSourceConfig {
+  internal?: true;
+}
+
 export type SourceConfig =
   | FilesystemSourceConfig
   | InpxSourceConfig
   | MysqlSourceConfig
-  | CatalogDbSourceConfig;
+  | CatalogDbSourceConfig
+  | UploadSourceConfig;
 
 export type SourceStatus = 'active' | 'syncing' | 'error' | 'disabled';
 
@@ -170,6 +177,7 @@ export interface ImportJob {
   duplicates: number;
   errors: number;
   errorLog: string | null;
+  currentStage?: string | null;
   startedAt: number | null;
   completedAt: number | null;
   createdAt: number;

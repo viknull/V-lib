@@ -1,9 +1,11 @@
 'use client';
 
-import { useMemo, useState } from 'react';
+import { useCallback, useMemo, useState } from 'react';
 import Sidebar from '@/components/Sidebar';
 import TopBar from '@/components/TopBar';
 import { LayoutProvider } from '@/context/LayoutContext';
+import { clearCachedCurrentUser } from '@/hooks/useCurrentUser';
+import { logoutUser } from '@/libs/authApi';
 
 export default function ReadingLayout({
   children,
@@ -12,12 +14,16 @@ export default function ReadingLayout({
 }) {
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
 
-  const handleLogout = async () => {
-    await fetch('/api/auth/logout', { method: 'POST' });
+  const handleLogout = useCallback(async () => {
+    clearCachedCurrentUser();
+    await logoutUser().catch(() => {});
     window.location.href = '/login';
-  };
+  }, []);
 
-  const ctx = useMemo(() => ({ openSidebar: () => setIsSidebarOpen(true) }), []);
+  const ctx = useMemo(() => ({
+    openSidebar: () => setIsSidebarOpen(true),
+    logout: handleLogout,
+  }), [handleLogout]);
 
   return (
     <LayoutProvider value={ctx}>
@@ -25,7 +31,6 @@ export default function ReadingLayout({
         <Sidebar
           isOpen={isSidebarOpen}
           onClose={() => setIsSidebarOpen(false)}
-          onLogout={handleLogout}
         />
         <div className="lg:ml-72">
           <TopBar>

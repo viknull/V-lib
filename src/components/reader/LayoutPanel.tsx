@@ -12,7 +12,7 @@ interface LayoutPanelProps {
 export default function LayoutPanel({ viewRef, onRegisterReset }: LayoutPanelProps) {
   const { viewSettings, updateSetting } = useReaderSettings(undefined, viewRef);
 
-  const handleReset = () => {
+  const handleReset = React.useCallback(() => {
     updateSetting('paragraphMargin', 1);
     updateSetting('lineHeight', 1.5);
     updateSetting('wordSpacing', 0);
@@ -28,11 +28,11 @@ export default function LayoutPanel({ viewRef, onRegisterReset }: LayoutPanelPro
     updateSetting('maxColumnCount', 2);
     updateSetting('maxInlineSize', 720);
     updateSetting('overrideLayout', false);
-  };
+  }, [updateSetting]);
 
   React.useEffect(() => {
     onRegisterReset?.(handleReset);
-  }, []);
+  }, [handleReset, onRegisterReset]);
 
   return (
     <div className="my-4 w-full space-y-6">

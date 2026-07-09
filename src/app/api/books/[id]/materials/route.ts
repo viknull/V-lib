@@ -3,7 +3,7 @@ import { requireAuth } from '@/libs/requireAuth';
 import { bookService } from '@/services/bookService';
 import { materialService } from '@/services/materialService';
 import { getDataDir } from '@/utils/fileUtils';
-import { join, resolve, sep } from 'path';
+import { join } from 'path';
 import { mkdir, writeFile } from 'fs/promises';
 import { MaterialType } from '@/types';
 

@@ -2,6 +2,7 @@
 
 import { useState, useMemo, useEffect, useRef, useCallback } from 'react';
 import { MdFilterList, MdClear } from 'react-icons/md';
+import { searchLibraryFilterItems, type LibraryFilterSearchType } from '@/libs/libraryFiltersApi';
 
 interface GenreGroup {
   group: string;
@@ -52,11 +53,8 @@ export default function FilterPanel({
   const searchAbortRef = useRef<AbortController | null>(null);
   const searchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  // Жанры, доступные в текущей библиотеке — как Set для быстрого поиска
-  const availableGenresSet = useMemo(() => new Set(availableGenres), [availableGenres]);
-
   // Backend search for authors/series/tags
-  const doSearch = useCallback((type: 'authors' | 'series' | 'tags', query: string) => {
+  const doSearch = useCallback((type: LibraryFilterSearchType, query: string) => {
     searchAbortRef.current?.abort();
     if (!query.trim()) {
       setSearchResults([]);
@@ -66,13 +64,10 @@ export default function FilterPanel({
     setSearchLoading(true);
     const controller = new AbortController();
     searchAbortRef.current = controller;
-    const params = new URLSearchParams({ type, q: query });
-    if (libraryId != null) params.set('libraryId', String(libraryId));
-    fetch(`/api/library/filters/search?${params}`, { signal: controller.signal })
-      .then(r => r.json())
-      .then(data => {
+    searchLibraryFilterItems({ type, query, libraryId, signal: controller.signal })
+      .then(items => {
         if (!controller.signal.aborted) {
-          setSearchResults(data.items || []);
+          setSearchResults(items);
           setSearchLoading(false);
         }
       })
@@ -91,12 +86,12 @@ export default function FilterPanel({
     return () => { if (searchTimerRef.current) clearTimeout(searchTimerRef.current); };
   }, [searchQuery, activeTab, doSearch]);
 
-  // Clear search results when switching tabs
-  useEffect(() => {
+  const handleTabChange = (nextTab: typeof activeTab) => {
+    setActiveTab(nextTab);
     setSearchQuery('');
     setGenreSearchQuery('');
     setSearchResults([]);
-  }, [activeTab]);
+  };
 
   // Фильтрация жанров по поисковому запросу с сохранением иерархии
   const genreSearchResults = useMemo(() => {
@@ -337,7 +332,7 @@ export default function FilterPanel({
         {tabs.map(tab => (
           <button
             key={tab.id}
-            onClick={() => setActiveTab(tab.id)}
+            onClick={() => handleTabChange(tab.id)}
             className={`flex-1 py-2 text-xs font-medium transition-colors border-b-2 -mb-px ${
               activeTab === tab.id
                 ? 'border-primary text-primary'

@@ -1,6 +1,6 @@
 'use client';
 
-import { MdLogout, MdAddCircle, MdSearch } from 'react-icons/md';
+import { MdLogout, MdAddCircle } from 'react-icons/md';
 
 interface LibraryHeaderProps {
   onLogout: () => void;

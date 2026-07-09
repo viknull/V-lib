@@ -40,6 +40,7 @@
   ],
   "exclude": [
     "node_modules",
-    "readest"
+    "readest",
+    "tmp"
   ]
 }

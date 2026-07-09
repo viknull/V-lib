@@ -7,11 +7,15 @@ import ProgressTracker, { useProgressTracker } from '@/components/ProgressTracke
 import TOCSidebar from '@/components/TOCSidebar';
 import SettingsDialog from '@/components/reader/SettingsDialog';
 import DebugPanel from '@/components/DebugPanel';
+import ReaderProgressBar from '@/components/reader/ReaderProgressBar';
 import { useReaderSettings } from '@/hooks/useReaderSettings';
-import { MdList, MdHome, MdArrowBack, MdArrowForward, MdSettings, MdSkipNext } from 'react-icons/md';
+import { resolveBookFile, resolveBookSections } from '@/offline/bookAssetResolver';
+import { MdList, MdHome, MdArrowBack, MdArrowForward, MdSettings, MdSkipNext, MdCropPortrait, MdFullscreen, MdFullscreenExit } from 'react-icons/md';
+import { IconScrollVertical } from '@/components/reader/icons';
 
 interface FoliateViewerProps {
   book: Book;
+  format?: string;
   onProgress?: (progress: { cfi: string; fraction: number; sectionId: number }) => void;
   onLoad?: () => void;
 }
@@ -41,7 +45,7 @@ function flattenTOC(items: any[], bookId: number, level = 0): BookSection[] {
   return result;
 }
 
-export default function FoliateViewer({ book, onProgress, onLoad }: FoliateViewerProps) {
+export default function FoliateViewer({ book, format, onProgress, onLoad }: FoliateViewerProps) {
   const router = useRouter();
   const containerRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<any>(null);
@@ -56,6 +60,7 @@ export default function FoliateViewer({ book, onProgress, onLoad }: FoliateViewe
   const [fraction, setFraction] = useState(0);
   const [locationCfi, setLocationCfi] = useState<string>('');
   const [atScrollEnd, setAtScrollEnd] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
   const totalSectionsRef = useRef(0);
 
   // Settings hook WITH viewRef so it can apply settings to the reader
@@ -90,12 +95,7 @@ export default function FoliateViewer({ book, onProgress, onLoad }: FoliateViewe
         const { View } = await import('foliate-js/view.js');
         if (!mounted) return;
 
-        // Fetch file before touching the DOM — so StrictMode cleanup can abort early
-        const response = await fetch(`/api/books/${book.id}/file`);
-        if (!response.ok) throw new Error('Failed to load book file');
-        if (!mounted) return;
-
-        const blob = await response.blob();
+        const file = await resolveBookFile(book, format);
         if (!mounted) return;
 
         // Wait for progress API (usually instant, max 3s)
@@ -137,10 +137,22 @@ export default function FoliateViewer({ book, onProgress, onLoad }: FoliateViewe
           }
         };
 
-        // Forward keyboard events from iframe documents to the parent handler
+        // Forward keyboard and mouse events from iframe documents to the parent handler
         view.addEventListener('load', (e: any) => {
           const doc: Document = e.detail?.doc;
-          if (doc) doc.addEventListener('keydown', handleKeyDown);
+          if (!doc) return;
+          doc.addEventListener('keydown', handleKeyDown);
+          // Re-dispatch mousemove with translated coordinates so the progress bar
+          // can detect cursor proximity even when the cursor is inside the iframe.
+          doc.addEventListener('mousemove', (me: MouseEvent) => {
+            const iframe = doc.defaultView?.frameElement;
+            if (!iframe) return;
+            const rect = iframe.getBoundingClientRect();
+            window.dispatchEvent(new MouseEvent('mousemove', {
+              clientX: rect.left + me.clientX,
+              clientY: rect.top  + me.clientY,
+            }));
+          });
         });
 
         // Attach listeners BEFORE view.open() so initial relocate is captured
@@ -178,10 +190,6 @@ export default function FoliateViewer({ book, onProgress, onLoad }: FoliateViewe
             setError(e.detail?.message || 'Failed to load book');
             setLoading(false);
           }
-        });
-
-        const file = new File([blob], `${book.id}.${(book.primaryFormat || 'epub').toLowerCase()}`, {
-          type: getMimeType(book.primaryFormat || 'EPUB'),
         });
 
         await view.open(file);
@@ -246,13 +254,10 @@ export default function FoliateViewer({ book, onProgress, onLoad }: FoliateViewe
   const loadSections = async (view: any) => {
     // Try API first (cached)
     try {
-      const res = await fetch(`/api/books/${book.id}/sections`);
-      if (res.ok) {
-        const data = await res.json();
-        if (data.sections?.length > 0) {
-          setSections(data.sections);
-          return;
-        }
+      const resolvedSections = await resolveBookSections(book.id!);
+      if (resolvedSections?.length) {
+        setSections(resolvedSections);
+        return;
       }
     } catch {
       // fall through
@@ -280,26 +285,12 @@ export default function FoliateViewer({ book, onProgress, onLoad }: FoliateViewe
     }
   };
 
-  const getMimeType = (format: string): string => {
-    const mimes: Record<string, string> = {
-      EPUB: 'application/epub+zip',
-      FB2: 'application/x-fictionbook+xml',
-      PDF: 'application/pdf',
-      MOBI: 'application/x-mobipocket-ebook',
-      AZW3: 'application/vnd.amazon.mobi8-ebook',
-      CBZ: 'application/vnd.comicbook+zip',
-      TXT: 'text/plain',
-      MD: 'text/markdown',
-    };
-    return mimes[format] || 'application/octet-stream';
-  };
-
   const handlePrevSection = useCallback(async () => {
     const view = viewRef.current;
     if (!view) return;
     const r = view.renderer;
     if (r?.atStart && (r?.start ?? 1) <= 0) return;
-    try { await view.prev(); } catch (e) {
+    try { await view.prev(); } catch {
       // ignore boundary errors to prevent renderer lock-up
     }
   }, []);
@@ -310,7 +301,7 @@ export default function FoliateViewer({ book, onProgress, onLoad }: FoliateViewe
     // renderer.atEnd alone fires too early (pages-2 buffer), combine with scroll position
     const r = view.renderer;
     if (r?.atEnd && (r?.viewSize - r?.end) <= 5) return;
-    try { await view.next(); } catch (e) {
+    try { await view.next(); } catch {
       // ignore boundary errors to prevent renderer lock-up
     }
   }, []);
@@ -338,6 +329,20 @@ export default function FoliateViewer({ book, onProgress, onLoad }: FoliateViewe
     if (viewSettings.scrolled) setAtScrollEnd(false);
     updateSetting('scrolled', !viewSettings.scrolled);
   };
+
+  const toggleFullscreen = useCallback(() => {
+    if (!document.fullscreenElement) {
+      document.documentElement.requestFullscreen();
+    } else {
+      document.exitFullscreen();
+    }
+  }, []);
+
+  useEffect(() => {
+    const handler = () => setIsFullscreen(!!document.fullscreenElement);
+    document.addEventListener('fullscreenchange', handler);
+    return () => document.removeEventListener('fullscreenchange', handler);
+  }, []);
 
   // Poll scroll position in scroll mode to detect when the reader reaches the end of a section
   useEffect(() => {
@@ -385,9 +390,9 @@ export default function FoliateViewer({ book, onProgress, onLoad }: FoliateViewe
 
       {/* Header */}
       {viewSettings.showHeader && (
-        <div className="absolute top-0 left-0 right-0 h-14 bg-base-100 shadow-md z-30 flex items-center px-4 gap-1">
+        <div className="absolute top-0 left-0 right-0 h-14 bg-base-100 shadow-md z-30 flex items-center px-4 gap-1" onMouseDown={(e) => e.preventDefault()}>
           <button
-            className="btn btn-ghost btn-square flex-shrink-0"
+            tabIndex={-1} className="btn btn-ghost btn-square flex-shrink-0"
             onClick={() => router.back()}
             title="Назад"
           >
@@ -422,38 +427,38 @@ export default function FoliateViewer({ book, onProgress, onLoad }: FoliateViewe
 
           <div className="flex items-center gap-1 flex-shrink-0">
             <button
-              className="btn btn-ghost btn-square"
+              tabIndex={-1} className="btn btn-ghost btn-square"
+              onClick={toggleScrollMode}
+              title={viewSettings.scrolled ? 'Режим страниц' : 'Режим прокрутки'}
+            >
+              {viewSettings.scrolled
+                ? <MdCropPortrait size={20} />
+                : <IconScrollVertical size={20} />
+              }
+            </button>
+            <button
+              tabIndex={-1} className="btn btn-ghost btn-square"
+              onClick={toggleFullscreen}
+              title={isFullscreen ? 'Выйти из полного экрана' : 'Полный экран'}
+            >
+              {isFullscreen ? <MdFullscreenExit size={20} /> : <MdFullscreen size={20} />}
+            </button>
+            <button
+              tabIndex={-1} className="btn btn-ghost btn-square"
               onClick={() => openSettingsDialog('')}
               title="Настройки читалки"
             >
               <MdSettings size={20} />
             </button>
             <button
-              className="btn btn-ghost btn-square"
-              onClick={toggleScrollMode}
-              title={viewSettings.scrolled ? 'Режим страниц' : 'Режим прокрутки'}
-            >
-              {viewSettings.scrolled ? (
-                <svg xmlns="http://www.w3.org/2000/svg" className="h-5 w-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                  <rect x="3" y="3" width="18" height="18" rx="2"/>
-                  <line x1="3" y1="9" x2="21" y2="9"/>
-                  <line x1="3" y1="15" x2="21" y2="15"/>
-                </svg>
-              ) : (
-                <svg xmlns="http://www.w3.org/2000/svg" className="h-5 w-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                  <rect x="3" y="3" width="18" height="18" rx="2"/>
-                </svg>
-              )}
-            </button>
-            <button
-              className="btn btn-ghost btn-square"
+              tabIndex={-1} className="btn btn-ghost btn-square"
               onClick={handlePrevSection}
               title="Предыдущая страница"
             >
               <MdArrowBack size={20} />
             </button>
             <button
-              className="btn btn-ghost btn-square"
+              tabIndex={-1} className="btn btn-ghost btn-square"
               onClick={handleNextSection}
               title="Следующая страница"
             >
@@ -465,12 +470,10 @@ export default function FoliateViewer({ book, onProgress, onLoad }: FoliateViewe
 
       {/* Progress bar */}
       {viewSettings.showProgressInfo && (
-        <div className="absolute bottom-0 left-0 right-0 h-1 bg-base-300 z-30">
-          <div
-            className="h-full bg-primary transition-all duration-300"
-            style={{ width: `${fraction * 100}%` }}
-          />
-        </div>
+        <ReaderProgressBar
+          fraction={fraction}
+          onSeek={(f) => viewRef.current?.goToFraction(f)}
+        />
       )}
 
       {/* Book container */}

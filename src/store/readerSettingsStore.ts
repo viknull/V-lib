@@ -4,6 +4,19 @@ import { create } from 'zustand';
 import { ReaderViewSettings, AppTheme } from '@/types';
 
 const STORAGE_KEY = 'reader-settings';
+const THEME_COOKIE_KEY = 'book-lib-theme';
+
+function toDaisyTheme(theme: AppTheme): string {
+  return theme === 'night' ? 'dim' : theme;
+}
+
+function persistDocumentTheme(theme: AppTheme): void {
+  if (typeof document === 'undefined') return;
+  const daisyTheme = toDaisyTheme(theme);
+  document.documentElement.setAttribute('data-theme', daisyTheme);
+  document.documentElement.setAttribute('data-theme-ready', '1');
+  document.cookie = `${THEME_COOKIE_KEY}=${encodeURIComponent(theme)}; path=/; max-age=31536000; SameSite=Lax`;
+}
 
 // Значения по умолчанию
 const defaultViewSettings: ReaderViewSettings = {
@@ -235,8 +248,7 @@ export const useReaderSettingsStore = create<ReaderSettingsState>((set, get) => 
           customTextColor: colors.text,
         },
       }));
-      const daisyTheme = theme === 'night' ? 'dim' : theme;
-      document.documentElement.setAttribute('data-theme', daisyTheme);
+      persistDocumentTheme(theme);
       saveToStorage(get());
     },
     
@@ -244,6 +256,9 @@ export const useReaderSettingsStore = create<ReaderSettingsState>((set, get) => 
       set((state) => ({
         globalViewSettings: { ...state.globalViewSettings, ...settings },
       }));
+      if (settings.theme) {
+        persistDocumentTheme(settings.theme);
+      }
       saveToStorage(get());
     },
     
@@ -305,6 +320,7 @@ export const useReaderSettingsStore = create<ReaderSettingsState>((set, get) => 
         globalViewSettings: { ...defaultViewSettings },
         theme: 'sepia',
       });
+      persistDocumentTheme('sepia');
       saveToStorage(get());
     },
     

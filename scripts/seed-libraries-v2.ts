@@ -162,20 +162,30 @@ const LIBRARIES: LibDef[] = [
     ],
   },
   {
-    slug: 'misc', name: 'Разное', icon: '📦', sortOrder: 12,
+    slug: 'periodicals', name: 'Журналы и периодика', icon: '📰', sortOrder: 12,
+    categories: [
+      { name: 'Наука и образование', slug: 'science-edu', description: 'Квант, Наука и жизнь, Успехи физических наук' },
+      { name: 'Компьютеры и технологии', slug: 'computers', description: 'Хакер, Upgrade, Компьютерра, ][akep' },
+      { name: 'Электроника и радио', slug: 'electronics', description: 'Радио, Схемотехника, Электроника' },
+      { name: 'Техника и инженерия', slug: 'engineering', description: 'Техника молодёжи, Юный техник, Моделист-конструктор' },
+      { name: 'Научно-популярное', slug: 'popular-science', description: 'Вокруг света, National Geographic, Scientific American' },
+      { name: 'Прочая периодика', slug: 'other', description: 'Газеты, сборники, прочие журналы' },
+    ],
+  },
+  {
+    slug: 'misc', name: 'Разное', icon: '📦', sortOrder: 13,
     categories: [
       { name: 'Справочники', slug: 'reference', description: 'Энциклопедии, словари' },
       { name: 'Домоводство и хобби', slug: 'hobby', description: 'Кулинария, рукоделие, спорт' },
       { name: 'Дизайн и искусство', slug: 'design', description: 'Графический дизайн, UX/UI, музыка, фото' },
       { name: 'Религия и эзотерика', slug: 'religion', description: 'Религиоведение, духовные практики' },
-      { name: 'Периодика', slug: 'periodicals', description: 'Журналы, газеты, сборники' },
     ],
   },
 ];
 
 // ─── Seed ───────────────────────────────────────────────────────────────────
 
-console.log('Seeding 12 libraries with subcategories...\n');
+console.log('Seeding 14 libraries with subcategories...\n');
 
 const insertLib = db.prepare(`
   INSERT OR IGNORE INTO libraries (name, slug, description, icon, sort_order, created_at)

@@ -1,4 +1,4 @@
-import { BookMetadata } from './BaseExtractor';
+import { BookMetadata, ExtractOptions } from './BaseExtractor';
 import { BaseMetadataExtractor } from './BaseExtractor';
 import { EpubExtractor } from './EpubExtractor';
 import { Fb2Extractor } from './Fb2Extractor';
@@ -32,12 +32,12 @@ export class MetadataExtractorFactory {
   /**
    * Извлечь метаданные из файла
    */
-  static async extract(file: File): Promise<BookMetadata> {
+  static async extract(file: File, options?: ExtractOptions): Promise<BookMetadata> {
     const extractor = this.getExtractor(file);
     if (!extractor) {
       throw new Error(`Unsupported file format: ${file.type || file.name.split('.').pop()}`);
     }
-    return extractor.extract(file);
+    return extractor.extract(file, options);
   }
 
   /**
@@ -104,4 +104,6 @@ export class MetadataExtractorFactory {
 }
 
 // Экспорт для удобства
-export const extractMetadata = MetadataExtractorFactory.extract.bind(MetadataExtractorFactory);
+export const extractMetadata = async (file: File, options?: ExtractOptions) => {
+  return MetadataExtractorFactory.extract(file, options);
+};

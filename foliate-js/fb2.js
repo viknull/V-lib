@@ -2,7 +2,14 @@ const normalizeWhitespace = str => str ? str
     .replace(/[\t\n\f\r ]+/g, ' ')
     .replace(/^[\t\n\f\r ]+/, '')
     .replace(/[\t\n\f\r ]+$/, '') : ''
-const getElementText = el => normalizeWhitespace(el?.textContent)
+const getElementText = el => {
+    if (!el) return ''
+    const children = Array.from(el.children)
+    const text = children.length
+        ? children.map(c => c.textContent).join(' ')
+        : el.textContent
+    return normalizeWhitespace(text)
+}
 
 const NS = {
     XLINK: 'http://www.w3.org/1999/xlink',
@@ -308,9 +315,10 @@ export const makeFB2 = async blob => {
             const blob = new Blob([str], { type: MIME.XHTML })
             const url = URL.createObjectURL(blob)
             urls.push(url)
-            const title = normalizeWhitespace(
-                el.querySelector('.title, .subtitle, p')?.textContent
-                ?? (el.classList.contains('title') ? el.textContent : ''))
+            const titleEl = el.querySelector('.title, .subtitle, p')
+            const title = titleEl
+                ? getElementText(titleEl)
+                : normalizeWhitespace(el.classList.contains('title') ? el.textContent : '')
             return {
                 ids, title, titles, load: () => url,
                 createDocument: () => new DOMParser().parseFromString(str, MIME.XHTML),

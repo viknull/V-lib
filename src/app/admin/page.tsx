@@ -3,15 +3,36 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { usePageTitle } from '@/hooks/usePageTitle';
+import { refreshCurrentUser } from '@/hooks/useCurrentUser';
 import { Category, Library } from '@/types/library';
 import type { Source, SourceType, ImportJob } from '@/types/library';
+import type { AdminJob, InpxExportJobPayload, InpxExportJobResult } from '@/types/admin';
 import {
   MdAdd, MdDelete, MdFolder, MdExpandMore, MdExpandLess,
-  MdEdit, MdClose, MdSave, MdWarning, MdCheckCircle,
-  MdRefresh, MdStorage, MdDeleteSweep,
+  MdEdit, MdClose, MdSave, MdWarning,
+  MdRefresh, MdStorage,
   MdPlayArrow, MdInfo, MdCloudDownload, MdStop,
 } from 'react-icons/md';
 import { useLibrariesStore } from '@/store/librariesStore';
+import {
+  createAdminCategory,
+  createAdminLibrary,
+  createAdminSource,
+  deleteAdminCategory,
+  deleteAdminLibrary,
+  deleteAdminSource,
+  fetchAdminCategories,
+  fetchAdminJobs,
+  fetchAdminSources,
+  fetchSourceJobs,
+  startInpxExportJob,
+  startSourceImport,
+  stopAdminJob,
+  stopSourceImport,
+  updateAdminCategory,
+  updateAdminLibrary,
+  updateAdminSource,
+} from './adminApi';
 
 // ─── Утилиты ────────────────────────────────────────────────────────────────
 
@@ -29,14 +50,6 @@ function slugify(text: string): string {
       };
       return map[c.toLowerCase()] ?? c;
     });
-}
-
-function formatBytes(bytes: number): string {
-  if (bytes === 0) return '0 B';
-  const k = 1024;
-  const sizes = ['B', 'KB', 'MB', 'GB', 'TB'];
-  const i = Math.floor(Math.log(bytes) / Math.log(k));
-  return `${parseFloat((bytes / Math.pow(k, i)).toFixed(1))} ${sizes[i]}`;
 }
 
 function formatDuration(startSec: number, endSec: number): string {
@@ -60,6 +73,7 @@ const SOURCE_TYPE_LABELS: Record<SourceType, string> = {
   flib: 'Flib MySQL',
   libgen: 'LibGen MySQL',
   catalog_db: 'Catalog.db SQLite',
+  upload: 'Загруженные вручную',
 };
 
 const SOURCE_TYPE_ICONS: Record<SourceType, string> = {
@@ -68,6 +82,7 @@ const SOURCE_TYPE_ICONS: Record<SourceType, string> = {
   flib: '🗃️',
   libgen: '🌐',
   catalog_db: '💾',
+  upload: '⬆️',
 };
 
 // ─── Компонент дерева категорий ─────────────────────────────────────────────
@@ -382,10 +397,20 @@ function ImportJobProgress({ job, onStop }: { job: ImportJob; onStop?: () => voi
         </div>
       </div>
 
+      {/* Current stage */}
+      {isRunning && job.currentStage && (
+        <div className="text-xs text-base-content/60 italic">{job.currentStage}</div>
+      )}
+
       {/* Running stats */}
       {isRunning && (
         <div className="flex items-center gap-3 text-xs flex-wrap">
           <span className="font-mono">{job.processedItems.toLocaleString()}</span>
+          {job.totalItems > 0 && (
+            <span className="text-base-content/50">
+              / {job.totalItems.toLocaleString()} ({Math.round(job.processedItems / job.totalItems * 100)}%)
+            </span>
+          )}
           {job.added > 0 && <span className="text-success">+{job.added.toLocaleString()} новых</span>}
           {job.duplicates > 0 && <span className="text-warning">{job.duplicates.toLocaleString()} дубл.</span>}
           {job.errors > 0 && <span className="text-error">{job.errors} ош.</span>}
@@ -466,12 +491,7 @@ function SourcesTab() {
   const fetchSources = useCallback(async () => {
     setLoading(true);
     try {
-      const url = filterType ? `/api/sources?type=${filterType}` : '/api/sources';
-      const res = await fetch(url);
-      if (res.ok) {
-        const data = await res.json();
-        setSources(data.sources || []);
-      }
+      setSources(await fetchAdminSources(filterType || undefined));
     } catch { /* ignore */ }
     finally { setLoading(false); }
   }, [filterType]);
@@ -484,10 +504,7 @@ function SourcesTab() {
     if (pollRef.current) clearInterval(pollRef.current);
     pollRef.current = setInterval(async () => {
       try {
-        const res = await fetch(`/api/sources/${sourceId}/jobs?limit=1`);
-        if (!res.ok) return;
-        const data = await res.json();
-        const jobs: ImportJob[] = data.jobs || [];
+        const jobs = await fetchSourceJobs(sourceId, 1);
         const latest = jobs[0];
         if (latest) {
           setActiveJobs(prev => ({ ...prev, [sourceId]: latest }));
@@ -508,10 +525,9 @@ function SourcesTab() {
   useEffect(() => {
     sources.forEach(s => {
       if (s.status === 'syncing') {
-        fetch(`/api/sources/${s.id}/jobs?limit=1`)
-          .then(r => r.json())
-          .then(d => {
-            const j = d.jobs?.[0];
+        fetchSourceJobs(s.id, 1)
+          .then(jobs => {
+            const j = jobs[0];
             if (j && j.status === 'running') {
               setActiveJobs(prev => ({ ...prev, [s.id]: j }));
               setImportingId(s.id);
@@ -521,7 +537,7 @@ function SourcesTab() {
           .catch(() => {});
       }
     });
-  }, [sources.length]); // only on initial load
+  }, [sources, startPolling]);
 
   const resetForm = () => {
     setFormType('filesystem');
@@ -535,13 +551,7 @@ function SourcesTab() {
     setFormSaving(true);
     setFormError('');
     try {
-      const res = await fetch('/api/sources', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ type: formType, name: formName.trim(), config: formConfig }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Ошибка');
+      await createAdminSource({ type: formType, name: formName.trim(), config: formConfig });
       setShowAddForm(false);
       resetForm();
       fetchSources();
@@ -554,13 +564,7 @@ function SourcesTab() {
     setFormSaving(true);
     setFormError('');
     try {
-      const res = await fetch(`/api/sources/${editingSourceId}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: formName.trim(), config: formConfig }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Ошибка');
+      await updateAdminSource(editingSourceId, { name: formName.trim(), config: formConfig });
       setEditingSourceId(null);
       resetForm();
       fetchSources();
@@ -572,44 +576,32 @@ function SourcesTab() {
     if (!confirm(`Удалить источник «${source.name}»?\n\nВсе связанные данные будут потеряны.`)) return;
     setDeletingId(source.id);
     try {
-      const res = await fetch(`/api/sources/${source.id}`, { method: 'DELETE' });
-      if (!res.ok) {
-        const data = await res.json();
-        alert(`Ошибка: ${data.error}`);
-        return;
-      }
+      await deleteAdminSource(source.id);
       fetchSources();
+    } catch (e: any) {
+      alert(`Ошибка: ${e.message}`);
     } finally { setDeletingId(null); }
   };
 
   const handleStopImport = async (source: Source) => {
     try {
-      await fetch(`/api/sources/${source.id}/import`, { method: 'DELETE' });
+      await stopSourceImport(source.id);
     } catch { /* best effort */ }
   };
 
   const handleStartImport = async (source: Source, force = false) => {
     setImportingId(source.id);
     try {
-      const res = await fetch(`/api/sources/${source.id}/import`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ force }),
-      });
-      const data = await res.json();
-      if (res.status === 409) {
-        setActiveJobs(prev => ({ ...prev, [source.id]: data.job }));
+      const result = await startSourceImport(source.id, force);
+      if (result.conflict) {
+        setActiveJobs(prev => ({ ...prev, [source.id]: result.job }));
         startPolling(source.id);
         return;
       }
-      if (!res.ok) {
-        alert(`Ошибка: ${data.error}`);
-        setImportingId(null);
-        return;
-      }
-      setActiveJobs(prev => ({ ...prev, [source.id]: data.job }));
+      setActiveJobs(prev => ({ ...prev, [source.id]: result.job }));
       startPolling(source.id);
-    } catch {
+    } catch (e: any) {
+      alert(`Ошибка: ${e.message}`);
       setImportingId(null);
     }
   };
@@ -954,9 +946,8 @@ function SourceDetailPanel({ source }: { source: Source }) {
   const [loadingJobs, setLoadingJobs] = useState(true);
 
   useEffect(() => {
-    fetch(`/api/sources/${source.id}/jobs?limit=5`)
-      .then(r => r.json())
-      .then(d => setJobs(d.jobs || []))
+    fetchSourceJobs(source.id, 5)
+      .then(setJobs)
       .catch(() => {})
       .finally(() => setLoadingJobs(false));
   }, [source.id]);
@@ -1027,9 +1018,376 @@ function SourceDetailPanel({ source }: { source: Source }) {
   );
 }
 
+function AdminJobProgress({
+  job,
+  onStop,
+}: {
+  job: AdminJob<InpxExportJobPayload, InpxExportJobResult>;
+  onStop?: () => void;
+}) {
+  const isRunning = job.status === 'running' || job.status === 'cancelling';
+  const result = job.result;
+
+  return (
+    <div className="bg-base-200 rounded-lg p-3 space-y-2">
+      <div className="flex items-center justify-between text-sm">
+        <span className="font-medium flex items-center gap-2">
+          {isRunning && <span className="loading loading-spinner loading-xs"/>}
+          {job.status === 'running' ? 'Экспорт...' :
+           job.status === 'cancelling' ? 'Останавливается...' :
+           job.status === 'completed' ? 'Завершён' :
+           job.status === 'cancelled' ? 'Остановлен' :
+           job.status === 'failed' ? 'Ошибка' : job.status}
+        </span>
+        <div className="flex items-center gap-2">
+          {job.status === 'running' && onStop && (
+            <button
+              className="btn btn-ghost btn-xs text-error hover:bg-error/10 gap-1"
+              onClick={onStop}
+              title="Остановить экспорт"
+            >
+              <MdStop size={14}/>
+              Стоп
+            </button>
+          )}
+          {job.startedAt && (
+            <span className="text-base-content/50 text-xs">
+              {isRunning
+                ? <ElapsedTime sinceSec={job.startedAt}/>
+                : job.completedAt && formatDuration(job.startedAt, job.completedAt)}
+            </span>
+          )}
+        </div>
+      </div>
+
+      {job.currentStage && (
+        <div className="text-xs text-base-content/60 italic">{job.currentStage}</div>
+      )}
+
+      {isRunning && (
+        <div className="flex items-center gap-3 text-xs flex-wrap">
+          <span className="font-mono">{job.processedItems.toLocaleString()}</span>
+          {job.totalItems > 0 && (
+            <span className="text-base-content/50">
+              / {job.totalItems.toLocaleString()} ({Math.round(job.processedItems / job.totalItems * 100)}%)
+            </span>
+          )}
+        </div>
+      )}
+
+      {job.totalItems > 0 && isRunning && (
+        <progress
+          className="progress progress-primary w-full"
+          value={job.processedItems}
+          max={job.totalItems}
+        />
+      )}
+
+      {result && (
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-sm pt-1">
+          <div className="text-center">
+            <div className="font-semibold text-primary">{result.totalBooks.toLocaleString()}</div>
+            <div className="text-xs text-base-content/50">книг</div>
+          </div>
+          <div className="text-center">
+            <div className="font-semibold text-success">{result.totalFiles.toLocaleString()}</div>
+            <div className="text-xs text-base-content/50">файлов</div>
+          </div>
+          <div className="text-center">
+            <div className="font-semibold text-info">{result.totalCovers.toLocaleString()}</div>
+            <div className="text-xs text-base-content/50">обложек</div>
+          </div>
+          <div className="text-center">
+            <div className="font-semibold text-warning">{result.totalAnnotations.toLocaleString()}</div>
+            <div className="text-xs text-base-content/50">аннотаций</div>
+          </div>
+        </div>
+      )}
+
+      {result?.outputDir && (
+        <div className="text-xs text-base-content/60">
+          Результат: <code>{result.outputDir}</code>
+        </div>
+      )}
+
+      {job.errorLog && (
+        <details className="text-xs">
+          <summary className={`cursor-pointer ${job.status === 'failed' ? 'text-error' : 'text-base-content/60'}`}>
+            Показать сообщение
+          </summary>
+          <div className="mt-1 bg-base-300 rounded p-2 font-mono max-h-40 overflow-y-auto whitespace-pre-wrap">
+            {job.errorLog}
+          </div>
+        </details>
+      )}
+    </div>
+  );
+}
+
+function ExportsTab({ libraries }: { libraries: Library[] }) {
+  const [jobs, setJobs] = useState<AdminJob<InpxExportJobPayload, InpxExportJobResult>[]>([]);
+  const [activeJob, setActiveJob] = useState<AdminJob<InpxExportJobPayload, InpxExportJobResult> | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState('');
+  const [outputDir, setOutputDir] = useState('data/export/inpx');
+  const [libraryId, setLibraryId] = useState<number | ''>('');
+  const [batchSize, setBatchSize] = useState(1000);
+  const [sourceLib, setSourceLib] = useState('book-lib');
+  const [includeFiles, setIncludeFiles] = useState(true);
+  const [includeCovers, setIncludeCovers] = useState(true);
+  const [includeAnnotations, setIncludeAnnotations] = useState(true);
+  const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  const fetchJobs = useCallback(async () => {
+    try {
+      const nextJobs = await fetchAdminJobs<InpxExportJobPayload, InpxExportJobResult>('inpx_export', 10);
+      setJobs(nextJobs);
+      const latestActive = nextJobs.find((job: AdminJob) => job.status === 'running' || job.status === 'cancelling' || job.status === 'pending') || null;
+      setActiveJob(latestActive);
+      if (!latestActive && pollRef.current) {
+        clearInterval(pollRef.current);
+        pollRef.current = null;
+      }
+    } catch {
+      /* ignore */
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  const startPolling = useCallback(() => {
+    if (pollRef.current) return;
+    pollRef.current = setInterval(() => {
+      void fetchJobs();
+    }, 2000);
+  }, [fetchJobs]);
+
+  useEffect(() => {
+    void fetchJobs();
+  }, [fetchJobs]);
+
+  useEffect(() => {
+    if (activeJob && (activeJob.status === 'running' || activeJob.status === 'cancelling' || activeJob.status === 'pending')) {
+      startPolling();
+    }
+  }, [activeJob, startPolling]);
+
+  useEffect(() => () => {
+    if (pollRef.current) clearInterval(pollRef.current);
+  }, []);
+
+  const handleStart = async () => {
+    setSubmitting(true);
+    setError('');
+    try {
+      const job = await startInpxExportJob({
+        outputDir: outputDir.trim(),
+        libraryId: libraryId || undefined,
+        batchSize,
+        sourceLib: sourceLib.trim(),
+        includeFiles,
+        includeCovers,
+        includeAnnotations,
+      });
+      setActiveJob(job);
+      await fetchJobs();
+      startPolling();
+    } catch (e: any) {
+      setError(e.message);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleStop = async () => {
+    if (!activeJob) return;
+    try {
+      await stopAdminJob(activeJob.id);
+      startPolling();
+      await fetchJobs();
+    } catch {
+      /* ignore */
+    }
+  };
+
+  return (
+    <div className="space-y-6">
+      <div className="card bg-base-100 shadow">
+        <div className="card-body">
+          <div className="flex items-center justify-between mb-3">
+            <h2 className="card-title text-lg gap-2">
+              <MdCloudDownload size={20} className="text-primary"/>
+              Экспорт INPX
+            </h2>
+            <button className="btn btn-ghost btn-sm" onClick={() => void fetchJobs()} title="Обновить">
+              <MdRefresh size={16}/>
+            </button>
+          </div>
+
+          <p className="text-sm text-base-content/60 mb-4">
+            Полный экспорт каталога в структуру INPX. Задача выполняется в фоне через `admin_jobs`
+            и продолжает работать независимо от открытой вкладки.
+          </p>
+
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            <div className="space-y-3">
+              <div className="form-control">
+                <label className="label py-1"><span className="label-text text-sm">Папка результата *</span></label>
+                <input
+                  type="text"
+                  className="input input-bordered input-sm font-mono"
+                  value={outputDir}
+                  onChange={(e) => setOutputDir(e.target.value)}
+                  placeholder="data/export/inpx"
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div className="form-control">
+                  <label className="label py-1"><span className="label-text text-sm">Библиотека</span></label>
+                  <select
+                    className="select select-bordered select-sm"
+                    value={libraryId}
+                    onChange={(e) => setLibraryId(e.target.value ? Number(e.target.value) : '')}
+                  >
+                    <option value="">Все библиотеки</option>
+                    {libraries.map((lib) => (
+                      <option key={lib.id} value={lib.id}>
+                        {lib.icon} {lib.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="form-control">
+                  <label className="label py-1"><span className="label-text text-sm">Batch size</span></label>
+                  <input
+                    type="number"
+                    className="input input-bordered input-sm"
+                    min={1}
+                    value={batchSize}
+                    onChange={(e) => setBatchSize(Math.max(1, Number(e.target.value) || 1))}
+                  />
+                </div>
+              </div>
+
+              <div className="form-control">
+                <label className="label py-1"><span className="label-text text-sm">sourceLib</span></label>
+                <input
+                  type="text"
+                  className="input input-bordered input-sm font-mono"
+                  value={sourceLib}
+                  onChange={(e) => setSourceLib(e.target.value)}
+                  placeholder="book-lib"
+                />
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                <label className="label cursor-pointer justify-start gap-2">
+                  <input type="checkbox" className="checkbox checkbox-sm" checked={includeFiles} onChange={(e) => setIncludeFiles(e.target.checked)}/>
+                  <span className="label-text text-sm">Файлы</span>
+                </label>
+                <label className="label cursor-pointer justify-start gap-2">
+                  <input type="checkbox" className="checkbox checkbox-sm" checked={includeCovers} onChange={(e) => setIncludeCovers(e.target.checked)}/>
+                  <span className="label-text text-sm">Обложки</span>
+                </label>
+                <label className="label cursor-pointer justify-start gap-2">
+                  <input type="checkbox" className="checkbox checkbox-sm" checked={includeAnnotations} onChange={(e) => setIncludeAnnotations(e.target.checked)}/>
+                  <span className="label-text text-sm">Аннотации</span>
+                </label>
+              </div>
+
+              {error && <p className="text-error text-sm">{error}</p>}
+
+              <button
+                className="btn btn-primary btn-sm gap-1 w-full sm:w-auto"
+                disabled={submitting || !outputDir.trim() || !!activeJob}
+                onClick={handleStart}
+              >
+                {submitting ? <span className="loading loading-spinner loading-xs"/> : <MdPlayArrow size={16}/>}
+                Запустить экспорт
+              </button>
+            </div>
+
+            <div className="space-y-3">
+              <h3 className="font-semibold text-sm text-base-content/70">Активная задача</h3>
+              {activeJob ? (
+                <AdminJobProgress job={activeJob} onStop={handleStop}/>
+              ) : (
+                <div className="border-2 border-dashed border-base-300 rounded-lg p-6 text-center text-sm text-base-content/50">
+                  Активного экспорта нет
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div className="card bg-base-100 shadow">
+        <div className="card-body">
+          <h3 className="font-semibold text-base mb-3">История экспортов</h3>
+          {loading ? (
+            <div className="flex justify-center py-6">
+              <span className="loading loading-spinner loading-sm"/>
+            </div>
+          ) : jobs.length === 0 ? (
+            <p className="text-sm text-base-content/50">Экспорт ещё не выполнялся</p>
+          ) : (
+            <div className="space-y-2">
+              {jobs.map((job) => {
+                const payload = job.payload;
+                const result = job.result;
+                return (
+                  <div key={job.id} className="rounded-lg border border-base-200 p-3">
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className={`badge badge-sm ${
+                            job.status === 'completed' ? 'badge-success' :
+                            job.status === 'failed' ? 'badge-error' :
+                            job.status === 'cancelled' ? 'badge-ghost' :
+                            'badge-warning'
+                          }`}>
+                            {job.status}
+                          </span>
+                          <span className="text-sm font-medium">Job #{job.id}</span>
+                          <span className="text-xs text-base-content/50">{formatTimestamp(job.createdAt)}</span>
+                        </div>
+                        {payload && (
+                          <div className="text-xs text-base-content/60 mt-1 space-y-0.5">
+                            <div>Папка: <code>{payload.outputDir}</code></div>
+                            <div>Библиотека: {payload.libraryId ? libraries.find((lib) => lib.id === payload.libraryId)?.name || `#${payload.libraryId}` : 'все'}</div>
+                            <div>Опции: files={String(payload.includeFiles)}, covers={String(payload.includeCovers)}, annotations={String(payload.includeAnnotations)}, batch={payload.batchSize}</div>
+                          </div>
+                        )}
+                      </div>
+                      {result && (
+                        <div className="text-right text-xs text-base-content/60 shrink-0">
+                          <div>{result.totalBooks.toLocaleString()} книг</div>
+                          <div>{result.totalFiles.toLocaleString()} файлов</div>
+                          <div>{Math.round(result.durationMs / 1000)}s</div>
+                        </div>
+                      )}
+                    </div>
+                    {job.errorLog && (
+                      <div className={`mt-2 text-xs ${job.status === 'failed' ? 'text-error' : 'text-base-content/60'}`}>
+                        {job.errorLog.split('\n')[0]}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 // ─── Главная страница ────────────────────────────────────────────────────────
 
-type Tab = 'libraries' | 'categories' | 'sources';
+type Tab = 'libraries' | 'categories' | 'sources' | 'exports';
 
 export default function AdminPage() {
   usePageTitle('Администрирование');
@@ -1063,24 +1421,22 @@ export default function AdminPage() {
   const selectedCat = categories.find((c) => c.id === selectedCatId);
 
   useEffect(() => {
-    fetch('/api/auth/me')
-      .then((r) => r.json())
-      .then((d) => { if (!d.user || d.user.username !== 'admin') router.replace('/library'); })
+    refreshCurrentUser()
+      .then((user) => { if (!user?.isAdmin) router.replace('/library'); })
       .catch(() => router.replace('/library'));
 
     fetchLibraries().then((libs) => {
       if (libs.length > 0) setActiveLibId(libs[0].id);
       setLoading(false);
     });
-  }, []);
+  }, [fetchLibraries, router]);
 
   useEffect(() => {
     if (!activeLibId) return;
     setSelectedCatId(null);
     resetCatForm();
-    fetch(`/api/categories?libraryId=${activeLibId}&tree=false`)
-      .then((r) => r.json())
-      .then((d) => setCategories(d.categories || []))
+    fetchAdminCategories(activeLibId)
+      .then(setCategories)
       .catch(() => setCategories([]));
   }, [activeLibId]);
 
@@ -1092,7 +1448,7 @@ export default function AdminPage() {
       setCatFormSortOrder(selectedCat.sortOrder);
       setCatError('');
     }
-  }, [selectedCatId]);
+  }, [selectedCat]);
 
   const resetCatForm = () => {
     setCatFormName(''); setCatFormSlug('');
@@ -1101,9 +1457,9 @@ export default function AdminPage() {
 
   const refreshCategories = () => {
     if (!activeLibId) return;
-    fetch(`/api/categories?libraryId=${activeLibId}&tree=false`)
-      .then((r) => r.json())
-      .then((d) => setCategories(d.categories || []));
+    fetchAdminCategories(activeLibId)
+      .then(setCategories)
+      .catch(() => setCategories([]));
   };
 
   const handleDeselectCat = () => { setSelectedCatId(null); resetCatForm(); };
@@ -1113,13 +1469,7 @@ export default function AdminPage() {
     setCatSaving(true); setCatError('');
     try {
       const slug = catFormSlug.trim() || slugify(catFormName);
-      const res = await fetch('/api/categories', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ libraryId: activeLibId, parentId: catFormParentId, name: catFormName.trim(), slug, sortOrder: catFormSortOrder }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Ошибка создания');
+      await createAdminCategory({ libraryId: activeLibId, parentId: catFormParentId, name: catFormName.trim(), slug, sortOrder: catFormSortOrder });
       resetCatForm(); refreshCategories();
     } catch (e: any) { setCatError(e.message); }
     finally { setCatSaving(false); }
@@ -1130,13 +1480,7 @@ export default function AdminPage() {
     setCatSaving(true); setCatError('');
     try {
       const slug = catFormSlug.trim() || slugify(catFormName);
-      const res = await fetch(`/api/categories/${selectedCatId}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: catFormName.trim(), slug, parentId: catFormParentId, sortOrder: catFormSortOrder }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Ошибка обновления');
+      await updateAdminCategory(selectedCatId, { name: catFormName.trim(), slug, parentId: catFormParentId, sortOrder: catFormSortOrder });
       refreshCategories();
     } catch (e: any) { setCatError(e.message); }
     finally { setCatSaving(false); }
@@ -1144,7 +1488,7 @@ export default function AdminPage() {
 
   const handleDeleteCategory = async (id: number) => {
     if (!confirm('Удалить категорию? Все вложенные категории тоже будут удалены.')) return;
-    await fetch(`/api/categories/${id}`, { method: 'DELETE' });
+    await deleteAdminCategory(id);
     if (selectedCatId === id) handleDeselectCat();
     refreshCategories();
   };
@@ -1173,20 +1517,16 @@ export default function AdminPage() {
     if (!libFormName.trim() || !libFormSlug.trim()) return;
     setLibSaving(true); setLibError('');
     try {
+      const payload = {
+        name: libFormName.trim(),
+        slug: libFormSlug.trim(),
+        icon: libFormIcon.trim() || null,
+        sortOrder: libFormSortOrder,
+      };
       if (addingLib) {
-        const res = await fetch('/api/libraries', {
-          method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ name: libFormName.trim(), slug: libFormSlug.trim(), icon: libFormIcon.trim() || null, sortOrder: libFormSortOrder }),
-        });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error || 'Ошибка создания');
+        await createAdminLibrary(payload);
       } else if (editingLibSlug) {
-        const res = await fetch(`/api/libraries/${editingLibSlug}`, {
-          method: 'PATCH', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ name: libFormName.trim(), slug: libFormSlug.trim(), icon: libFormIcon.trim() || null, sortOrder: libFormSortOrder }),
-        });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error || 'Ошибка обновления');
+        await updateAdminLibrary(editingLibSlug, payload);
       }
       cancelLibEdit(); invalidate(); await fetchLibraries();
     } catch (e: any) { setLibError(e.message); }
@@ -1195,7 +1535,7 @@ export default function AdminPage() {
 
   const handleDeleteLib = async (lib: Library) => {
     if (!confirm(`Удалить библиотеку «${lib.name}»? Все категории этой библиотеки тоже будут удалены.`)) return;
-    await fetch(`/api/libraries/${lib.slug}`, { method: 'DELETE' });
+    await deleteAdminLibrary(lib.slug);
     invalidate();
     const libs = await fetchLibraries();
     if (activeLibId === lib.id) setActiveLibId(libs.length > 0 ? libs[0].id : null);
@@ -1227,6 +1567,7 @@ export default function AdminPage() {
             ['libraries', 'Библиотеки'],
             ['categories', 'Категории'],
             ['sources', 'Источники'],
+            ['exports', 'Экспорт'],
           ] as [Tab, string][]).map(([id, label]) => (
             <button
               key={id}
@@ -1411,6 +1752,9 @@ export default function AdminPage() {
 
         {/* ── Вкладка: Источники ── */}
         {activeTab === 'sources' && <SourcesTab/>}
+
+        {/* ── Вкладка: Экспорт ── */}
+        {activeTab === 'exports' && <ExportsTab libraries={libraries}/>}
 
       </div>
     </div>

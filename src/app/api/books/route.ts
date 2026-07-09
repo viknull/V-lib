@@ -1,11 +1,15 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { bookService } from '@/services/bookService';
 import { requireAuth } from '@/libs/requireAuth';
+import { formatServerTiming } from '@/libs/serverTiming';
 
 export async function GET(request: NextRequest) {
+  const t0 = performance.now();
   try {
+    const authStart = performance.now();
     const auth = await requireAuth(request);
     if (auth instanceof NextResponse) return auth;
+    const authMs = performance.now() - authStart;
 
     const { searchParams } = new URL(request.url);
     const q = searchParams.get('q')?.trim() || '';
@@ -21,6 +25,7 @@ export async function GET(request: NextRequest) {
     const libraryIdParam = searchParams.get('libraryId');
     const libraryId = libraryIdParam ? Number(libraryIdParam) : undefined;
 
+    const dbStart = performance.now();
     const { books, total } = bookService.findAll({
       q,
       page,
@@ -31,9 +36,17 @@ export async function GET(request: NextRequest) {
       tags,
       sortBy: sortBy as any,
       libraryId,
+      userId: auth.userId,
     });
+    const dbMs = performance.now() - dbStart;
 
-    return NextResponse.json({ books, total, page, limit });
+    const response = NextResponse.json({ books, total, page, limit });
+    response.headers.set('Server-Timing', formatServerTiming([
+      { name: 'auth', duration: authMs },
+      { name: 'db', duration: dbMs },
+      { name: 'total', duration: performance.now() - t0 },
+    ]));
+    return response;
   } catch (error) {
     console.error('Books API error:', error);
     return NextResponse.json(

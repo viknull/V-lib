@@ -4,9 +4,11 @@
   "private": true,
   "scripts": {
     "dev": "next dev",
-    "build": "next build",
+    "build": "next build && node scripts/generate-sw-precache.mjs",
     "start": "next start",
-    "lint": "next lint",
+    "lint": "eslint .",
+    "typecheck": "tsc --noEmit",
+    "check": "pnpm typecheck && pnpm lint && pnpm build && pnpm db:create:smoke",
     "db:migrate": "tsx scripts/migrate.ts",
     "db:migrate-v2": "tsx scripts/migrate-v2.ts",
     "db:migrate-genres": "tsx scripts/migrate-genre-hierarchy.ts",
@@ -17,7 +19,12 @@
     "catalog:rename-covers": "tsx scripts/rename-catalog-covers.ts",
     "db:seed": "tsx scripts/seed.ts",
     "db:seed-v2": "tsx scripts/seed-libraries-v2.ts",
-    "copy-foliate": "node scripts/copy-foliate.js"
+    "copy-foliate": "node scripts/copy-foliate.js",
+    "db:create": "tsx scripts/create-db.ts",
+    "db:create:smoke": "tsx scripts/smoke-fresh-db.ts",
+    "db:upgrade": "tsx scripts/db-migrate.ts",
+    "export:inpx": "tsx scripts/export-inpx.ts",
+    "audit:import-quality": "tsx scripts/audit-import-quality.ts"
   },
   "dependencies": {
     "7zip-bin": "^5.2.0",
@@ -42,6 +49,7 @@
     "react-icons": "^5.4.0",
     "sharp": "^0.34.5",
     "tailwindcss": "^3.4.18",
+    "yauzl": "^3.3.0",
     "zustand": "5.0.6"
   },
   "devDependencies": {
@@ -51,9 +59,10 @@
     "@types/better-sqlite3": "^7.6.12",
     "@types/jsonwebtoken": "^9.0.7",
     "@types/node": "^22.15.31",
-    "@types/react": "18.3.12",
-    "@types/react-dom": "18.3.1",
+    "@types/react": "19.2.14",
+    "@types/react-dom": "19.2.3",
     "@types/sharp": "^0.32.0",
+    "@types/yauzl": "^2.10.3",
     "autoprefixer": "^10.4.27",
     "eslint": "^9",
     "eslint-config-next": "16.0.0",

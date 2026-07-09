@@ -1,4 +1,4 @@
-import { BaseMetadataExtractor, BookMetadata } from './BaseExtractor';
+import { BaseMetadataExtractor, BookMetadata, ExtractOptions } from './BaseExtractor';
 import { makeZipLoader } from '@/utils/zipLoader';
 
 /**
@@ -6,7 +6,7 @@ import { makeZipLoader } from '@/utils/zipLoader';
  * EPUB — это ZIP-архив с XML-файлами (стандарт Dublin Core)
  */
 export class EpubExtractor extends BaseMetadataExtractor {
-  async extract(file: File): Promise<BookMetadata> {
+  async extract(file: File, options?: ExtractOptions): Promise<BookMetadata> {
     try {
       const loader = await makeZipLoader(file);
       const entries = loader.entries;
@@ -28,15 +28,26 @@ export class EpubExtractor extends BaseMetadataExtractor {
         throw new Error('Failed to read OPF file');
       }
 
-      // Парсинг XML
-      const parser = new DOMParser();
+      // Парсинг XML (DOMParser недоступен в Node.js — используем @xmldom/xmldom)
+      let parser: DOMParser;
+      if (typeof DOMParser !== 'undefined') {
+        parser = new DOMParser();
+      } else {
+        const { DOMParser: NodeDOMParser } = await import('@xmldom/xmldom');
+        parser = new NodeDOMParser() as unknown as DOMParser;
+      }
       const xmlDoc = parser.parseFromString(opfContent, 'application/xml');
 
       // Извлечь метаданные Dublin Core
       const dc = this.extractDublinCore(xmlDoc);
       
       // Извлечь обложку
-      const coverImage = await this.extractCover(loader, xmlDoc, opfDir);
+      const coverResult = await this.extractCoverWithSave(
+        loader, xmlDoc, opfDir, file.name, options
+      );
+      const coverImage = coverResult.blob;
+      const coverFileName = coverResult.coverFileName;
+      const coverSavedPath = coverResult.coverSavedPath;
 
       // Извлечь TOC для подсчёта страниц/секций
       const pageCount = await this.countSections(loader, xmlDoc);
@@ -51,8 +62,10 @@ export class EpubExtractor extends BaseMetadataExtractor {
         publisher: dc.publisher,
         series: dc.series,
         seriesIndex: dc.seriesIndex,
-        tags: dc.subjects, // Subjects как теги
+        tags: dc.subjects,
         coverImage,
+        coverFileName,
+        coverSavedPath: coverSavedPath,
         subjects: dc.subjects,
         pageCount,
         fileSize: file.size,
@@ -91,18 +104,6 @@ export class EpubExtractor extends BaseMetadataExtractor {
         seriesIndex: undefined,
       };
     }
-
-    // Helper для получения значения тега
-    const getTagValue = (tagName: string): string => {
-      const elements = metadata.getElementsByTagName(tagName);
-      return elements[0]?.textContent || '';
-    };
-
-    // Helper для получения всех значений тега
-    const getAllTagValues = (tagName: string): string[] => {
-      const elements = metadata.getElementsByTagName(tagName);
-      return Array.from(elements).map(e => e.textContent || '').filter(Boolean);
-    };
 
     // Извлечь с учётом пространств имён
     const getDcTag = (name: string): string => {
@@ -167,7 +168,87 @@ export class EpubExtractor extends BaseMetadataExtractor {
   }
 
   /**
-   * Извлечь обложку из EPUB
+   * Извлечь обложку из EPUB с проверкой и сохранением
+   */
+  private async extractCoverWithSave(
+    loader: any,
+    xmlDoc: XMLDocument,
+    opfDir: string,
+    fileName: string,
+    options?: ExtractOptions
+  ): Promise<{ blob: Blob | undefined; coverFileName: string | undefined; coverSavedPath: string | undefined }> {
+    if (options?.skipCover) {
+      console.log(`[EPUB] extractCover: пропущено (skipCover=true)`);
+      return { blob: undefined, coverFileName: undefined, coverSavedPath: undefined };
+    }
+
+    const baseName = fileName.replace(/\.[^/.]+$/, '');
+
+    // Проверить существует ли обложка в coversPath
+    const coverFile = options?.coversPath
+      ? this._resolveCoverFile(baseName, options.coversPath)
+      : null;
+
+    if (coverFile) {
+      console.log(`[EPUB] extractCover: пропущено — файл уже есть (${coverFile})`);
+      return { blob: undefined, coverFileName: baseName + '.jpg', coverSavedPath: coverFile };
+    }
+
+    // Извлечь обложку из EPUB
+    const coverBlob = await this.extractCover(loader, xmlDoc, opfDir);
+    if (!coverBlob) {
+      console.log(`[EPUB] extractCover: не извлечена (нет cover-image в EPUB)`);
+      return { blob: undefined, coverFileName: undefined, coverSavedPath: undefined };
+    }
+
+    // Сохранить сразу на диск
+    const coverFileName = baseName + '.jpg';
+    const savedPath = await this._saveCoverToDisk(coverBlob, coverFileName, options?.coversPath);
+    if (savedPath) {
+      console.log(`[EPUB] extractCover: сохранено → ${savedPath} (${(coverBlob.size / 1024).toFixed(0)}KB)`);
+    }
+
+    return { blob: coverBlob, coverFileName, coverSavedPath: savedPath || undefined };
+  }
+
+  /**
+   * Проверить существует ли обложка в coversPath с любым расширением
+   */
+  private _resolveCoverFile(baseName: string, coversPath: string): string | null {
+    const { existsSync } = require('fs');
+    const { join } = require('path');
+
+    for (const ext of ['jpg', 'jpeg', 'png', 'webp']) {
+      const filePath = join(coversPath, `${baseName}.${ext}`);
+      if (existsSync(filePath)) return filePath;
+    }
+    return null;
+  }
+
+  /**
+   * Сохранить обложку на диск в coversPath. Возвращает путь или null.
+   */
+  private async _saveCoverToDisk(blob: Blob, coverFileName: string, coversPath?: string): Promise<string | undefined> {
+    if (!coversPath) return undefined;
+
+    const { writeFileSync, mkdirSync, existsSync } = require('fs');
+    const { join } = require('path');
+
+    try {
+      if (!existsSync(coversPath)) mkdirSync(coversPath, { recursive: true });
+      const filePath = join(coversPath, coverFileName);
+      const arrayBuffer = await blob.arrayBuffer();
+      const buffer = Buffer.from(new Uint8Array(arrayBuffer));
+      writeFileSync(filePath, buffer);
+      return filePath;
+    } catch (err) {
+      console.log(`[EPUB] _saveCoverToDisk: ошибка — ${err}`);
+      return undefined;
+    }
+  }
+
+  /**
+   * Извлечь обложку из EPUB (возвращает Blob)
    */
   private async extractCover(loader: any, xmlDoc: XMLDocument, opfDir: string = ''): Promise<Blob | undefined> {
     const metadata = xmlDoc.getElementsByTagName('metadata')[0];

@@ -34,20 +34,6 @@ export default function BookCardExtended({ book, onClick, onDelete, showProgress
     DJVU: 'djvu',
   };
 
-  const formatColors: Record<string, string> = {
-    epub: 'badge-primary',
-    fb2: 'badge-secondary',
-    fbz: 'badge-secondary',
-    pdf: 'badge-error',
-    mobi: 'badge-warning',
-    azw: 'badge-warning',
-    azw3: 'badge-warning',
-    cbz: 'badge-accent',
-    txt: 'badge-ghost',
-    djvu: 'badge-info',
-    md: 'badge-ghost',
-  };
-
   // Форматирование размера в КБ/МБ
   const formatSize = (bytes?: number) => {
     if (!bytes) return '';

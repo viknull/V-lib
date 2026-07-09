@@ -1,5 +1,5 @@
 import { getDb, normalizeYo, naturalSortKey } from '@/libs/database';
-import { Book, BookSection } from '@/types';
+import { Book, BookSection, ReadingListStatus } from '@/types';
 
 // ─── Filters cache ──────────────────────────────────────────────────────────
 const _filtersCache = new Map<number | undefined, { data: any; ts: number }>();
@@ -24,6 +24,12 @@ export const RELATION_SUBQUERIES = `
   ,(SELECT el.code FROM enum_languages el WHERE el.id = b.language_id) AS _language_code
   ,(SELECT ep.name FROM enum_publishers ep WHERE ep.id = b.publisher_id) AS _publisher_name
   ,(SELECT json_object('formats',(SELECT GROUP_CONCAT(fmt,'|||') FROM (SELECT DISTINCT format AS fmt FROM book_files WHERE book_id=b.id)),'pp',MAX(CASE WHEN bf.is_primary=1 THEN bf.file_path END),'pf',MAX(CASE WHEN bf.is_primary=1 THEN bf.format END),'sz',COALESCE(SUM(bf.file_size),0)) FROM book_files bf WHERE bf.book_id=b.id) AS _files_json
+`;
+
+const LIST_BOOK_COLUMNS = `
+  b.id, b.title, b.author, b.year, b.description, b.pages, b.rating, b.rating_count,
+  b.cover_path, b.data_quality, b.primary_source_id, b.date_added, b.created_at,
+  b.updated_at, b.deleted_at
 `;
 
 function splitJoined(v: string | null | undefined): string[] | undefined {
@@ -80,6 +86,7 @@ function mapBook(row: any): Book {
     createdAt: row.created_at,
     updatedAt: row.updated_at,
     deletedAt: row.deleted_at,
+    readingListStatus: (row._reading_list_status as ReadingListStatus | null | undefined) ?? null,
   };
 }
 
@@ -175,6 +182,7 @@ export const bookService = {
       tags?: string[];
       sortBy?: 'year' | 'year_asc' | 'newest' | 'oldest' | 'title' | 'title_desc' | 'author' | 'author_desc' | 'dateAdded' | 'dateAdded_asc';
       libraryId?: number;
+      userId?: number;
     } = {}
   ): { books: Book[]; total: number } {
     const db = getDb();
@@ -189,6 +197,7 @@ export const bookService = {
       tags = [],
       sortBy = 'year',
       libraryId,
+      userId,
     } = options;
     const offset = (page - 1) * limit;
     const deletedFilter = includeDeleted ? '' : 'AND b.deleted_at IS NULL';
@@ -267,6 +276,11 @@ export const bookService = {
     }
 
     const whereClause = conditions.join(' AND ');
+    const selectSubqueries = userId != null
+      ? `${RELATION_SUBQUERIES}
+  ,(SELECT status FROM user_reading_list url WHERE url.user_id = ? AND url.book_id = b.id) AS _reading_list_status`
+      : RELATION_SUBQUERIES;
+    const selectParams = userId != null ? [userId] : [];
 
     const countKey = JSON.stringify({ w: whereClause, p: params });
     const cachedCount = _countCache.get(countKey);
@@ -283,10 +297,8 @@ export const bookService = {
     // This avoids scanning hundreds of thousands of index entries for large OFFSETs.
     let effectiveOffset = offset;
     let effectiveOrder = orderBy;
-    let reversed = false;
 
     if (offset > total / 2) {
-      reversed = true;
       effectiveOffset = Math.max(0, total - offset - limit);
       const effectiveLimit = Math.min(limit, total - offset); // may be fewer rows on last page
       // Flip ASC↔DESC
@@ -295,13 +307,13 @@ export const bookService = {
       const innerWhere = whereClause.replace(/\bb\./g, 'b2.');
       const innerOrder = effectiveOrder.replace(/\bb\./g, 'b2.');
       const rows = db.prepare(`
-        SELECT b.* ${RELATION_SUBQUERIES} FROM books b
+        SELECT ${LIST_BOOK_COLUMNS} ${selectSubqueries} FROM books b
         WHERE b.id IN (
           SELECT b2.id FROM books b2 WHERE ${innerWhere}
           ORDER BY ${innerOrder} LIMIT ? OFFSET ?
         )
         ORDER BY ${orderBy}
-      `).all(...params, effectiveLimit, effectiveOffset).map(mapBook) as Book[];
+      `).all(...selectParams, ...params, effectiveLimit, effectiveOffset).map(mapBook) as Book[];
 
       return { books: rows, total };
     }
@@ -311,13 +323,13 @@ export const bookService = {
     const innerWhere = whereClause.replace(/\bb\./g, 'b2.');
     const innerOrder = orderBy.replace(/\bb\./g, 'b2.');
     const books = db.prepare(`
-      SELECT b.* ${RELATION_SUBQUERIES} FROM books b
+      SELECT ${LIST_BOOK_COLUMNS} ${selectSubqueries} FROM books b
       WHERE b.id IN (
         SELECT b2.id FROM books b2 WHERE ${innerWhere}
         ORDER BY ${innerOrder} LIMIT ? OFFSET ?
       )
       ORDER BY ${orderBy}
-    `).all(...params, limit, offset).map(mapBook) as Book[];
+    `).all(...selectParams, ...params, limit, offset).map(mapBook) as Book[];
 
     return { books, total };
   },
@@ -628,6 +640,25 @@ export const bookService = {
     const db = getDb();
     invalidateFiltersCache();
     return db.prepare(`UPDATE books SET deleted_at = NULL WHERE id = ?`).run(id).changes > 0;
+  },
+
+  getBookCategoryIds(bookId: number): number[] {
+    const db = getDb();
+    return (db.prepare(
+      `SELECT category_id FROM books_to_categories WHERE book_id = ?`
+    ).all(bookId) as { category_id: number }[]).map((row) => row.category_id);
+  },
+
+  replaceBookCategories(bookId: number, categoryIds: number[]): void {
+    const db = getDb();
+    db.transaction(() => {
+      db.prepare(`DELETE FROM books_to_categories WHERE book_id = ?`).run(bookId);
+      for (const categoryId of categoryIds) {
+        db.prepare(`INSERT OR IGNORE INTO books_to_categories (book_id, category_id) VALUES (?, ?)`)
+          .run(bookId, categoryId);
+      }
+    })();
+    invalidateFiltersCache();
   },
 
   /** All filters in a single call — one books scan feeds all four result sets */

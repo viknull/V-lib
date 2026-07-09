@@ -2,12 +2,13 @@
 
 import React, { useRef } from 'react';
 import { useReaderSettings } from '@/hooks/useReaderSettings';
-import { MdClose, MdArrowBackIosNew, MdArrowForwardIos, MdSettings } from 'react-icons/md';
+import { MdClose } from 'react-icons/md';
 import { RiFontSize } from 'react-icons/ri';
 import { RiDashboardLine } from 'react-icons/ri';
 import { VscSymbolColor } from 'react-icons/vsc';
 import { LiaHandPointerSolid } from 'react-icons/lia';
 import { PiDotsThreeVerticalBold } from 'react-icons/pi';
+import { BsFiletypePdf } from 'react-icons/bs';
 import FontPanel from './FontPanel';
 import LayoutPanel from './LayoutPanel';
 import ColorPanel from './ColorPanel';
@@ -17,7 +18,7 @@ import PdfPanel from './PdfPanel';
 type SettingsPanelType = 'Font' | 'Layout' | 'Color' | 'Control' | 'Language' | 'Custom' | 'Pdf';
 
 interface SettingsDialogProps {
-  viewRef: React.RefObject<any>;
+  viewRef?: React.RefObject<any>;
   isOpen: boolean;
   onClose: () => void;
   bookFormat?: string;
@@ -31,14 +32,23 @@ const tabConfigDefault = [
 ];
 
 const tabConfigPdf = [
-  { tab: 'Pdf' as SettingsPanelType, icon: RiDashboardLine, label: 'PDF' },
+  { tab: 'Pdf' as SettingsPanelType, icon: BsFiletypePdf, label: 'PDF' },
   { tab: 'Color' as SettingsPanelType, icon: VscSymbolColor, label: 'Цвет' },
   { tab: 'Control' as SettingsPanelType, icon: LiaHandPointerSolid, label: 'Поведение' },
 ];
 
+const tabConfigAll = [
+  { tab: 'Font' as SettingsPanelType, icon: RiFontSize, label: 'Шрифт' },
+  { tab: 'Layout' as SettingsPanelType, icon: RiDashboardLine, label: 'Отступы' },
+  { tab: 'Color' as SettingsPanelType, icon: VscSymbolColor, label: 'Цвет' },
+  { tab: 'Control' as SettingsPanelType, icon: LiaHandPointerSolid, label: 'Поведение' },
+  { tab: 'Pdf' as SettingsPanelType, icon: BsFiletypePdf, label: 'PDF' },
+];
+
 export default function SettingsDialog({ viewRef, isOpen, onClose, bookFormat }: SettingsDialogProps) {
   const isPdf = bookFormat === 'PDF' || bookFormat === 'DJVU';
-  const tabConfig = isPdf ? tabConfigPdf : tabConfigDefault;
+  const tabConfig =
+    bookFormat === undefined ? tabConfigAll : isPdf ? tabConfigPdf : tabConfigDefault;
 
   const {
     activePanel,
@@ -73,14 +83,14 @@ export default function SettingsDialog({ viewRef, isOpen, onClose, bookFormat }:
         className="absolute inset-0"
         onClick={onClose}
       />
-      
+
       {/* Модальное окно */}
       <div className="relative z-10 flex h-[80vh] w-full max-w-2xl flex-col overflow-hidden rounded-lg bg-base-100 shadow-2xl sm:h-auto sm:max-h-[600px]">
         {/* Заголовок */}
         <div className="flex w-full flex-col items-center border-b border-base-200 p-4">
           <div className="flex w-full items-center justify-between gap-x-2">
             <div className="flex flex-1" />
-            
+
             {/* Вкладки */}
             <div
               ref={tabsRef}
@@ -116,7 +126,7 @@ export default function SettingsDialog({ viewRef, isOpen, onClose, bookFormat }:
                 >
                   <li>
                     <button onClick={handleResetCurrentPanel}>
-                      Сбросить "{currentPanel?.label}"
+                      Сбросить &ldquo;{currentPanel?.label}&rdquo;
                     </button>
                   </li>
                   <li>
@@ -126,7 +136,7 @@ export default function SettingsDialog({ viewRef, isOpen, onClose, bookFormat }:
                   </li>
                 </ul>
               </div>
-              
+
               <button
                 onClick={onClose}
                 aria-label="Закрыть"

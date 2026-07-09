@@ -7,6 +7,7 @@ import {
   MdDownload, MdOpenInNew, MdClose, MdChevronLeft, MdChevronRight,
   MdPlayArrow, MdPause, MdVolumeUp, MdVolumeOff, MdVolumeDown,
 } from 'react-icons/md';
+import RawImage from '@/components/RawImage';
 
 interface Props {
   /** Материалы, триггернувшиеся на текущей позиции (активные уведомления) */
@@ -78,8 +79,8 @@ export default function MaterialFloatButton({ materials, allMaterials, bookId }:
   }, []);
 
   // ── Helpers ───────────────────────────────────────────────────────────────
-  const getFileUrl = (materialId: number) =>
-    `/api/books/${bookId}/materials/${materialId}/file`;
+  const getFileUrl = useCallback((materialId: number) =>
+    `/api/books/${bookId}/materials/${materialId}/file`, [bookId]);
 
   const startAudio = useCallback((materialId: number) => {
     const audio = audioRef.current;
@@ -93,7 +94,7 @@ export default function MaterialFloatButton({ materials, allMaterials, bookId }:
       setDuration(0);
     }
     audio.play();
-  }, [playingId, bookId]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [getFileUrl, playingId]);
 
   const togglePlay = useCallback((materialId: number) => {
     const audio = audioRef.current;
@@ -222,7 +223,7 @@ export default function MaterialFloatButton({ materials, allMaterials, bookId }:
 
               {/* Image */}
               {current.type === 'image' && current.filePath && (
-                <img
+                <RawImage
                   src={getFileUrl(current.id)}
                   alt={current.title}
                   className="w-full rounded-lg object-contain max-h-[60vh]"

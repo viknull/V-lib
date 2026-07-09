@@ -1,5 +1,4 @@
 import { access } from 'fs/promises';
-import type { FileHandle } from 'fs/promises';
 import { join } from 'path';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
@@ -98,7 +97,6 @@ async function getFileHandleReaderClass(): Promise<new (path: string) => any> {
   // Class is defined inside the async function so it can extend the
   // dynamically-imported Reader<string>.
   class FileHandleReader extends zipLib.Reader<string> {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
     private fh: any = null;
     private readonly _path: string;
 
@@ -234,7 +232,6 @@ async function readFromZip(zipPath: string, entryName: string): Promise<Buffer |
 
 async function readFrom7z(archivePath: string, entryName: string): Promise<Buffer | null> {
   try {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
     const { path7za } = require('7zip-bin') as { path7za: string };
     const { stdout } = await execFileAsync(path7za, ['e', archivePath, entryName, '-so'], {
       maxBuffer: 32 * 1024 * 1024,

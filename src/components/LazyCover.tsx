@@ -1,14 +1,29 @@
 'use client';
 
 import { useEffect, useRef } from 'react';
+import RawImage from '@/components/RawImage';
 
 // ─── Native variant ───────────────────────────────────────────────────────────
 // Uses browser's built-in loading="lazy". Zero JS overhead, HTTP cache works
 // out of the box, no blob URLs. Fade-in via onLoad.
 
 function NativeLazyCover({ bookId, alt, className = '' }: LazyCoverProps) {
+  const imgRef = useRef<HTMLImageElement>(null);
+
+  useEffect(() => {
+    const img = imgRef.current;
+    if (!img) return;
+
+    if (img.complete && img.naturalWidth > 0) {
+      img.classList.replace('opacity-0', 'opacity-100');
+    } else if (img.complete) {
+      img.style.display = 'none';
+    }
+  }, [bookId]);
+
   return (
-    <img
+    <RawImage
+      ref={imgRef}
       src={`/api/covers/${bookId}`}
       alt={alt}
       loading="lazy"
@@ -168,7 +183,7 @@ function CustomLazyCover({ bookId, alt, className = '' }: LazyCoverProps) {
   }, [bookId]);
 
   return (
-    <img
+    <RawImage
       ref={imgRef}
       alt={alt}
       className={`opacity-0 transition-opacity duration-300 ${className}`}

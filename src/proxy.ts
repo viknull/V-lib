@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { verifyToken } from '@/libs/auth';
 
-export async function middleware(request: NextRequest) {
+export async function proxy(request: NextRequest) {
   const { pathname } = request.nextUrl;
 
   // Игнорируем API маршруты, статику и RSC-запросы
@@ -23,7 +23,7 @@ export async function middleware(request: NextRequest) {
   }
 
   // Разрешаем доступ к странице login
-  if (pathname === '/login') {
+  if (pathname === '/login' || pathname === '/offline') {
     return NextResponse.next();
   }
 

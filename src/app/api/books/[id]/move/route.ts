@@ -1,16 +1,13 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireAuth } from '@/libs/requireAuth';
-import { getDb } from '@/libs/database';
 import { bookService } from '@/services/bookService';
+import { libraryService } from '@/services/libraryService';
 
 /**
  * POST /api/books/:id/move
  *
  * Move a book to a different library (replaces all current memberships).
  * Body: { libraryId: number }
- *
- * To add a book to an additional library without removing existing ones,
- * use POST /api/books/:id/move with { libraryId, mode: "add" }.
  */
 export async function POST(
   req: NextRequest,
@@ -37,12 +34,7 @@ export async function POST(
     return NextResponse.json({ error: 'libraryId is required' }, { status: 400 });
   }
 
-  const db = getDb();
-
-  // Validate library exists
-  const library = db.prepare(`SELECT id, name, slug FROM libraries WHERE id = ?`).get(libraryId) as
-    | { id: number; name: string; slug: string }
-    | undefined;
+  const library = libraryService.findById(libraryId);
   if (!library) {
     return NextResponse.json({ error: 'Library not found' }, { status: 404 });
   }
@@ -53,19 +45,13 @@ export async function POST(
     return NextResponse.json({ error: 'Book not found' }, { status: 404 });
   }
 
-  const mode = body.mode === 'add' ? 'add' : 'move';
-
-  if (mode === 'add') {
-    bookService.addBookToLibrary(bookId, libraryId);
-  } else {
-    bookService.moveBookToLibrary(bookId, libraryId);
-  }
+  bookService.moveBookToLibrary(bookId, libraryId);
 
   return NextResponse.json({
     bookId,
     libraryId: library.id,
     libraryName: library.name,
     librarySlug: library.slug,
-    mode,
+    mode: 'move',
   });
 }

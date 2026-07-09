@@ -1,6 +1,5 @@
 'use client';
 
-import { useState } from 'react';
 import { MdMenu, MdSearch, MdNotifications } from 'react-icons/md';
 
 interface HeaderProps {

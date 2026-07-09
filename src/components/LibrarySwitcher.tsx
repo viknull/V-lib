@@ -3,7 +3,6 @@
 import { useEffect } from 'react';
 import { usePathname, useRouter } from 'next/navigation';
 import { useLibrariesStore } from '@/store/librariesStore';
-import { useLibraryFiltersStore } from '@/store/libraryFiltersStore';
 
 export default function LibrarySwitcher() {
   const { libraries, fetchLibraries } = useLibrariesStore();

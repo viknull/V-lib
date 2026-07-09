@@ -3,7 +3,7 @@
 import { memo } from 'react';
 import Link from 'next/link';
 import { Book, ReadingListStatus } from '@/types';
-import { MdDelete, MdStar, MdMenuBook, MdCalendarToday, MdEdit, MdFileDownload, MdBookmark } from 'react-icons/md';
+import { MdDelete, MdStar, MdMenuBook, MdEdit, MdFileDownload, MdBookmark } from 'react-icons/md';
 import BookCoverPlaceholder from '@/components/BookCoverPlaceholder';
 import LazyCover from '@/components/LazyCover';
 

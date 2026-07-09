@@ -127,7 +127,6 @@ async function readZipEntry(zipPath: string, entryName: string): Promise<Buffer 
  */
 async function read7zEntry(archivePath: string, entryName: string): Promise<Buffer | null> {
   try {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
     const { path7za } = require('7zip-bin') as { path7za: string };
     const { stdout } = await execFileAsync(path7za, ['e', archivePath, entryName, '-so'], {
       maxBuffer: 32 * 1024 * 1024,

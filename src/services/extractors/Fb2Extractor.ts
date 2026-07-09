@@ -1,5 +1,5 @@
-import { BaseMetadataExtractor, BookMetadata } from './BaseExtractor';
-import { subjectsToGenres, extractTags, FB2_GENRE_MAP } from '@/utils/genres';
+import { BaseMetadataExtractor, BookMetadata, ExtractOptions } from './BaseExtractor';
+import { extractTags, FB2_GENRE_MAP } from '@/utils/genres';
 import { DOMParser as XmlDomParser } from '@xmldom/xmldom';
 
 /**
@@ -10,14 +10,32 @@ export class Fb2Extractor extends BaseMetadataExtractor {
   // Кодировки для попыток чтения
   private readonly encodings = ['utf-8', 'windows-1251', 'iso-8859-1'];
 
-  async extract(file: File): Promise<BookMetadata> {
+  async extract(file: File, options?: ExtractOptions): Promise<BookMetadata> {
     try {
       // FB2 может быть в zip (fbz)
       let xmlContent: string;
-      
+      // Для файлов с извлечением обложки читаем полностью (binary-теги в конце файла)
+      // Для остальных — частичное чтение для ускорения
+      const needsCover = typeof options?.coversPath === 'string' && options.coversPath.length > 0;
+      const FULL_READ_THRESHOLD = 50 * 1024 * 1024; // 50MB
+      const sizeKB = (file.size / 1024).toFixed(0);
+
+      console.log(`[FB2] file=${file.name}, size=${sizeKB}KB, needsCover=${needsCover}, coversPath="${options?.coversPath || '—'}"`);
+
       if (file.name.endsWith('.fbz') || file.name.endsWith('.zip')) {
+        console.log(`[FB2] extracting from zip (full read)`);
         xmlContent = await this.extractFromZip(file);
+      } else if (!needsCover && file.size > 256 * 1024) {
+        // Без обложки — частичное чтение
+        console.log(`[FB2] readAsTextPartial: без обложки, до </description>`);
+        xmlContent = await this.readAsTextPartial(file);
+      } else if (file.size > FULL_READ_THRESHOLD) {
+        // Очень большой файл — частичное чтение, обложку не извлекаем
+        console.log(`[FB2] readAsTextPartial: файл слишком большой (${sizeKB}KB > 50MB)`);
+        xmlContent = await this.readAsTextPartial(file);
       } else {
+        // Полное чтение (включая binary-теги с обложкой)
+        console.log(`[FB2] readAsText: полное чтение файла (${sizeKB}KB)`);
         xmlContent = await this.readAsText(file);
       }
 
@@ -41,18 +59,20 @@ export class Fb2Extractor extends BaseMetadataExtractor {
       // Извлечь title-info (о произведении)
       const titleInfo = description.getElementsByTagName('title-info')[0];
       
-      // Извлечь document-info (о файле)
-      const documentInfo = description.getElementsByTagName('document-info')[0];
-
       if (!titleInfo) {
         throw new Error('No title-info in FB2');
       }
 
       // Извлечение метаданных
-      const metadata = this.extractMetadata(titleInfo, documentInfo);
+      const metadata = this.extractMetadata(titleInfo);
 
       // Извлечь обложку
-      const coverImage = await this.extractCover(xmlDoc, xmlContent);
+      const coverResult = await this.extractCoverWithSave(
+        xmlDoc, xmlContent, file.name, options
+      );
+      const coverImage = coverResult.blob;
+      const coverFileName = coverResult.coverFileName;
+      const coverSavedPath = coverResult.coverSavedPath;
 
       // Извлечь аннотацию
       const annotation = this.extractAnnotation(titleInfo);
@@ -73,6 +93,8 @@ export class Fb2Extractor extends BaseMetadataExtractor {
         seriesIndex: metadata.seriesIndex,
         tags,
         coverImage,
+        coverFileName,
+        coverSavedPath,
         subjects: metadata.genres,
         fileSize: file.size,
       };
@@ -83,25 +105,29 @@ export class Fb2Extractor extends BaseMetadataExtractor {
   }
 
   /**
+   * Определить кодировку по первым байтам XML-файла.
+   * XML-декларация всегда ASCII-совместима, поэтому читаем как latin1.
+   */
+  private detectFb2Encoding(sampleBuf: ArrayBuffer): string {
+    const header = new TextDecoder('latin1').decode(new Uint8Array(sampleBuf, 0, Math.min(200, sampleBuf.byteLength)));
+    const match = header.match(/encoding=["']([^"']+)["']/i);
+    return match ? match[1].toLowerCase() : 'utf-8';
+  }
+
+  /**
    * Прочитать файл как текст с авто-определением кодировки.
    * Сначала читаем XML-декларацию (она всегда ASCII), извлекаем encoding="...",
    * затем декодируем весь файл с правильной кодировкой.
    */
   private async readAsText(file: File): Promise<string> {
     const arrayBuffer = await file.arrayBuffer();
-
-    // Читаем первые 200 байт как latin1 — XML-декларация всегда ASCII-совместима
-    const header = new TextDecoder('latin1').decode(new Uint8Array(arrayBuffer, 0, Math.min(200, arrayBuffer.byteLength)));
-    const encodingMatch = header.match(/encoding=["']([^"']+)["']/i);
-    const declaredEncoding = encodingMatch ? encodingMatch[1].toLowerCase() : null;
+    const declaredEncoding = this.detectFb2Encoding(arrayBuffer);
 
     // Если кодировка явно объявлена — используем её
-    if (declaredEncoding) {
-      try {
-        return new TextDecoder(declaredEncoding).decode(arrayBuffer);
-      } catch {
-        // TextDecoder не знает такую кодировку — попробуем перебором
-      }
+    try {
+      return new TextDecoder(declaredEncoding).decode(arrayBuffer);
+    } catch {
+      // TextDecoder не знает такую кодировку — попробуем перебором
     }
 
     // Fallback: перебираем кодировки
@@ -117,6 +143,65 @@ export class Fb2Extractor extends BaseMetadataExtractor {
     }
 
     throw new Error('Failed to decode FB2 file');
+  }
+
+  /**
+   * Частичное чтение: читаем чанками по 64KB до закрытия тега </description>.
+   * Возвращает урезанный XML, пригодный для парсинга метаданных.
+   * Бинарные блоки (<binary>) находятся после </description> и не включаются —
+   * обложка будет извлечена лениво через extractCoverOnly().
+   */
+  private async readAsTextPartial(file: File): Promise<string> {
+    const CHUNK = 64 * 1024;
+    const MARKER = '</description>';
+
+    // Detect encoding from first chunk
+    const firstChunkBuf = await file.slice(0, Math.min(CHUNK, file.size)).arrayBuffer();
+    const encoding = this.detectFb2Encoding(firstChunkBuf);
+    let decoder: TextDecoder;
+    try { decoder = new TextDecoder(encoding); }
+    catch { decoder = new TextDecoder('utf-8'); }
+
+    let content = '';
+    let offset = 0;
+
+    while (offset < file.size) {
+      const end = Math.min(offset + CHUNK, file.size);
+      const chunkBuf = offset === 0 ? firstChunkBuf : await file.slice(offset, end).arrayBuffer();
+      content += decoder.decode(new Uint8Array(chunkBuf), { stream: end < file.size });
+      offset = end;
+
+      const markerIdx = content.indexOf(MARKER);
+      if (markerIdx !== -1) {
+        // Close document so the parser gets valid XML
+        content = content.substring(0, markerIdx + MARKER.length) + '\n</FictionBook>';
+        break;
+      }
+    }
+
+    return content;
+  }
+
+  /**
+   * Извлечь только обложку из FB2-файла (полное чтение).
+   * Вызывается лениво из getCover() когда файл уже был проимпортирован
+   * с частичным чтением (без обложки).
+   */
+  async extractCoverOnly(file: File): Promise<Blob | undefined> {
+    try {
+      let xmlContent: string;
+      if (file.name.endsWith('.fbz') || file.name.endsWith('.zip')) {
+        xmlContent = await this.extractFromZip(file);
+      } else {
+        xmlContent = await this.readAsText(file);
+      }
+      const Parser: typeof DOMParser = typeof DOMParser !== 'undefined'
+        ? DOMParser : (XmlDomParser as unknown as typeof DOMParser);
+      const xmlDoc = new Parser().parseFromString(xmlContent, 'application/xml');
+      return this.extractCover(xmlDoc, xmlContent);
+    } catch {
+      return undefined;
+    }
   }
 
   /**
@@ -143,7 +228,7 @@ export class Fb2Extractor extends BaseMetadataExtractor {
   /**
    * Извлечь базовые метаданные
    */
-  private extractMetadata(titleInfo: Element, documentInfo?: Element): {
+  private extractMetadata(titleInfo: Element): {
     title: string;
     authors: string[];
     genres: string[];
@@ -302,6 +387,85 @@ export class Fb2Extractor extends BaseMetadataExtractor {
       return new Blob([bytes], { type: contentType });
     } catch (err) {
       console.error(`[FB2 cover] binary id="${imageId}" decode error:`, err);
+      return undefined;
+    }
+  }
+
+  /**
+   * Извлечь обложку с проверкой и сохранением
+   */
+  private async extractCoverWithSave(
+    xmlDoc: XMLDocument,
+    xmlContent: string,
+    fileName: string,
+    options?: ExtractOptions
+  ): Promise<{ blob: Blob | undefined; coverFileName: string | undefined; coverSavedPath: string | undefined }> {
+    if (options?.skipCover) {
+      console.log(`[FB2] extractCover: пропущено (skipCover=true)`);
+      return { blob: undefined, coverFileName: undefined, coverSavedPath: undefined };
+    }
+
+    const baseName = fileName.replace(/\.[^/.]+$/, '');
+
+    // Проверить существует ли обложка в coversPath
+    const coverFile = options?.coversPath
+      ? this._resolveCoverFile(baseName, options.coversPath)
+      : null;
+
+    if (coverFile) {
+      console.log(`[FB2] extractCover: пропущено — файл уже есть (${coverFile})`);
+      return { blob: undefined, coverFileName: baseName + '.jpg', coverSavedPath: coverFile };
+    }
+
+    // Извлечь обложку из FB2
+    const coverBlob = await this.extractCover(xmlDoc, xmlContent);
+    if (!coverBlob) {
+      console.log(`[FB2] extractCover: не извлечена (нет cover-image в FB2)`);
+      return { blob: undefined, coverFileName: undefined, coverSavedPath: undefined };
+    }
+
+    // Сохранить сразу на диск
+    const coverFileName = baseName + '.jpg';
+    const savedPath = await this._saveCoverToDisk(coverBlob, coverFileName, options?.coversPath);
+    if (savedPath) {
+      console.log(`[FB2] extractCover: сохранено → ${savedPath} (${(coverBlob.size / 1024).toFixed(0)}KB)`);
+    }
+
+    return { blob: coverBlob, coverFileName, coverSavedPath: savedPath || undefined };
+  }
+
+  /**
+   * Проверить существует ли обложка в coversPath с любым расширением
+   */
+  private _resolveCoverFile(baseName: string, coversPath: string): string | null {
+    const { existsSync } = require('fs');
+    const { join } = require('path');
+
+    for (const ext of ['jpg', 'jpeg', 'png', 'webp']) {
+      const filePath = join(coversPath, `${baseName}.${ext}`);
+      if (existsSync(filePath)) return filePath;
+    }
+    return null;
+  }
+
+  /**
+   * Сохранить обложку на диск в coversPath. Возвращает путь или null.
+   */
+  private async _saveCoverToDisk(blob: Blob, coverFileName: string, coversPath?: string): Promise<string | undefined> {
+    if (!coversPath) return undefined;
+
+    const { writeFileSync, mkdirSync, existsSync } = require('fs');
+    const { join } = require('path');
+
+    try {
+      if (!existsSync(coversPath)) mkdirSync(coversPath, { recursive: true });
+      const filePath = join(coversPath, coverFileName);
+      const arrayBuffer = await blob.arrayBuffer();
+      const buffer = Buffer.from(new Uint8Array(arrayBuffer));
+      writeFileSync(filePath, buffer);
+      return filePath;
+    } catch (err) {
+      console.log(`[FB2] _saveCoverToDisk: ошибка — ${err}`);
       return undefined;
     }
   }

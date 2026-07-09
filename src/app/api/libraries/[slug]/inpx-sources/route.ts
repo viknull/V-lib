@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireAdmin } from '@/libs/requireAdmin';
-import { getDb } from '@/libs/database';
-import { inpxImportService } from '@/services/inpxImportService';
+import { inpxSourceCompatService } from '@/services/inpxSourceCompatService';
+import { libraryService } from '@/services/libraryService';
 import { existsSync } from 'fs';
 
 type Params = { params: Promise<{ slug: string }> };
@@ -15,12 +15,10 @@ export async function GET(req: NextRequest, { params }: Params) {
   if (auth instanceof NextResponse) return auth;
 
   const { slug } = await params;
-  const db = getDb();
-
-  const library = db.prepare(`SELECT id FROM libraries WHERE slug = ?`).get(slug) as any;
+  const library = libraryService.findBySlug(slug);
   if (!library) return NextResponse.json({ error: 'Library not found' }, { status: 404 });
 
-  const sources = inpxImportService.getSourcesByLibrary(library.id);
+  const sources = inpxSourceCompatService.getSourcesByLibrary(library.id);
   return NextResponse.json({ sources });
 }
 
@@ -33,9 +31,7 @@ export async function POST(req: NextRequest, { params }: Params) {
   if (auth instanceof NextResponse) return auth;
 
   const { slug } = await params;
-  const db = getDb();
-
-  const library = db.prepare(`SELECT * FROM libraries WHERE slug = ?`).get(slug) as any;
+  const library = libraryService.findBySlug(slug);
   if (!library) return NextResponse.json({ error: 'Library not found' }, { status: 404 });
 
   const body = await req.json();
@@ -56,12 +52,12 @@ export async function POST(req: NextRequest, { params }: Params) {
     return NextResponse.json({ error: `Archives path not found: ${archivesPath}` }, { status: 400 });
   }
 
-  // Ensure library type is 'inpx'
-  if (library.type !== 'inpx') {
-    db.prepare(`UPDATE libraries SET type = 'inpx' WHERE id = ?`).run(library.id);
+  let source;
+  try {
+    source = inpxSourceCompatService.createSource(library.id, name, inpxFile, archivesPath);
+  } catch (err: any) {
+    return NextResponse.json({ error: err.message }, { status: 400 });
   }
-
-  const source = inpxImportService.createSource(library.id, name, inpxFile, archivesPath);
 
   return NextResponse.json(
     {

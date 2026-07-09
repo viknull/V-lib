@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState, useRef, use } from 'react';
+import { useCallback, useEffect, useState, useRef, use } from 'react';
 import { useRouter } from 'next/navigation';
 import { Library, FolderItem, Category } from '@/types/library';
 import { Book } from '@/types';
@@ -10,6 +10,13 @@ import { MdArrowBack } from 'react-icons/md';
 import { useLibrariesStore } from '@/store/librariesStore';
 import TopBar from '@/components/TopBar';
 import BookListControls from '@/components/BookListControls';
+import { LIBRARY_VIEW_MODE_STORAGE_KEY } from '../../useLibraryViewMode';
+import {
+  buildBreadcrumbs,
+  fetchFlatCategories,
+  fetchFolderBrowse,
+  fetchUncategorizedBooks,
+} from '../foldersApi';
 
 type SortBy = 'title' | 'title_desc' | 'author' | 'author_desc' | 'newest' | 'oldest' | 'dateAdded' | 'dateAdded_asc';
 
@@ -27,7 +34,6 @@ export default function FolderPage({
 
   const [library, setLibrary]       = useState<Library | null>(null);
   const [category, setCategory]     = useState<Category | null>(null);
-  const [allCats, setAllCats]       = useState<Category[]>([]);
   const [breadcrumbs, setBreadcrumbs] = useState<Category[]>([]);
   const [folders, setFolders]       = useState<FolderItem[]>([]);
   const [books, setBooks]           = useState<Book[]>([]);
@@ -44,86 +50,120 @@ export default function FolderPage({
   );
   const [viewMode, setViewMode] = useState<'grid' | 'list'>(() =>
     typeof window !== 'undefined'
-      ? (localStorage.getItem('library_viewMode') as 'grid' | 'list') ?? 'grid'
+      ? (localStorage.getItem(LIBRARY_VIEW_MODE_STORAGE_KEY) as 'grid' | 'list') ?? 'grid'
       : 'grid'
   );
+  const [debouncedQuery, setDebouncedQuery] = useState('');
 
   const searchTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const libIdRef = useRef<number | null>(null);
+  const booksRequestRef = useRef(0);
 
   // ── Разовая загрузка: библиотека + категории ────────────────────────────
   useEffect(() => {
-    setLibLoading(true);
-    fetchLibraries().then(async (libs) => {
-      const found = libs.find((l) => l.slug === librarySlug);
-      if (!found) { router.replace('/library'); setLibLoading(false); return; }
-      setLibrary(found);
-      libIdRef.current = found.id;
+    let cancelled = false;
 
-      if (!isUncategorized) {
-        try {
-          const catsRes = await fetch(`/api/categories?libraryId=${found.id}&tree=false`);
-          const catsData = await catsRes.json();
-          const cats: Category[] = catsData.categories || [];
-          setAllCats(cats);
+    async function loadLibraryContext() {
+      setLibLoading(true);
+      try {
+        const libs = await fetchLibraries();
+        if (cancelled) return;
 
-          const numCatId = Number(catId);
-          const cur = cats.find((c) => c.id === numCatId) ?? null;
-          setCategory(cur);
+        const found = libs.find((l) => l.slug === librarySlug);
+        if (!found) {
+          router.replace('/library');
+          return;
+        }
 
-          const crumbs: Category[] = [];
-          let node = cur;
-          while (node) {
-            crumbs.unshift(node);
-            node = node.parentId ? cats.find((c) => c.id === node!.parentId) ?? null : null;
-          }
-          setBreadcrumbs(crumbs);
-        } catch {}
+        setLibrary(found);
+        libIdRef.current = found.id;
+
+        if (isUncategorized) {
+          setCategory(null);
+          setBreadcrumbs([]);
+          return;
+        }
+
+        const cats = await fetchFlatCategories(found.id);
+        if (cancelled) return;
+
+        const numCatId = Number(catId);
+        const currentCategory = cats.find((c) => c.id === numCatId) ?? null;
+        setCategory(currentCategory);
+        setBreadcrumbs(buildBreadcrumbs(currentCategory, cats));
+      } catch {
+        if (!cancelled) {
+          setCategory(null);
+          setBreadcrumbs([]);
+        }
+      } finally {
+        if (!cancelled) {
+          setLibLoading(false);
+        }
       }
-      setLibLoading(false);
-    });
-  }, [librarySlug, catId, fetchLibraries]);
+    }
+
+    void loadLibraryContext();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [catId, fetchLibraries, isUncategorized, librarySlug, router]);
+
+  const loadBooks = useCallback((q: string, p: number) => {
+    const libId = libIdRef.current;
+    if (!libId) return;
+    const libraryId = libId;
+
+    const requestId = booksRequestRef.current + 1;
+    booksRequestRef.current = requestId;
+    setBooksLoading(true);
+
+    async function load() {
+      try {
+        if (isUncategorized) {
+          const data = await fetchUncategorizedBooks({ libraryId, page: p, limit: LIMIT, q, sortBy });
+          if (booksRequestRef.current !== requestId) return;
+          setBooks(data.books);
+          setBooksTotal(data.total);
+          setFolders([]);
+          return;
+        }
+
+        const data = await fetchFolderBrowse({ libraryId, categoryId: catId, page: p, limit: LIMIT, q, sortBy });
+        if (booksRequestRef.current !== requestId) return;
+        setFolders(data.folders);
+        setBooks(data.books);
+        setBooksTotal(data.booksTotal);
+      } catch {
+        // Keep the current list visible if a refresh request fails.
+      } finally {
+        if (booksRequestRef.current === requestId) {
+          setBooksLoading(false);
+        }
+      }
+    }
+
+    void load();
+  }, [catId, isUncategorized, sortBy]);
 
   // ── Загрузка книг (при изменении q / sortBy / page) ─────────────────────
   useEffect(() => {
     if (libLoading || !libIdRef.current) return;
-    loadBooks(searchQuery, page);
-  }, [libLoading, page, sortBy]);
+    loadBooks(debouncedQuery, page);
+  }, [debouncedQuery, libLoading, loadBooks, page]);
 
-  const loadBooks = (q: string, p: number) => {
-    const libId = libIdRef.current;
-    if (!libId) return;
-    setBooksLoading(true);
-
-    let url: string;
-    if (isUncategorized) {
-      url = `/api/books?libraryId=${libId}&uncategorized=true&page=${p}&limit=${LIMIT}&q=${encodeURIComponent(q)}&sortBy=${sortBy}`;
-    } else {
-      url = `/api/folders?libraryId=${libId}&categoryId=${catId}&page=${p}&limit=${LIMIT}&q=${encodeURIComponent(q)}&sortBy=${sortBy}`;
-    }
-
-    fetch(url)
-      .then((r) => r.json())
-      .then((d) => {
-        if (isUncategorized) {
-          setBooks(d.books || []);
-          setBooksTotal(d.total || 0);
-          setFolders([]);
-        } else {
-          setFolders(d.folders || []);
-          setBooks(d.books || []);
-          setBooksTotal(d.booksTotal || 0);
-        }
-      })
-      .catch(() => {})
-      .finally(() => setBooksLoading(false));
-  };
+  useEffect(() => () => {
+    if (searchTimer.current) clearTimeout(searchTimer.current);
+  }, []);
 
   const handleSearchChange = (value: string) => {
     setSearchQuery(value);
-    setPage(1);
     if (searchTimer.current) clearTimeout(searchTimer.current);
-    searchTimer.current = setTimeout(() => loadBooks(value, 1), 350);
+    searchTimer.current = setTimeout(() => {
+      setPage(1);
+      setDebouncedQuery(value);
+    }, 350);
   };
 
   const handleSortChange = (s: string) => {
@@ -133,7 +173,6 @@ export default function FolderPage({
   };
 
   const totalPages = Math.ceil(booksTotal / LIMIT);
-  const hasBooks = books.length > 0 || booksLoading;
 
   if (libLoading) {
     return (
@@ -211,7 +250,7 @@ export default function FolderPage({
         ]}
         viewMode={viewMode}
         onViewModeChange={setViewMode}
-        viewModeStorageKey="library_viewMode"
+        viewModeStorageKey={LIBRARY_VIEW_MODE_STORAGE_KEY}
         leading={
           <button
             onClick={() => {

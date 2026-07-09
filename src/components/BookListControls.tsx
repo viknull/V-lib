@@ -37,6 +37,8 @@ interface BookListControlsProps {
   onViewModeChange: (mode: 'grid' | 'list') => void;
   /** localStorage key for persisting view mode */
   viewModeStorageKey?: string;
+  /** Cookie key for SSR-compatible persisted view mode */
+  viewModeCookieKey?: string;
 
   /** Extra elements placed before the search input (e.g. action buttons) */
   leading?: React.ReactNode;
@@ -56,6 +58,7 @@ export default function BookListControls({
   viewMode,
   onViewModeChange,
   viewModeStorageKey,
+  viewModeCookieKey = 'book-lib-library-view-mode',
   leading,
   className = '',
 }: BookListControlsProps) {
@@ -68,6 +71,9 @@ export default function BookListControls({
   const handleViewMode = (mode: 'grid' | 'list') => {
     onViewModeChange(mode);
     if (viewModeStorageKey) localStorage.setItem(viewModeStorageKey, mode);
+    if (viewModeCookieKey) {
+      document.cookie = `${viewModeCookieKey}=${mode}; path=/; max-age=31536000; SameSite=Lax`;
+    }
   };
 
   return (

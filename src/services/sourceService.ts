@@ -36,6 +36,7 @@ function mapJob(row: any): ImportJob {
     duplicates: row.duplicates,
     errors: row.errors,
     errorLog: row.error_log,
+    currentStage: row.current_stage || undefined,
     startedAt: row.started_at,
     completedAt: row.completed_at,
     createdAt: row.created_at,
@@ -78,6 +79,8 @@ function validateConfig(type: SourceType, config: SourceConfig): string[] {
       if (!c.books_path) errors.push('books_path is required');
       break;
     }
+    case 'upload':
+      break;
     default:
       errors.push(`Unknown source type: ${type}`);
   }
@@ -100,6 +103,16 @@ export const sourceService = {
   findById(id: number): Source | undefined {
     const db = getDb();
     return mapSource(db.prepare(`SELECT * FROM sources WHERE id = ?`).get(id));
+  },
+
+  findFirstByType(type: SourceType): Source | undefined {
+    const db = getDb();
+    return mapSource(db.prepare(`SELECT * FROM sources WHERE type = ? LIMIT 1`).get(type));
+  },
+
+  getFirstFilesystemCoversPath(): string | undefined {
+    const source = this.findFirstByType('filesystem');
+    return (source?.config as FilesystemSourceConfig | undefined)?.covers_path;
   },
 
   create(type: SourceType, name: string, config: SourceConfig): { source?: Source; errors?: string[] } {
@@ -192,7 +205,8 @@ export const sourceService = {
     if (updates.updated != null) { fields.push('updated = ?'); values.push(updates.updated); }
     if (updates.duplicates != null) { fields.push('duplicates = ?'); values.push(updates.duplicates); }
     if (updates.errors != null) { fields.push('errors = ?'); values.push(updates.errors); }
-    if (updates.errorLog != null) { fields.push('error_log = ?'); values.push(updates.errorLog); }
+    if ('errorLog' in updates) { fields.push('error_log = ?'); values.push(updates.errorLog ?? null); }
+    if ('currentStage' in updates) { fields.push('current_stage = ?'); values.push(updates.currentStage ?? null); }
     if (updates.startedAt != null) { fields.push('started_at = ?'); values.push(updates.startedAt); }
     if (updates.completedAt != null) { fields.push('completed_at = ?'); values.push(updates.completedAt); }
 
@@ -208,12 +222,16 @@ export const sourceService = {
   /** Ensure inpx_inp_cache FK points to sources, not inpx_sources */
   _ensureInpxCacheFK(): void {
     if (this._inpxCacheFKFixed) return;
-    this._inpxCacheFKFixed = true;
     const db = getDb();
     const fks = db.prepare(`PRAGMA foreign_key_list(inpx_inp_cache)`).all() as any[];
-    if (fks.some((fk: any) => fk.table === 'inpx_sources')) {
-      // Recreate table with correct FK
-      db.pragma('foreign_keys = OFF');
+    if (!fks.some((fk: any) => fk.table === 'inpx_sources')) {
+      this._inpxCacheFKFixed = true;
+      return;
+    }
+
+    const foreignKeys = db.pragma('foreign_keys', { simple: true }) as number;
+    db.pragma('foreign_keys = OFF');
+    try {
       db.transaction(() => {
         db.exec(`
           CREATE TABLE inpx_inp_cache_v2 (
@@ -236,7 +254,9 @@ export const sourceService = {
         db.exec(`ALTER TABLE inpx_inp_cache_v2 RENAME TO inpx_inp_cache`);
         db.exec(`CREATE INDEX IF NOT EXISTS idx_inpx_inp_cache_source_id ON inpx_inp_cache(source_id)`);
       })();
-      db.pragma('foreign_keys = ON');
+      this._inpxCacheFKFixed = true;
+    } finally {
+      if (foreignKeys) db.pragma('foreign_keys = ON');
     }
   },
 

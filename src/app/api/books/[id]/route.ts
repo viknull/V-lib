@@ -2,7 +2,6 @@ import { NextRequest, NextResponse } from 'next/server';
 import { bookService } from '@/services/bookService';
 import { requireAuth } from '@/libs/requireAuth';
 import { materialService } from '@/services/materialService';
-import { getDb } from '@/libs/database';
 import { unlink } from 'fs/promises';
 import { join } from 'path';
 
@@ -51,14 +50,7 @@ export async function PATCH(
     }
 
     if (Array.isArray(categoryIds)) {
-      const db = getDb();
-      db.transaction(() => {
-        db.prepare(`DELETE FROM books_to_categories WHERE book_id = ?`).run(bookId);
-        for (const catId of categoryIds as number[]) {
-          db.prepare(`INSERT OR IGNORE INTO books_to_categories (book_id, category_id) VALUES (?, ?)`)
-            .run(bookId, catId);
-        }
-      })();
+      bookService.replaceBookCategories(bookId, categoryIds as number[]);
     }
 
     return NextResponse.json({ book: updated });

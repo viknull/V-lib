@@ -1,8 +1,9 @@
 import { redirect } from 'next/navigation';
-import { getDb } from '@/libs/database';
+import { libraryService } from '@/services/libraryService';
+
+export const dynamic = 'force-dynamic';
 
 export default function LibraryLegacyPage() {
-  const db = getDb();
-  const first = db.prepare(`SELECT slug FROM libraries ORDER BY sort_order ASC, id ASC LIMIT 1`).get() as { slug: string } | undefined;
+  const first = libraryService.findFirst();
   redirect(first ? `/lib/${first.slug}` : '/lib/fiction');
 }

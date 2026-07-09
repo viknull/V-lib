@@ -12,6 +12,32 @@ export interface ReadingProgress {
   isCompleted?: boolean;
 }
 
+interface ReadingProgressRow {
+  user_id: number;
+  book_id: number;
+  location_cfi: string | null;
+  section_id: number | null;
+  section_index: number | null;
+  section_href: string | null;
+  fraction: number | null;
+  scroll_position: number | null;
+  is_completed: number | null;
+}
+
+function mapReadingProgress(row: ReadingProgressRow): ReadingProgress {
+  return {
+    userId: row.user_id,
+    bookId: row.book_id,
+    locationCfi: row.location_cfi ?? undefined,
+    sectionId: row.section_id ?? undefined,
+    sectionIndex: row.section_index ?? undefined,
+    sectionHref: row.section_href ?? undefined,
+    fraction: row.fraction ?? undefined,
+    scrollPosition: row.scroll_position ?? undefined,
+    isCompleted: !!row.is_completed,
+  };
+}
+
 export const progressService = {
   /**
    * Сохранить прогресс чтения
@@ -50,7 +76,8 @@ export const progressService = {
             fraction = COALESCE(?, fraction),
             scroll_position = COALESCE(?, scroll_position),
             is_completed = COALESCE(?, is_completed),
-            last_read_at = CURRENT_TIMESTAMP
+            finished_at = CASE WHEN ? = 1 THEN unixepoch() ELSE finished_at END,
+            last_read_at = unixepoch()
         WHERE user_id = ? AND book_id = ?
       `).run(
         progress.locationCfi,
@@ -59,7 +86,8 @@ export const progressService = {
         progress.sectionHref,
         progress.fraction,
         progress.scrollPosition,
-        progress.isCompleted ? 1 : 0,
+        progress.isCompleted == null ? null : (progress.isCompleted ? 1 : 0),
+        progress.isCompleted === true ? 1 : 0,
         progress.userId,
         progress.bookId
       );
@@ -67,17 +95,19 @@ export const progressService = {
       // Создаём новую запись
       db.prepare(`
         INSERT INTO reading_progress 
-        (user_id, book_id, location_cfi, section_id, section_index, section_href, fraction, scroll_position, started_at, last_read_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+        (user_id, book_id, location_cfi, section_id, section_index, section_href, fraction, scroll_position, is_completed, started_at, last_read_at, finished_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, unixepoch(), unixepoch(), CASE WHEN ? = 1 THEN unixepoch() ELSE NULL END)
       `).run(
         progress.userId,
         progress.bookId,
-        progress.locationCfi || null,
-        progress.sectionId || null,
-        progress.sectionIndex || null,
-        progress.sectionHref || null,
-        progress.fraction || 0,
-        progress.scrollPosition || 0
+        progress.locationCfi ?? null,
+        progress.sectionId ?? null,
+        progress.sectionIndex ?? null,
+        progress.sectionHref ?? null,
+        progress.fraction ?? 0,
+        progress.scrollPosition ?? 0,
+        progress.isCompleted ? 1 : 0,
+        progress.isCompleted ? 1 : 0
       );
     }
   },
@@ -90,47 +120,29 @@ export const progressService = {
     const progress = db.prepare(`
       SELECT * FROM reading_progress 
       WHERE user_id = ? AND book_id = ?
-    `).get(userId, bookId) as any;
+    `).get(userId, bookId) as ReadingProgressRow | undefined;
     
     if (!progress) return null;
-    
-    return {
-      userId: progress.user_id,
-      bookId: progress.book_id,
-      locationCfi: progress.location_cfi,
-      sectionId: progress.section_id,
-      sectionIndex: progress.section_index,
-      sectionHref: progress.section_href,
-      fraction: progress.fraction,
-      scrollPosition: progress.scroll_position,
-      isCompleted: !!progress.is_completed,
-    };
+
+    return mapReadingProgress(progress);
   },
   
   /**
    * Получить прогресс для нескольких книг (для библиотеки)
    */
   getProgressForBooks(userId: number, bookIds: number[]): Record<number, ReadingProgress> {
+    if (bookIds.length === 0) return {};
+
     const db = getDb();
     const placeholders = bookIds.map(() => '?').join(',');
     const progressList = db.prepare(`
       SELECT * FROM reading_progress 
       WHERE user_id = ? AND book_id IN (${placeholders})
-    `).all(userId, ...bookIds) as any[];
+    `).all(userId, ...bookIds) as ReadingProgressRow[];
     
     const result: Record<number, ReadingProgress> = {};
     for (const progress of progressList) {
-      result[progress.book_id] = {
-        userId: progress.user_id,
-        bookId: progress.book_id,
-        locationCfi: progress.location_cfi,
-        sectionId: progress.section_id,
-        sectionIndex: progress.section_index,
-        sectionHref: progress.section_href,
-        fraction: progress.fraction,
-        scrollPosition: progress.scroll_position,
-        isCompleted: !!progress.is_completed,
-      };
+      result[progress.book_id] = mapReadingProgress(progress);
     }
     
     return result;

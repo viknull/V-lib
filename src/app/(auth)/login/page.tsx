@@ -3,6 +3,8 @@
 import { useState } from 'react';
 import { MdLogin } from 'react-icons/md';
 import { usePageTitle } from '@/hooks/usePageTitle';
+import { cacheCurrentUser } from '@/hooks/useCurrentUser';
+import { loginUser } from '@/libs/authApi';
 
 export default function LoginPage() {
   usePageTitle('Вход');
@@ -17,17 +19,7 @@ export default function LoginPage() {
     setLoading(true);
 
     try {
-      const res = await fetch('/api/auth/login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ username, password }),
-      });
-
-      const data = await res.json();
-
-      if (!res.ok) {
-        throw new Error(data.error || 'Login failed');
-      }
+      cacheCurrentUser(await loginUser(username, password));
 
       // Используем window.location.href вместо router.push
       // чтобы cookie успела установиться до загрузки страницы

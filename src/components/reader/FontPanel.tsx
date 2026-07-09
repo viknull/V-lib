@@ -49,7 +49,7 @@ export default function FontPanel({ viewRef, onRegisterReset }: FontPanelProps) 
     ...getGoogleFontsByCategory('monospace'),
   ];
 
-  const handleReset = () => {
+  const handleReset = React.useCallback(() => {
     updateSetting('defaultFont', 'Serif');
     updateSetting('defaultFontSize', 16);
     updateSetting('minimumFontSize', 8);
@@ -58,11 +58,11 @@ export default function FontPanel({ viewRef, onRegisterReset }: FontPanelProps) 
     updateSetting('serifFont', 'Georgia');
     updateSetting('sansSerifFont', 'Arial');
     updateSetting('monospaceFont', 'Courier New');
-  };
+  }, [updateSetting]);
 
   React.useEffect(() => {
     onRegisterReset?.(handleReset);
-  }, []);
+  }, [handleReset, onRegisterReset]);
 
   return (
     <div className="my-4 w-full space-y-6">

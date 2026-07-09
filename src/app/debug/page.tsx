@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from 'react';
 import { Book, BookSection } from '@/types';
+import { fetchDebugBookData, fetchDebugBooks, fetchDebugSectionContent, saveDebugProgress } from './debugApi';
 
 /**
  * Страница для тестирования и отладки
@@ -22,9 +23,7 @@ export default function DebugPage() {
 
   const loadBooks = async () => {
     try {
-      const res = await fetch('/api/books');
-      const data = await res.json();
-      setBooks(data.books || []);
+      setBooks(await fetchDebugBooks());
     } catch (err) {
       setError('Failed to load books: ' + err);
     }
@@ -36,15 +35,9 @@ export default function DebugPage() {
     setError('');
 
     try {
-      // Загружаем секции
-      const sectionsRes = await fetch(`/api/books/${book.id}/sections`);
-      const sectionsData = await sectionsRes.json();
-      setSections(sectionsData.sections || []);
-
-      // Загружаем прогресс
-      const progressRes = await fetch(`/api/books/${book.id}/progress`);
-      const progressData = await progressRes.json();
-      setProgress(progressData.progress);
+      const data = await fetchDebugBookData(book.id!);
+      setSections(data.sections);
+      setProgress(data.progress);
     } catch (err) {
       setError('Failed to load book data: ' + err);
     } finally {
@@ -57,9 +50,7 @@ export default function DebugPage() {
     
     setLoading(true);
     try {
-      const res = await fetch(`/api/books/${selectedBook.id}/sections/${index}/content`);
-      const data = await res.json();
-      setSectionContent(data.content?.substring(0, 500) || 'No content');
+      setSectionContent(await fetchDebugSectionContent(selectedBook.id!, index));
     } catch (err) {
       setError('Failed to load section: ' + err);
     } finally {
@@ -71,21 +62,13 @@ export default function DebugPage() {
     if (!selectedBook) return;
     
     try {
-      await fetch(`/api/books/${selectedBook.id}/progress`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          cfi: `epubcfi(/6/${Math.floor(Math.random() * 10)}!/)`,
-          sectionIndex: Math.floor(Math.random() * sections.length),
-          fraction: Math.random(),
-          scrollPosition: Math.floor(Math.random() * 2000),
-        }),
+      const updatedProgress = await saveDebugProgress(selectedBook.id!, {
+        cfi: `epubcfi(/6/${Math.floor(Math.random() * 10)}!/)`,
+        sectionIndex: Math.floor(Math.random() * sections.length),
+        fraction: Math.random(),
+        scrollPosition: Math.floor(Math.random() * 2000),
       });
-      
-      // Перезагружаем прогресс
-      const progressRes = await fetch(`/api/books/${selectedBook.id}/progress`);
-      const progressData = await progressRes.json();
-      setProgress(progressData.progress);
+      setProgress(updatedProgress);
       
       alert('Progress saved successfully!');
     } catch (err) {
@@ -97,15 +80,11 @@ export default function DebugPage() {
     if (!selectedBook) return;
     
     try {
-      await fetch(`/api/books/${selectedBook.id}/progress`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          cfi: null,
-          sectionIndex: 0,
-          fraction: 0,
-          scrollPosition: 0,
-        }),
+      await saveDebugProgress(selectedBook.id!, {
+        cfi: null,
+        sectionIndex: 0,
+        fraction: 0,
+        scrollPosition: 0,
       });
       
       setProgress(null);

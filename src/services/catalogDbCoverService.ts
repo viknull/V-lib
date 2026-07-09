@@ -50,7 +50,6 @@ async function getFileHandleReaderClass(): Promise<new (path: string) => any> {
   const { open } = await import('fs/promises');
 
   class FileHandleReader extends zipLib.Reader<string> {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
     private fh: any = null;
     private readonly _path: string;
 
@@ -154,30 +153,30 @@ async function openZipArchive(zipPath: string): Promise<ArchiveCacheEntry | null
  * Reads a cover image from CatalogDB covers archive or directory.
  *
  * Priority:
- * 1. ZIP archive: {coversPath}/covers.zip → entry "{catalogId}.{ext}"
- * 2. 7z archive:  {coversPath}/covers.7z  → entry "{catalogId}.jpg"
- * 3. Direct file: {coversPath}/{coverPath} (from book metadata)
+ * 1. ZIP archive: {coversPath}/covers.zip → entry "{catalogId}.{ext}", then "{coverFilename}"
+ * 2. 7z archive:  {coversPath}/covers.7z  → entry "{catalogId}.jpg", then "{coverFilename}"
+ * 3. Direct file: {coversPath}/{coverFilename}
  * 4. Direct file: {coversPath}/{catalogId}.{ext}
  *
  * First call per archive reads central directory (random access, no full load);
  * subsequent calls resolve the entry from the cached index in O(1).
  *
- * @param coversPath - Directory configured as covers_path in source config
- * @param catalogId  - Book ID in the external catalog.db
- * @param coverPath  - Optional relative path from book metadata (may have subdirs)
+ * @param coversPath    - Directory configured as covers_path in source config
+ * @param catalogId     - Book ID in the external catalog.db
+ * @param coverFilename - Cover filename stored in book_source_catalog.cover_filename
  * @returns Raw image buffer (JPEG/PNG/…), or null if not found
  */
 export async function readCover(
   coversPath: string,
   catalogId: number,
-  coverPath?: string,
+  coverFilename?: string,
 ): Promise<Buffer | null> {
   // 1. ZIP archive (cached index — fast after first open)
   const zipPath = join(coversPath, 'covers.zip');
   const zipKnown = archiveCache.has(zipPath) || archiveInflight.has(zipPath);
   if (zipKnown || await pathExists(zipPath)) {
     if (!zipKnown) console.log(`${TAG} trying ZIP: ${zipPath} → catalogId=${catalogId}`);
-    const result = await readFromZip(zipPath, catalogId);
+    const result = await readFromZip(zipPath, catalogId, coverFilename);
     if (result) {
       console.log(`${TAG} found in ZIP: catalogId=${catalogId} (${result.length} bytes)`);
       return result;
@@ -189,18 +188,23 @@ export async function readCover(
   const sevenZPath = join(coversPath, 'covers.7z');
   if (await pathExists(sevenZPath)) {
     console.log(`${TAG} trying 7z: ${sevenZPath}`);
-    const result = await readFrom7z(sevenZPath, `${catalogId}.jpg`);
-    if (result) {
-      console.log(`${TAG} found in 7z: catalogId=${catalogId} (${result.length} bytes)`);
-      return result;
+    // Try catalogId first, then cover_filename
+    const entryNames = [`${catalogId}.jpg`];
+    if (coverFilename) entryNames.push(coverFilename);
+    for (const entryName of entryNames) {
+      const result = await readFrom7z(sevenZPath, entryName);
+      if (result) {
+        console.log(`${TAG} found in 7z: ${entryName} (${result.length} bytes)`);
+        return result;
+      }
     }
   }
 
-  // 3. Direct file from coverPath metadata (may include subdirectory)
-  if (coverPath) {
-    const fullPath = join(coversPath, coverPath);
+  // 3. Direct file by cover_filename
+  if (coverFilename) {
+    const fullPath = join(coversPath, coverFilename);
     if (await pathExists(fullPath)) {
-      console.log(`${TAG} found by coverPath: ${coverPath}`);
+      console.log(`${TAG} found by coverFilename: ${coverFilename}`);
       const { readFile } = await import('fs/promises');
       return readFile(fullPath);
     }
@@ -216,17 +220,20 @@ export async function readCover(
     }
   }
 
-  console.log(`${TAG} not found: catalogId=${catalogId}, coverPath=${coverPath ?? 'none'}`);
+  console.log(`${TAG} not found: catalogId=${catalogId}, coverFilename=${coverFilename ?? 'none'}`);
   return null;
 }
 
 // ─── Internal readers ─────────────────────────────────────────────────────────
 
-async function readFromZip(zipPath: string, catalogId: number): Promise<Buffer | null> {
+async function readFromZip(zipPath: string, catalogId: number, coverFilename?: string): Promise<Buffer | null> {
   const { Uint8ArrayWriter } = await import('@zip.js/zip.js');
 
-  // Try common image extensions in priority order
-  for (const name of [`${catalogId}.jpg`, `${catalogId}.jpeg`, `${catalogId}.png`, `${catalogId}.webp`]) {
+  // Try catalogId-based names first, then coverFilename if provided
+  const namesToTry = [`${catalogId}.jpg`, `${catalogId}.jpeg`, `${catalogId}.png`, `${catalogId}.webp`];
+  if (coverFilename && !namesToTry.includes(coverFilename)) namesToTry.push(coverFilename);
+
+  for (const name of namesToTry) {
     const entry = await getOrOpenZipEntry(zipPath, name);
     if (entry) {
       try {
@@ -243,7 +250,6 @@ async function readFromZip(zipPath: string, catalogId: number): Promise<Buffer |
 
 async function readFrom7z(archivePath: string, entryName: string): Promise<Buffer | null> {
   try {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
     const { path7za } = require('7zip-bin') as { path7za: string };
     const { stdout } = await execFileAsync(path7za, ['e', archivePath, entryName, '-so'], {
       maxBuffer: 32 * 1024 * 1024,

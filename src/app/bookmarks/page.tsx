@@ -3,24 +3,15 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { usePageTitle } from '@/hooks/usePageTitle';
-import { Book, ReadingListStatus, READING_LIST_STATUS_LABELS } from '@/types';
+import { ReadingListStatus, READING_LIST_STATUS_LABELS } from '@/types';
 import BookCard from '@/components/BookCard';
 import BookmarkButton from '@/components/BookmarkButton';
+import RawImage from '@/components/RawImage';
 import { useReadingListStore } from '@/store/readingListStore';
 import TopBar from '@/components/TopBar';
 import { MdBookmarks, MdMenuBook, MdSchedule, MdCheckCircle, MdClose, MdList } from 'react-icons/md';
 import BookListControls from '@/components/BookListControls';
-
-interface BookmarkBook extends Book {
-  readingListStatus: ReadingListStatus;
-  readingListUpdatedAt: number;
-  readingProgress: {
-    fraction: number;
-    sectionIndex?: number;
-    lastReadAt?: string;
-    isCompleted: boolean;
-  } | null;
-}
+import { fetchBookmarks, type BookmarkBook } from './bookmarksApi';
 
 const STATUS_TABS: { key: ReadingListStatus | 'all'; label: string; icon: React.ReactNode }[] = [
   { key: 'all', label: 'Все', icon: <MdList size={16} /> },
@@ -37,9 +28,11 @@ const STATUS_COLORS: Record<ReadingListStatus, string> = {
   not_interested: 'text-base-content/40',
 };
 
+const BOOKMARKS_LIMIT = 100;
+
 export default function BookmarksPage() {
   const router = useRouter();
-  const { statusMap, setStatus, removeStatus } = useReadingListStore();
+  const { statusMap, removeStatus } = useReadingListStore();
   usePageTitle('Закладки');
 
   const [books, setBooks] = useState<BookmarkBook[]>([]);
@@ -55,7 +48,6 @@ export default function BookmarksPage() {
     typeof window !== 'undefined' ? ((localStorage.getItem('bookmarks_viewMode') as 'grid' | 'list') ?? 'grid') : 'grid'
   );
   const [page, setPage] = useState(1);
-  const LIMIT = 100;
 
   const searchTimeout = useRef<ReturnType<typeof setTimeout> | null>(null);
   const abortRef = useRef<AbortController | null>(null);
@@ -67,20 +59,16 @@ export default function BookmarksPage() {
     setLoading(true);
 
     try {
-      const params = new URLSearchParams({
-        page: String(page),
-        limit: String(LIMIT),
+      const data = await fetchBookmarks({
+        page,
+        limit: BOOKMARKS_LIMIT,
         sortBy,
         q: debouncedQuery,
-      });
-      if (activeStatus !== 'all') params.set('status', activeStatus);
-
-      const res = await fetch(`/api/reading-list?${params}`, { signal: controller.signal });
-      if (!res.ok) throw new Error();
-      const data = await res.json();
+        status: activeStatus === 'all' ? undefined : activeStatus,
+      }, controller.signal);
       if (!controller.signal.aborted) {
-        setBooks(data.books ?? []);
-        setTotal(data.total ?? 0);
+        setBooks(data.books);
+        setTotal(data.total);
       }
     } catch (e) {
       if ((e as Error).name === 'AbortError') return;
@@ -89,10 +77,12 @@ export default function BookmarksPage() {
     }
   }, [page, sortBy, debouncedQuery, activeStatus]);
 
-  useEffect(() => { loadBooks(); }, [loadBooks]);
+  useEffect(() => { loadBooks(); }, [loadBooks, statusMap]);
 
-  // Reload when statusMap changes (user toggled bookmark elsewhere)
-  useEffect(() => { loadBooks(); }, [statusMap]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => () => {
+    if (searchTimeout.current) clearTimeout(searchTimeout.current);
+    abortRef.current?.abort();
+  }, []);
 
   const handleSearchChange = (value: string) => {
     setSearchQuery(value);
@@ -109,9 +99,8 @@ export default function BookmarksPage() {
   };
 
   const handleBookClick = useCallback((bookId: number) => {
-    const book = books.find((b) => b.id === bookId);
     router.push(`/library/book/${bookId}`);
-  }, [books, router]);
+  }, [router]);
 
   // Не удаляем книгу из БД, просто убираем из закладок
   const handleDelete = useCallback(async (bookId: number) => {
@@ -121,7 +110,7 @@ export default function BookmarksPage() {
     setTotal((t) => t - 1);
   }, [removeStatus]);
 
-  const totalPages = Math.ceil(total / LIMIT);
+  const totalPages = Math.ceil(total / BOOKMARKS_LIMIT);
 
   const statusCounts = books.reduce<Record<string, number>>((acc, b) => {
     acc[b.readingListStatus] = (acc[b.readingListStatus] ?? 0) + 1;
@@ -255,7 +244,7 @@ export default function BookmarksPage() {
                   onClick={() => handleBookClick(book.id!)}
                 >
                   <div className="w-full h-full">
-                    <img
+                    <RawImage
                       src={`/api/covers/${book.id}`}
                       alt={book.title}
                       className="absolute inset-0 w-full h-full object-cover"

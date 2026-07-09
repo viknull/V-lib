@@ -19,15 +19,9 @@ export const googleFonts: GoogleFontConfig[] = [
   { family: 'PT Mono', weights: '', category: 'monospace' },
 ];
 
-/** Build a single Google Fonts CSS URL for all fonts */
-export function getGoogleFontsUrl(): string {
-  const families = googleFonts
-    .map(f => {
-      const name = f.family.replace(/ /g, '+');
-      return f.weights ? `family=${name}:${f.weights}` : `family=${name}`;
-    })
-    .join('&');
-  return `https://fonts.googleapis.com/css2?${families}&display=swap`;
+/** Public path to the locally mirrored Google Fonts stylesheet. */
+export function getLocalFontsCssUrl(): string {
+  return '/fonts/google/fonts.css';
 }
 
 /** Get font names by category */

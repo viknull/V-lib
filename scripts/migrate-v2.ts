@@ -280,6 +280,7 @@ console.log('\n--- Data migration ---\n');
         const config = JSON.stringify({
           inpx_file: src.inpx_file,
           archives_path: src.archives_path,
+          library_id: src.library_id,
         });
         const syncAt = src.last_imported_at ? Math.floor(new Date(src.last_imported_at).getTime() / 1000) : null;
         const createdAt = src.created_at ? Math.floor(new Date(src.created_at).getTime() / 1000) : Math.floor(Date.now() / 1000);

@@ -559,17 +559,47 @@ const _map: Array<[string[], NormalizedGenre]> = [
 // ─── Genres to move to tags (format/type, not genre) ─────────────────────────
 
 const MOVE_TO_TAGS: Set<string> = new Set([
-  'УЧЕБНЫЕ ПОСОБИЯ, САМОУЧИТЕЛИ',
   'ЗАРУБЕЖНАЯ ОБРАЗОВАТЕЛЬНАЯ ЛИТЕРАТУРА, ЗАРУБЕЖНАЯ ПРИКЛАДНАЯ,  НАУЧНО-ПОПУЛЯРНАЯ  ЛИТЕРАТУРА',
   'УЧЕБНО-МЕТОДИЧЕСКОЕ',
   'РАБОТА В MICROSOFT OFFICE / OPENOFFICE',
   'КОНТРОЛЬНЫЕ РАБОТЫ, PГР, РЕШЕНИЯ ЗАДАЧ',
 ].map(s => s.toUpperCase()));
 
+const JUNK_EXACT: Set<string> = new Set([
+  'NONE',
+  'NULL',
+  'UNDEFINED',
+  'N/A',
+  'NA',
+  'IT EBOOKS',
+  'EBOOKS',
+  'WWW.ALLITEBOOKS.COM',
+  'WWW.IT-EBOOKS.INFO',
+  'WWW.EBOOK3000.COM',
+  'WWW.TECH-JOURNALS.RU',
+  'WWW.EBOOKS-IT.ORG',
+  '_CHANNEL_POST',
+  '_COURSE',
+  '_JOB_POST',
+  '_TASK_POST',
+  '_VIDEO',
+  'ЗАДАЧНИК',
+  'ЗАДАЧИ',
+  'УЧЕБНИК',
+  'УЧЕБНЫЕ ПОСОБИЯ, САМОУЧИТЕЛИ',
+  'БИБЛИОТЕКА',
+  'ПОДБОРКА',
+  'ПОДБОРКА_КНИГ',
+  'САМОУЧИТЕЛЬ',
+  'СПРАВОЧНИК',
+].map(s => s.toUpperCase()));
+
 // ─── Junk patterns — discard entirely ────────────────────────────────────────
 
 const JUNK_PATTERNS: RegExp[] = [
   /^https?:\/\//i,                              // URLs
+  /^www\./i,                                    // site names
+  /\b(?:allitebooks|it-ebooks|ebook3000|ebooks-it)\b/i,
   /^(journal-off|natahaus|avaxhome|avxhome)/i,  // site names
   /INDIRECTOBJECT/i,                             // PDF artifacts
   /КОНКУРСDS/i,                                  // typo garbage
@@ -594,6 +624,13 @@ const JUNK_PATTERNS: RegExp[] = [
   /^4D$/i,
   /^296$/,                                       // stray id
   /^JAVASCRIPTЖ/i,                               // typo with Ж instead of comma — handled in map but also junk if not caught
+  /^ISBN(?:-1[03])?:/i,
+  /\bISBN(?:-1[03])?:?\s*97[89]/i,
+  /\.(?:pdf|djvu?|epub|fb2|mobi|docx?|rtf|txt|zip|rar)$/i,
+  /(?:^|\s)(?:19|20)\d{2}\s*[.—-]\s*\d+\s*(?:с|стр|pp)\.?$/i,
+  /\n/,
+  /^(?:книга|автор|издательство|формат|качество|язык)\b/i,
+  /\b(?:книга будет полезна|вы узнаете|прочитав эту книгу|посвящена вопросам|познакомитесь|поможет понять)\b/i,
 ];
 
 // ─── Build lookup map ────────────────────────────────────────────────────────
@@ -622,6 +659,8 @@ export function normalizeCatalogGenre(raw: string): NormResult {
 
   const upper = trimmed.toUpperCase();
 
+  if (JUNK_EXACT.has(upper)) return { mapped: null, tag: null };
+
   // 1. Exact lookup in curated map
   const mapped = GENRE_MAP.get(upper);
   if (mapped) return { mapped, tag: null };
@@ -645,12 +684,42 @@ export function normalizeCatalogGenre(raw: string): NormResult {
 
   // 7. Fallback: keep as-is in "Разное" group if it looks reasonable
   //    (mixed case, not too long, no obvious garbage chars)
-  if (trimmed.length <= 60 && /^[\p{L}\p{N}\s.,\-—:()\/&']+$/u.test(trimmed)) {
+  if (isValidGenreCandidate(trimmed)) {
     return { mapped: { genre: trimmed, group: G.MISC }, tag: null };
   }
 
   // 8. Too long or weird chars → discard
   return { mapped: null, tag: null };
+}
+
+export function isValidGenreCandidate(raw: string | null | undefined): boolean {
+  if (!raw) return false;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length < 2) return false;
+
+  const upper = trimmed.toUpperCase();
+  if (JUNK_EXACT.has(upper)) return false;
+  if (GENRE_MAP.has(upper)) return true;
+  if (MOVE_TO_TAGS.has(upper)) return false;
+
+  for (const re of JUNK_PATTERNS) {
+    if (re.test(trimmed)) return false;
+  }
+
+  if (/^\d+$/.test(trimmed)) return false;
+  if (/^[0-9a-f)(\[\]]{5,}$/i.test(trimmed)) return false;
+  if (trimmed.length > 60) return false;
+  if (/[\r\n]/.test(trimmed)) return false;
+  if (!/[а-яёa-z]/i.test(trimmed)) return false;
+  if (!/^[\p{L}\p{N}\s.,\-—:()\/&'+#]+$/u.test(trimmed)) return false;
+  if (/^www\.|https?:\/\//i.test(trimmed)) return false;
+  if (/\b(?:ISBN|ISSN)\b/i.test(trimmed)) return false;
+  if ((trimmed.match(/[.!?]/g) || []).length > 1) return false;
+
+  const words = trimmed.split(/\s+/).filter(Boolean);
+  if (words.length > 7 && !/[\/&+#]/.test(trimmed)) return false;
+
+  return true;
 }
 
 function isTagLike(name: string): boolean {

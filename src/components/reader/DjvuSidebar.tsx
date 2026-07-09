@@ -2,6 +2,7 @@
 
 import React, { useRef, useState, useEffect, memo } from 'react';
 import { MdClose } from 'react-icons/md';
+import RawImage from '@/components/RawImage';
 
 // ─── Типы ────────────────────────────────────────────────────────────────────
 
@@ -16,7 +17,9 @@ interface DjvuSidebarProps {
   onClose: () => void;
   tab: 'pages' | 'outline';
   onTabChange: (tab: 'pages' | 'outline') => void;
-  worker: any | null;          // DjVu.Worker instance
+  fetchPage: (pageNum: number) => Promise<{ url: string; width: number; height: number; dpi: number } | null>;
+  getFromCache: (pageNum: number) => { url: string; width: number; height: number; dpi: number } | undefined;
+  getActivePage: () => number;
   totalPages: number;
   currentPage: number;
   outline: DjvuBookmark[];
@@ -29,50 +32,40 @@ interface DjvuSidebarProps {
 const THUMB_WIDTH = 120;
 
 const DjvuThumbnail = memo(function DjvuThumbnail({
-  worker, pageNum, isActive, onClick,
+  fetchPage, getFromCache, pageNum, isActive, onClick,
 }: {
-  worker: any;
+  fetchPage: (pageNum: number) => Promise<{ url: string; width: number; height: number } | null>;
+  getFromCache: (pageNum: number) => { url: string; width: number; height: number } | undefined;
   pageNum: number;
   isActive: boolean;
   onClick: () => void;
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
-  const canvasRef = useRef<HTMLCanvasElement>(null);
-  const [rendered, setRendered] = useState(false);
-  const [height, setHeight] = useState(160);
+  const [imgUrl, setImgUrl] = useState<string | null>(() => getFromCache(pageNum)?.url ?? null);
+  const [height, setHeight] = useState(() => {
+    const cached = getFromCache(pageNum);
+    return cached ? Math.round(cached.height * (THUMB_WIDTH / cached.width)) : 160;
+  });
 
   useEffect(() => {
     const el = containerRef.current;
-    if (!el || !worker) return;
+    if (!el) return;
+
+    if (getFromCache(pageNum)) return;
 
     let mounted = true;
-
     const observer = new IntersectionObserver(
       async (entries) => {
         if (!entries[0].isIntersecting) return;
         observer.disconnect();
         try {
-          const [imageData, dpi] = await worker.run(
-            worker.doc.getPage(pageNum).getImageData(),
-            worker.doc.getPage(pageNum).getDpi(),
-          );
-          if (!mounted) return;
-
-          // Scale thumbnail to THUMB_WIDTH
-          const scale = THUMB_WIDTH / imageData.width;
-          const thumbH = Math.round(imageData.height * scale);
-
-          const canvas = canvasRef.current;
-          if (!canvas) return;
-
-          // Draw at native size, then scale via CSS
-          canvas.width = imageData.width;
-          canvas.height = imageData.height;
-          canvas.getContext('2d')!.putImageData(imageData, 0, 0);
-          setHeight(thumbH);
-          setRendered(true);
+          const entry = await fetchPage(pageNum);
+          if (!mounted || !entry) return;
+          const scale = THUMB_WIDTH / entry.width;
+          setHeight(Math.round(entry.height * scale));
+          setImgUrl(entry.url);
         } catch {
-          // Task cancelled or error — observer already disconnected, thumbnail stays as placeholder
+          // thumbnail stays as placeholder
         }
       },
       { threshold: 0.05 },
@@ -82,7 +75,7 @@ const DjvuThumbnail = memo(function DjvuThumbnail({
       mounted = false;
       observer.disconnect();
     };
-  }, [worker, pageNum]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [fetchPage, getFromCache, pageNum]);
 
   return (
     <div
@@ -96,11 +89,12 @@ const DjvuThumbnail = memo(function DjvuThumbnail({
         className="bg-white shadow-sm overflow-hidden rounded-sm"
         style={{ width: THUMB_WIDTH, height, minHeight: 60 }}
       >
-        {rendered ? (
-          <canvas
-            ref={canvasRef}
-            className="block"
-            style={{ width: '100%', height: '100%', imageRendering: 'auto' }}
+        {imgUrl ? (
+          <RawImage
+            src={imgUrl}
+            alt={`Page ${pageNum}`}
+            className="block w-full h-full"
+            style={{ imageRendering: 'auto' }}
           />
         ) : (
           <div className="w-full h-full bg-base-200 animate-pulse" />
@@ -150,7 +144,8 @@ function OutlineTree({
 
 export default function DjvuSidebar({
   isOpen, onClose, tab, onTabChange,
-  worker, totalPages, currentPage,
+  fetchPage, getFromCache,
+  totalPages, currentPage,
   outline, onPageSelect, onOutlineSelect,
 }: DjvuSidebarProps) {
   const pagesRef = useRef<HTMLDivElement>(null);
@@ -198,10 +193,11 @@ export default function DjvuSidebar({
             ref={pagesRef}
             className={`grid grid-cols-2 gap-1 p-2 ${tab === 'pages' ? '' : 'hidden'}`}
           >
-            {worker && Array.from({ length: totalPages }, (_, i) => i + 1).map((n) => (
+            {Array.from({ length: totalPages }, (_, i) => i + 1).map((n) => (
               <div key={n} data-active={n === currentPage ? 'true' : 'false'}>
                 <DjvuThumbnail
-                  worker={worker}
+                  fetchPage={fetchPage}
+                  getFromCache={getFromCache}
                   pageNum={n}
                   isActive={n === currentPage}
                   onClick={() => { onPageSelect(n); onClose(); }}

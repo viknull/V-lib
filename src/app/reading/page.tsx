@@ -2,13 +2,11 @@
 
 import { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
-import { Book, ReadingProgress } from '@/types';
+import { ReadingProgress } from '@/types';
 import { MdBook, MdPlayArrow } from 'react-icons/md';
 import { usePageTitle } from '@/hooks/usePageTitle';
-
-interface ReadingBook extends Book {
-  progress?: ReadingProgress;
-}
+import RawImage from '@/components/RawImage';
+import { fetchReadingBooks, type ReadingBook } from './readingApi';
 
 export default function ReadingPage() {
   usePageTitle('Читаю');
@@ -17,40 +15,25 @@ export default function ReadingPage() {
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
-    loadReadingBooks();
-  }, []);
+    let cancelled = false;
 
-  const loadReadingBooks = async () => {
-    try {
-      // Загружаем все книги
-      const booksRes = await fetch('/api/books');
-      if (!booksRes.ok) throw new Error('Failed to load books');
-      const booksData = await booksRes.json();
-      
-      // Для каждой книги загружаем прогресс
-      const booksWithProgress = await Promise.all(
-        (booksData.books || []).map(async (book: Book) => {
-          const progressRes = await fetch(`/api/books/${book.id}/progress`);
-          const progressData = await progressRes.json();
-          return {
-            ...book,
-            progress: progressData.progress,
-          };
-        })
-      );
-
-      // Фильтруем только читаемые (не завершённые)
-      const reading = booksWithProgress.filter(
-        (b: ReadingBook) => b.progress && !b.progress.isCompleted
-      );
-
-      setBooks(reading);
-    } catch (error) {
-      console.error('Error loading reading books:', error);
-    } finally {
-      setLoading(false);
+    async function loadReadingBooks() {
+      try {
+        const readingBooks = await fetchReadingBooks();
+        if (!cancelled) setBooks(readingBooks);
+      } catch (error) {
+        console.error('Error loading reading books:', error);
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
     }
-  };
+
+    void loadReadingBooks();
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const handleContinueReading = (bookId: number) => {
     router.push(`/reader/${bookId}`);
@@ -102,7 +85,7 @@ export default function ReadingPage() {
                   {/* Обложка */}
                   <div className="relative w-20 h-28 flex-shrink-0 bg-base-200 rounded">
                     {book.coverPath ? (
-                      <img
+                      <RawImage
                         src={`/api/books/${book.id}/cover`}
                         alt={book.title}
                         className="w-full h-full object-cover rounded"

@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import { Library } from '@/types/library';
+import { fetchLibrariesList } from '@/libs/librariesApi';
 
 interface LibrariesState {
   libraries: Library[];
@@ -30,9 +31,7 @@ export const useLibrariesStore = create<LibrariesState>((set, get) => ({
 
     set({ loading: true });
     try {
-      const res = await fetch('/api/libraries');
-      const data = await res.json();
-      const libraries: Library[] = data.libraries || [];
+      const libraries = await fetchLibrariesList();
       set({ libraries, loaded: true, loading: false });
       return libraries;
     } catch {

@@ -1,35 +1,35 @@
 'use client';
 
 import clsx from 'clsx';
-import Link from 'next/link';
 import { usePathname } from 'next/navigation';
-import { useState, useEffect } from 'react';
-import { MdSettings, MdLogout, MdAdminPanelSettings, MdBookmarks } from 'react-icons/md';
+import { useState } from 'react';
+import dynamic from 'next/dynamic';
+import { MdSettings, MdAdminPanelSettings, MdBookmarks, MdCloudDone, MdLibraryBooks } from 'react-icons/md';
 import { useLibraryFiltersStore } from '@/store/libraryFiltersStore';
 import { useLibrariesStore } from '@/store/librariesStore';
+import { useCurrentUser } from '@/hooks/useCurrentUser';
 import FilterPanel from '@/components/FilterPanel';
 import LibrarySwitcher from '@/components/LibrarySwitcher';
+import PwaInstallButton from '@/components/PwaInstallButton';
+
+const SettingsDialog = dynamic(() => import('@/components/reader/SettingsDialog'), {
+  ssr: false,
+});
 
 interface SidebarProps {
   isOpen: boolean;
   onClose: () => void;
-  onLogout: () => void;
 }
 
-export default function Sidebar({ isOpen, onClose, onLogout }: SidebarProps) {
+export default function Sidebar({ isOpen, onClose }: SidebarProps) {
   const pathname = usePathname();
   const isLibraryRoute = pathname.startsWith('/library') || pathname.startsWith('/lib/');
-  const [isAdmin, setIsAdmin] = useState(false);
+  const isOfflineRoute = pathname === '/offline';
+  const [isSettingsOpen, setIsSettingsOpen] = useState(false);
+  const { isAdmin, isReady: isUserReady } = useCurrentUser();
   const librarySlug = pathname.match(/^\/lib\/([^/]+)/)?.[1];
   const { libraries } = useLibrariesStore();
   const currentLibrary = librarySlug ? libraries.find(l => l.slug === librarySlug) : undefined;
-
-  useEffect(() => {
-    fetch('/api/auth/me')
-      .then((r) => r.json())
-      .then((d) => setIsAdmin(d.user?.username === 'admin'))
-      .catch(() => {});
-  }, []);
 
   const {
     selectedGenres, selectedAuthors, selectedSeries, selectedTags,
@@ -38,9 +38,9 @@ export default function Sidebar({ isOpen, onClose, onLogout }: SidebarProps) {
   } = useLibraryFiltersStore();
 
   const navItems = [
+    { href: '/library', label: 'Каталог', icon: MdLibraryBooks },
     { href: '/bookmarks', label: 'Закладки', icon: MdBookmarks },
-    { href: '/settings', label: 'Настройки', icon: MdSettings },
-    ...(isAdmin ? [{ href: '/admin', label: 'Администрирование', icon: MdAdminPanelSettings }] : []),
+    { href: '/offline', label: 'Офлайн', icon: MdCloudDone },
   ];
 
   return (
@@ -61,26 +61,30 @@ export default function Sidebar({ isOpen, onClose, onLogout }: SidebarProps) {
       )}>
         {/* Логотип */}
         <div className="h-16 flex items-center px-6 border-b border-base-200 flex-shrink-0">
-          <Link href="/library" className="text-xl font-bold text-primary">
+          <a href="/library" className="text-xl font-bold text-primary">
             📚 BookLib
-          </Link>
+          </a>
         </div>
 
         {/* Навигация + фильтры (скролл) */}
         <div className="flex-1 overflow-y-auto">
           {/* Переключатель библиотек */}
+          {!isOfflineRoute && (
           <div className="pt-3">
             <LibrarySwitcher />
           </div>
+          )}
 
           <div className="mx-4 border-t border-base-200 my-2" />
 
           <nav className="px-4 pb-2 space-y-1">
             {navItems.map((item) => {
               const Icon = item.icon;
-              const isActive = pathname === item.href;
+              const isActive = item.href === '/library'
+                ? pathname.startsWith('/library') || pathname.startsWith('/lib/')
+                : pathname === item.href;
               return (
-                <Link
+                <a
                   key={item.href}
                   href={item.href}
                   className={clsx(
@@ -92,9 +96,39 @@ export default function Sidebar({ isOpen, onClose, onLogout }: SidebarProps) {
                 >
                   <Icon size={20} />
                   <span className="font-medium">{item.label}</span>
-                </Link>
+                </a>
               );
             })}
+            {isAdmin ? (
+              <a
+                href="/admin"
+                className={clsx(
+                  'flex items-center gap-3 px-4 py-2.5 rounded-lg transition-colors',
+                  pathname === '/admin'
+                    ? 'bg-primary text-primary-content'
+                    : 'hover:bg-base-200'
+                )}
+              >
+                <MdAdminPanelSettings size={20} />
+                <span className="font-medium">Администрирование</span>
+              </a>
+            ) : !isUserReady ? (
+              <div
+                aria-hidden="true"
+                className="flex items-center gap-3 px-4 py-2.5 rounded-lg invisible"
+              >
+                <MdAdminPanelSettings size={20} />
+                <span className="font-medium">Администрирование</span>
+              </div>
+            ) : null}
+            <button
+              className="flex w-full items-center gap-3 px-4 py-2.5 rounded-lg transition-colors hover:bg-base-200"
+              onClick={() => setIsSettingsOpen(true)}
+            >
+              <MdSettings size={20} />
+              <span className="font-medium">Настройки</span>
+            </button>
+            <PwaInstallButton />
           </nav>
 
           {/* Фильтры — только на страницах библиотеки */}
@@ -123,17 +157,12 @@ export default function Sidebar({ isOpen, onClose, onLogout }: SidebarProps) {
           )}
         </div>
 
-        {/* Низ панели */}
-        <div className="flex-shrink-0 p-4 border-t border-base-200">
-          <button
-            onClick={onLogout}
-            className="flex items-center gap-3 px-4 py-2.5 w-full rounded-lg hover:bg-error hover:text-error-content transition-colors"
-          >
-            <MdLogout size={20} />
-            <span className="font-medium">Выйти</span>
-          </button>
-        </div>
       </aside>
+
+      <SettingsDialog
+        isOpen={isSettingsOpen}
+        onClose={() => setIsSettingsOpen(false)}
+      />
     </>
   );
 }

@@ -17,8 +17,7 @@
 
 import { readFile, mkdir, writeFile, rm } from 'fs/promises';
 import { existsSync } from 'fs';
-import { join, dirname } from 'path';
-import { fileURLToPath } from 'url';
+import { join } from 'path';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { tmpdir } from 'os';
@@ -26,9 +25,6 @@ import { randomBytes } from 'crypto';
 import { BlobReader, ZipReader, Uint8ArrayWriter, TextWriter } from '@zip.js/zip.js';
 
 const execFileAsync = promisify(execFile);
-
-const __filename = fileURLToPath(import.meta.url);
-const __dirname  = dirname(__filename);
 
 // ─── CLI args ─────────────────────────────────────────────────────────────────
 

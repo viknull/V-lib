@@ -1,4 +1,26 @@
 /**
+ * Опции для извлечения метаданных
+ */
+export interface ExtractOptions {
+  /** Пропустить извлечение обложки (если она уже есть в кэше) */
+  skipCover?: boolean;
+  /** Путь к файлу на диске (для Node.js извлечения обложки) */
+  filePath?: string;
+  /** Куда сохранять извлечённую обложку (Node.js) */
+  coversPath?: string;
+  /** Уже загруженный буфер файла — позволяет избежать лишних копий в import pipeline */
+  buffer?: Buffer;
+  /** Профиль извлечения: быстрый импорт, полный импорт или интерактивный сценарий */
+  profile?: 'import-fast' | 'import-full' | 'interactive';
+  /** Максимум страниц для текстового fallback */
+  maxTextPages?: number;
+  /** Максимум страниц для поиска обложки */
+  maxCoverPages?: number;
+  /** Включить подробные логи экстрактора */
+  debug?: boolean;
+}
+
+/**
  * Базовый интерфейс для всех парсеров метаданных
  */
 export interface BookMetadata {
@@ -13,6 +35,8 @@ export interface BookMetadata {
   seriesIndex?: number;
   tags?: string[];
   coverImage?: Blob;
+  coverFileName?: string;
+  coverSavedPath?: string; // Полный путь к сохранённной обложке на диске
   subjects?: string[];
   pageCount?: number;
   fileSize?: number;
@@ -25,8 +49,9 @@ export abstract class BaseMetadataExtractor {
   /**
    * Извлечь метаданные из файла
    * @param file - Файл книги
+   * @param options - Опции извлечения
    */
-  abstract extract(file: File): Promise<BookMetadata>;
+  abstract extract(file: File, options?: ExtractOptions): Promise<BookMetadata>;
 
   /**
    * Очистить текст от HTML/XML тегов (работает и в Node.js, и в браузере)

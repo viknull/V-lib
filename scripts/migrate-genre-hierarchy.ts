@@ -101,6 +101,8 @@ db.transaction(() => {
     upsertFb2.run(displayName, code);
   }
 })();
+console.log(`  ✓ ${inserted} parent groups inserted`);
+console.log(`  ✓ ${updated} child genres inserted/updated`);
 
 // ─── Backfill parent_id from group_name for existing genres ──────────────────
 

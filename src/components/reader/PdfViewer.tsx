@@ -5,6 +5,7 @@ import { useRouter } from 'next/navigation';
 import { Book } from '@/types';
 import { useProgressTracker } from '@/components/ProgressTracker';
 import { useReaderSettings } from '@/hooks/useReaderSettings';
+import { resolveBookArrayBuffer } from '@/offline/bookAssetResolver';
 import SettingsDialog from '@/components/reader/SettingsDialog';
 import PdfSidebar, { PdfOutlineItem } from '@/components/reader/PdfSidebar';
 import {
@@ -12,27 +13,16 @@ import {
   MdArrowBack, MdArrowForward,
   MdAdd, MdRemove,
   MdCropPortrait, MdMenuBook, MdOutlineBook,
+  MdFullscreen, MdFullscreenExit,
 } from 'react-icons/md';
-function IconScrollVertical({ size = 20 }: { size?: number }) {
-  return (
-    <svg width={size} height={size} viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" xmlns="http://www.w3.org/2000/svg">
-      {/* Верхняя страница — без верхней и нижней грани */}
-      <line x1="4" y1="2" x2="4" y2="9" />
-      <line x1="16" y1="2" x2="16" y2="9" />
-      {/* Разрыв между страницами */}
-      <line x1="4" y1="9" x2="16" y2="9" />
-      <line x1="4" y1="11" x2="16" y2="11" />
-      {/* Нижняя страница — без верхней и нижней грани */}
-      <line x1="4" y1="11" x2="4" y2="18" />
-      <line x1="16" y1="11" x2="16" y2="18" />
-    </svg>
-  );
-}
+import { IconScrollVertical } from '@/components/reader/icons';
+import ReaderProgressBar from '@/components/reader/ReaderProgressBar';
 
 // ─── Типы ────────────────────────────────────────────────────────────────────
 
 interface PdfViewerProps {
   book: Book;
+  format?: string;
   onProgress?: (progress: { cfi: string; fraction: number; sectionId: number }) => void;
   onLoad?: () => void;
 }
@@ -100,7 +90,7 @@ const spreadModeToNum: Record<string, number> = {
 
 // ─── Компонент ───────────────────────────────────────────────────────────────
 
-export default function PdfViewer({ book, onProgress, onLoad }: PdfViewerProps) {
+export default function PdfViewer({ book, format, onProgress, onLoad }: PdfViewerProps) {
   const router = useRouter();
   const containerRef = useRef<HTMLDivElement>(null);
   const viewerDivRef = useRef<HTMLDivElement>(null);
@@ -121,9 +111,23 @@ export default function PdfViewer({ book, onProgress, onLoad }: PdfViewerProps) 
   // Нужен для определения overflow: viewSettings.pdfZoom устаревает после нажатия +/−.
   const [activePreset, setActivePreset] = useState<string>('page-width');
 
+  const [zoomDropdownOpen, setZoomDropdownOpen] = useState(false);
+  const zoomDropdownRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!zoomDropdownOpen) return;
+    const close = (e: MouseEvent) => {
+      if (zoomDropdownRef.current && !zoomDropdownRef.current.contains(e.target as Node))
+        setZoomDropdownOpen(false);
+    };
+    document.addEventListener('mousedown', close);
+    return () => document.removeEventListener('mousedown', close);
+  }, [zoomDropdownOpen]);
+
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [sidebarTab, setSidebarTab] = useState<'pages' | 'outline'>('pages');
   const [outlineTree, setOutlineTree] = useState<PdfOutlineItem[]>([]);
+  const [isFullscreen, setIsFullscreen] = useState(false);
 
   const { viewSettings, updateSetting, isSettingsDialogOpen, openSettingsDialog, closeSettingsDialog } =
     useReaderSettings(undefined, settingsViewRef);
@@ -254,11 +258,7 @@ export default function PdfViewer({ book, onProgress, onLoad }: PdfViewerProps) 
         if (!mounted) return;
 
         // ── Загружаем файл ───────────────────────────────────────────────────
-        const resp = await fetch(`/api/books/${book.id}/file`);
-        if (!resp.ok) throw new Error('Не удалось загрузить файл');
-        if (!mounted) return;
-
-        const arrayBuffer = await resp.arrayBuffer();
+        const arrayBuffer = await resolveBookArrayBuffer(book, format);
         if (!mounted) return;
 
         const pdf = await pdfjsLib.getDocument({
@@ -334,10 +334,7 @@ export default function PdfViewer({ book, onProgress, onLoad }: PdfViewerProps) 
     if (!pdfViewerRef.current || loading) return;
     applyPdfSettings(pdfViewerRef.current, viewSettings);
   }, [
-    viewSettings.pdfZoom, viewSettings.pdfRotation,
-    viewSettings.pdfBrightness, viewSettings.pdfContrast,
-    viewSettings.pdfScrollMode, viewSettings.pdfSpreadMode,
-    loading, applyPdfSettings,
+    viewSettings, loading, applyPdfSettings,
   ]);
 
   // ─── Загрузка outline ──────────────────────────────────────────────────────
@@ -407,6 +404,20 @@ export default function PdfViewer({ book, onProgress, onLoad }: PdfViewerProps) 
     requestAnimationFrame(() => pdfViewerRef.current?.update());
   }, [updateSetting]);
 
+  const toggleFullscreen = useCallback(() => {
+    if (!document.fullscreenElement) {
+      document.documentElement.requestFullscreen();
+    } else {
+      document.exitFullscreen();
+    }
+  }, []);
+
+  useEffect(() => {
+    const handler = () => setIsFullscreen(!!document.fullscreenElement);
+    document.addEventListener('fullscreenchange', handler);
+    return () => document.removeEventListener('fullscreenchange', handler);
+  }, []);
+
   const handleSpreadToggle = useCallback(() => {
     const cur = viewSettings.pdfSpreadMode ?? 'none';
     updateSetting('pdfSpreadMode', cur === 'none' ? 'odd' : 'none');
@@ -445,16 +456,16 @@ export default function PdfViewer({ book, onProgress, onLoad }: PdfViewerProps) 
 
       {/* ── Header ─────────────────────────────────────────────────────────── */}
       {viewSettings.showHeader && (
-        <div className="absolute top-0 left-0 right-0 h-14 bg-base-100 shadow-md z-30 flex items-center px-2 gap-1">
+        <div className="absolute top-0 left-0 right-0 h-14 bg-base-100 shadow-md z-30 flex items-center px-2 gap-1" onMouseDown={(e) => e.preventDefault()}>
 
           {/* Назад */}
-          <button className="btn btn-ghost btn-square flex-shrink-0" onClick={() => router.back()} title="Назад">
+          <button tabIndex={-1} className="btn btn-ghost btn-square flex-shrink-0" onClick={() => router.back()} title="Назад">
             <MdHome size={22} />
           </button>
 
           {/* TOC / Sidebar */}
           <button
-            className="btn btn-ghost btn-square flex-shrink-0"
+            tabIndex={-1} className="btn btn-ghost btn-square flex-shrink-0"
             onClick={() => setSidebarOpen(true)}
             title="Содержание / Страницы"
           >
@@ -473,32 +484,34 @@ export default function PdfViewer({ book, onProgress, onLoad }: PdfViewerProps) 
 
           {/* ── Зум ──────────────────────────────────────────────────────── */}
           <div className="flex items-center gap-0.5 flex-shrink-0">
-            <button className="btn btn-ghost btn-xs btn-square" onClick={handleZoomOut} title="Уменьшить">
+            <button tabIndex={-1} className="btn btn-ghost btn-xs btn-square" onClick={handleZoomOut} title="Уменьшить">
               <MdRemove size={16} />
             </button>
 
             {/* Выпадающее меню масштаба */}
-            <div className="dropdown dropdown-bottom">
+            <div ref={zoomDropdownRef} className="relative" onMouseDown={(e) => e.stopPropagation()}>
               <button
-                tabIndex={0}
+                tabIndex={-1}
                 className="btn btn-ghost btn-xs px-1.5 min-w-[3.5rem] text-xs font-mono"
                 title="Масштаб"
+                onMouseDown={(e) => { e.preventDefault(); setZoomDropdownOpen((o) => !o); }}
               >
                 {scaleLabel || `${Math.round(currentScale * 100)}%`}
               </button>
-              <ul
-                tabIndex={0}
-                className="dropdown-content z-50 menu menu-xs bg-base-100 shadow-lg rounded-box w-40 p-1"
-              >
-                {ZOOM_PRESETS.map((p) => (
-                  <li key={p.value}>
-                    <button onClick={() => handleZoomPreset(p.value)}>{p.label}</button>
-                  </li>
-                ))}
-              </ul>
+              {zoomDropdownOpen && (
+                <ul className="absolute top-full left-1/2 -translate-x-1/2 z-50 menu menu-xs bg-base-100 shadow-lg rounded-box w-40 p-1 mt-1">
+                  {ZOOM_PRESETS.map((p) => (
+                    <li key={p.value}>
+                      <button
+                        onMouseDown={(e) => { e.preventDefault(); handleZoomPreset(p.value); setZoomDropdownOpen(false); }}
+                      >{p.label}</button>
+                    </li>
+                  ))}
+                </ul>
+              )}
             </div>
 
-            <button className="btn btn-ghost btn-xs btn-square" onClick={handleZoomIn} title="Увеличить">
+            <button tabIndex={-1} className="btn btn-ghost btn-xs btn-square" onClick={handleZoomIn} title="Увеличить">
               <MdAdd size={16} />
             </button>
           </div>
@@ -506,7 +519,7 @@ export default function PdfViewer({ book, onProgress, onLoad }: PdfViewerProps) 
           {/* ── Режим скролла ────────────────────────────────────────────── */}
           <div className="flex items-center gap-0.5 flex-shrink-0">
             <button
-              className="btn btn-ghost btn-square"
+              tabIndex={-1} className="btn btn-ghost btn-square"
               onClick={() => handleScrollMode(activeScroll === 'vertical' ? 'page' : 'vertical')}
               title={activeScroll === 'vertical' ? 'Постраничный' : 'Вертикальный скролл'}
             >
@@ -517,7 +530,7 @@ export default function PdfViewer({ book, onProgress, onLoad }: PdfViewerProps) 
 
             {/* Разворот */}
             <button
-              className="btn btn-ghost btn-square"
+              tabIndex={-1} className="btn btn-ghost btn-square"
               onClick={handleSpreadToggle}
               title={isSpread ? 'Убрать разворот' : 'Разворот страниц'}
             >
@@ -527,13 +540,16 @@ export default function PdfViewer({ book, onProgress, onLoad }: PdfViewerProps) 
 
           {/* Настройки / Пред / След */}
           <div className="flex items-center gap-0.5 flex-shrink-0">
-            <button className="btn btn-ghost btn-square" onClick={() => openSettingsDialog('')} title="Настройки">
+            <button tabIndex={-1} className="btn btn-ghost btn-square" onClick={toggleFullscreen} title={isFullscreen ? 'Выйти из полного экрана' : 'Полный экран'}>
+              {isFullscreen ? <MdFullscreenExit size={20} /> : <MdFullscreen size={20} />}
+            </button>
+            <button tabIndex={-1} className="btn btn-ghost btn-square" onClick={() => openSettingsDialog('')} title="Настройки">
               <MdSettings size={20} />
             </button>
-            <button className="btn btn-ghost btn-square" onClick={handlePrev} title="Назад">
+            <button tabIndex={-1} className="btn btn-ghost btn-square" onClick={handlePrev} title="Назад">
               <MdArrowBack size={20} />
             </button>
-            <button className="btn btn-ghost btn-square" onClick={handleNext} title="Вперёд">
+            <button tabIndex={-1} className="btn btn-ghost btn-square" onClick={handleNext} title="Вперёд">
               <MdArrowForward size={20} />
             </button>
           </div>
@@ -542,12 +558,13 @@ export default function PdfViewer({ book, onProgress, onLoad }: PdfViewerProps) 
 
       {/* ── Progress bar ───────────────────────────────────────────────────── */}
       {viewSettings.showProgressInfo && (
-        <div className="absolute bottom-0 left-0 right-0 h-1 bg-base-300 z-30">
-          <div
-            className="h-full bg-primary transition-all duration-300"
-            style={{ width: `${fraction * 100}%` }}
-          />
-        </div>
+        <ReaderProgressBar
+          fraction={fraction}
+          onSeek={(f) => {
+            if (pdfViewerRef.current && totalPages > 0)
+              pdfViewerRef.current.currentPageNumber = Math.max(1, Math.round(f * totalPages));
+          }}
+        />
       )}
 
       {/* ── PDF container ──────────────────────────────────────────────────── */}

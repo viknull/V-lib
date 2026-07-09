@@ -164,7 +164,7 @@ export class LibgenImporter implements BookImporter {
           : [];
 
         // Description (from JOIN)
-        let description = row._descr
+        const description = row._descr
           ? row._descr.replace(/<[^>]+>/g, '').trim()
           : undefined;
 

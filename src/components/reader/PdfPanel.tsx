@@ -47,17 +47,17 @@ export default function PdfPanel({ viewRef }: PdfPanelProps) {
         <label className="label pb-1">
           <span className="label-text font-medium">Режим просмотра</span>
         </label>
-        <button
-          className="btn btn-sm btn-outline w-full"
-          onClick={() =>
-            updateSetting(
-              'pdfScrollMode',
-              pdfScrollMode === 'vertical' ? 'page' : 'vertical',
-            )
-          }
-        >
-          {pdfScrollMode === 'page' ? 'Постраничный' : 'Вертикальный скрол'}
-        </button>
+        <div className="flex gap-2">
+          {SCROLL_MODES.map(({ value, label }) => (
+            <button
+              key={value}
+              className={`btn btn-sm flex-1 ${pdfScrollMode === value ? 'btn-primary' : 'btn-outline'}`}
+              onClick={() => updateSetting('pdfScrollMode', value)}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
       </div>
 
       {/* Разворот страниц */}

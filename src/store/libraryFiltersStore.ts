@@ -21,6 +21,7 @@ interface LibraryFiltersState {
   setSelectedSeries: (v: string[]) => void;
   setSelectedTags: (v: string[]) => void;
   setAllFilters: (genres: string[], authors: string[], series: string[], tags: string[]) => void;
+  hydrateFilters: (genres: string[], authors: string[], series: string[], tags: string[]) => void;
   setFiltersMeta: (genres: string[], genreGroups: GenreGroup[], authorCount: number, seriesCount: number, tagCount: number) => void;
   clearAll: () => void;
   resetFilters: () => void;
@@ -43,6 +44,8 @@ export const useLibraryFiltersStore = create<LibraryFiltersState>((set) => ({
   setSelectedTags: (v) => set((s) => ({ selectedTags: v, filterVersion: s.filterVersion + 1 })),
   setAllFilters: (genres, authors, series, tags) =>
     set((s) => ({ selectedGenres: genres, selectedAuthors: authors, selectedSeries: series, selectedTags: tags, filterVersion: s.filterVersion + 1 })),
+  hydrateFilters: (genres, authors, series, tags) =>
+    set({ selectedGenres: genres, selectedAuthors: authors, selectedSeries: series, selectedTags: tags }),
   setFiltersMeta: (genres, genreGroups, authorCount, seriesCount, tagCount) =>
     set({ availableGenres: genres, genreGroups, authorCount, seriesCount, tagCount }),
   clearAll: () =>

@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireAdmin } from '@/libs/requireAdmin';
-import { getDb } from '@/libs/database';
+import { inpxScanCompatService } from '@/services/inpxScanCompatService';
+import { libraryService } from '@/services/libraryService';
+import { scanJobService } from '@/services/scanJobService';
 
 type Params = { params: Promise<{ slug: string }> };
 
@@ -13,29 +15,12 @@ export async function GET(req: NextRequest, { params }: Params) {
   if (auth instanceof NextResponse) return auth;
 
   const { slug } = await params;
-  const db = getDb();
-
-  const library = db.prepare(`SELECT id FROM libraries WHERE slug = ?`).get(slug) as any;
+  const library = libraryService.findBySlug(slug);
   if (!library) return NextResponse.json({ error: 'Library not found' }, { status: 404 });
 
-  const jobs = db.prepare(`
-    SELECT * FROM scan_jobs WHERE library_id = ?
-    ORDER BY created_at DESC LIMIT 20
-  `).all(library.id) as any[];
+  if (inpxScanCompatService.hasSources(library.id)) {
+    return NextResponse.json({ jobs: inpxScanCompatService.listJobs(library.id, 20) });
+  }
 
-  return NextResponse.json({
-    jobs: jobs.map((job) => ({
-      id: job.id,
-      status: job.status,
-      totalFiles: job.total_files,
-      processedFiles: job.processed_files,
-      added: job.added,
-      updated: job.updated,
-      moved: job.moved,
-      removed: job.removed,
-      errors: job.errors,
-      startedAt: job.started_at,
-      completedAt: job.completed_at,
-    })),
-  });
+  return NextResponse.json({ jobs: scanJobService.listByLibrary(library.id, 20) });
 }

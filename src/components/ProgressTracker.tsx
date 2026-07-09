@@ -1,7 +1,8 @@
 'use client';
 
-import { useEffect, useState, useCallback } from 'react';
-import { debounce } from '@/utils/sectionCache';
+import { useEffect, useState, useCallback, useRef } from 'react';
+import { resolveReadingProgress } from '@/offline/bookAssetResolver';
+import { saveOfflineProgress } from '@/offline/offlineBookStore';
 
 interface ProgressTrackerProps {
   bookId: number;
@@ -36,51 +37,49 @@ export default function ProgressTracker({
   autoSave = true,
   onSave,
 }: ProgressTrackerProps) {
-  const [isSaving, setIsSaving] = useState(false);
-  const [lastSaved, setLastSaved] = useState<Date | null>(null);
-  const [progress, setProgress] = useState<ReadingProgressData>({
+  const initialProgress: ReadingProgressData = {
     sectionIndex: currentSectionIndex,
     fraction,
     locationCfi,
     scrollPosition,
-  });
+  };
+  const saveTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const progressRef = useRef<ReadingProgressData>(initialProgress);
+  const [progress, setProgress] = useState<ReadingProgressData>(initialProgress);
 
   /**
    * Сохранение прогресса на сервер
    */
-  const saveProgress = useCallback(
-    debounce(async (progressData: ReadingProgressData) => {
-      if (!autoSave) return;
-      
-      setIsSaving(true);
+  const saveProgress = useCallback((progressData: ReadingProgressData) => {
+    if (!autoSave) return;
+
+    if (saveTimeoutRef.current) {
+      clearTimeout(saveTimeoutRef.current);
+    }
+
+    saveTimeoutRef.current = setTimeout(async () => {
       try {
-        const res = await fetch(`/api/books/${bookId}/progress`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(progressData),
-        });
-
-        if (!res.ok) throw new Error('Failed to save progress');
-
-        setLastSaved(new Date());
+        await saveOfflineProgress(bookId, progressData);
         onSave?.(progressData);
       } catch (error) {
         console.error('Error saving progress:', error);
-      } finally {
-        setIsSaving(false);
       }
-    }, 500), // 500ms debounce
-    [bookId, autoSave, onSave]
-  );
+    }, 500);
+  }, [autoSave, bookId, onSave]);
+
+  useEffect(() => () => {
+    if (saveTimeoutRef.current) clearTimeout(saveTimeoutRef.current);
+  }, []);
 
   /**
    * Обновление прогресса
    */
   const updateProgress = useCallback((newProgress: Partial<ReadingProgressData>) => {
-    const updated = { ...progress, ...newProgress };
+    const updated = { ...progressRef.current, ...newProgress };
+    progressRef.current = updated;
     setProgress(updated);
     saveProgress(updated);
-  }, [progress, saveProgress]);
+  }, [saveProgress]);
 
   /**
    * Обновление при изменении пропсов
@@ -92,7 +91,7 @@ export default function ProgressTracker({
       locationCfi,
       scrollPosition,
     });
-  }, [currentSectionIndex, fraction, locationCfi, scrollPosition]);
+  }, [currentSectionIndex, fraction, locationCfi, scrollPosition, updateProgress]);
 
   /**
    * Сохранение при закрытии страницы
@@ -140,14 +139,8 @@ export function useProgressTracker(bookId: number) {
    */
   const loadProgress = useCallback(async () => {
     try {
-      const res = await fetch(`/api/books/${bookId}/progress`, {
-        credentials: 'include',
-      });
-      if (res.ok) {
-        const data = await res.json();
-        setProgress(data.progress);
-        console.log('[useProgressTracker] Loaded progress:', data.progress);
-      }
+      const progress = await resolveReadingProgress(bookId);
+      setProgress(progress);
     } catch (error) {
       console.error('Error loading progress:', error);
     } finally {
@@ -160,14 +153,7 @@ export function useProgressTracker(bookId: number) {
    */
   const saveProgress = useCallback(async (progressData: ReadingProgressData) => {
     try {
-      const res = await fetch(`/api/books/${bookId}/progress`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
-        body: JSON.stringify(progressData),
-      });
-
-      if (!res.ok) throw new Error('Failed to save progress');
+      await saveOfflineProgress(bookId, progressData);
     } catch (error) {
       console.error('Error saving progress:', error);
     }

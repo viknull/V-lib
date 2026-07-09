@@ -7,6 +7,7 @@ import FolderCard from '@/components/FolderCard';
 import { MdArrowBack } from 'react-icons/md';
 import { useLibrariesStore } from '@/store/librariesStore';
 import TopBar from '@/components/TopBar';
+import { fetchRootFolders } from './foldersApi';
 
 export default function FoldersRootPage({
   params,
@@ -21,18 +22,42 @@ export default function FoldersRootPage({
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
-    fetchLibraries().then(async (libs) => {
-      const found = libs.find((l) => l.slug === librarySlug);
-      if (!found) { router.replace('/library'); setLoading(false); return; }
-      setLibrary(found);
+    let cancelled = false;
+
+    async function loadFolders() {
+      setLoading(true);
       try {
-        const res = await fetch(`/api/folders?libraryId=${found.id}&categoryId=null`);
-        const d = await res.json();
-        setFolders(d.folders || []);
-      } catch {}
-      setLoading(false);
-    });
-  }, [librarySlug, fetchLibraries]);
+        const libs = await fetchLibraries();
+        if (cancelled) return;
+
+        const found = libs.find((l) => l.slug === librarySlug);
+        if (!found) {
+          router.replace('/library');
+          return;
+        }
+
+        setLibrary(found);
+        const rootFolders = await fetchRootFolders(found.id);
+        if (cancelled) return;
+
+        setFolders(rootFolders);
+      } catch {
+        if (!cancelled) {
+          setFolders([]);
+        }
+      } finally {
+        if (!cancelled) {
+          setLoading(false);
+        }
+      }
+    }
+
+    void loadFolders();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [fetchLibraries, librarySlug, router]);
 
   if (loading) {
     return (

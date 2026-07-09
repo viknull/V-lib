@@ -1,27 +1,16 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireAdmin } from '@/libs/requireAdmin';
-import { getDb } from '@/libs/database';
-import { getDataDir, validateRootPath, resolveLibraryPath } from '@/utils/fileUtils';
+import { validateRootPath, resolveLibraryPath } from '@/utils/fileUtils';
 import { runScan } from '@/services/scanService';
-import { inpxImportService } from '@/services/inpxImportService';
+import { inpxScanCompatService } from '@/services/inpxScanCompatService';
+import { libraryService } from '@/services/libraryService';
+import { scanJobService } from '@/services/scanJobService';
+import { sourceService } from '@/services/sourceService';
 import { existsSync } from 'fs';
-import { join } from 'path';
 
 type Params = { params: Promise<{ slug: string }> };
 
 const STALE_TIMEOUT_MS = 60 * 60 * 1000; // 1 hour
-
-/** Marks scan_jobs that have been 'running' for >1h as 'failed' */
-function expireStaleJobs(libraryId: number): void {
-  const db = getDb();
-  // Use SQLite's own datetime arithmetic to avoid JS/SQLite date format mismatch
-  const staleSeconds = Math.floor(STALE_TIMEOUT_MS / 1000);
-  db.prepare(`
-    UPDATE scan_jobs SET status = 'failed', error_log = '["Timed out"]', completed_at = datetime('now')
-    WHERE library_id = ? AND status = 'running'
-      AND started_at < datetime('now', '-' || ? || ' seconds')
-  `).run(libraryId, staleSeconds);
-}
 
 /**
  * POST /api/libraries/{slug}/scan
@@ -32,41 +21,45 @@ export async function POST(req: NextRequest, { params }: Params) {
   if (auth instanceof NextResponse) return auth;
 
   const { slug } = await params;
-  const db = getDb();
 
-  const library = db.prepare(`SELECT * FROM libraries WHERE slug = ?`).get(slug) as any;
+  const library = libraryService.findBySlug(slug);
   if (!library) return NextResponse.json({ error: 'Library not found' }, { status: 404 });
 
-  expireStaleJobs(library.id);
+  const hasInpxSources = inpxScanCompatService.hasSources(library.id);
+
+  // Handle INPX libraries through canonical sources + import_jobs.
+  if (hasInpxSources) {
+    const running = inpxScanCompatService.findRunning(library.id);
+    if (running) {
+      return NextResponse.json(
+        { error: 'Import already running', jobId: running.id, job: running },
+        { status: 409 }
+      );
+    }
+
+    if (!hasInpxSources) {
+      return NextResponse.json({ error: 'No INPX sources configured' }, { status: 400 });
+    }
+
+    const body = await req.json().catch(() => ({}));
+    const jobs = inpxScanCompatService.startRescan(library.id, body.force === true);
+    const firstJob = jobs[0];
+    return NextResponse.json(
+      { jobId: firstJob?.id ?? null, status: firstJob?.status ?? 'pending', jobs },
+      { status: 202 }
+    );
+  }
+
+  scanJobService.expireStale(library.id, STALE_TIMEOUT_MS);
 
   // Check for running job
-  const running = db.prepare(
-    `SELECT id FROM scan_jobs WHERE library_id = ? AND status = 'running'`
-  ).get(library.id) as { id: number } | undefined;
+  const running = scanJobService.findRunning(library.id);
 
   if (running) {
     return NextResponse.json(
       { error: 'Scan already running', jobId: running.id },
       { status: 409 }
     );
-  }
-
-  // Handle INPX libraries — rescan all sources
-  if (library.type === 'inpx') {
-    const jobResult = db.prepare(`
-      INSERT INTO scan_jobs (library_id, status, started_at)
-      VALUES (?, 'running', datetime('now'))
-    `).run(library.id);
-    const jobId = jobResult.lastInsertRowid as number;
-
-    inpxImportService.rescanAll(jobId, library.id).catch((err) => {
-      console.error(`[INPX] Rescan job ${jobId} crashed:`, err);
-      db.prepare(
-        `UPDATE scan_jobs SET status='failed', error_log=?, completed_at=datetime('now') WHERE id=?`
-      ).run(JSON.stringify([String(err)]), jobId);
-    });
-
-    return NextResponse.json({ jobId, status: 'running' }, { status: 202 });
   }
 
   // Validate rootPath (filesystem libraries)
@@ -84,22 +77,18 @@ export async function POST(req: NextRequest, { params }: Params) {
     );
   }
 
+  const coversPath = sourceService.getFirstFilesystemCoversPath();
+
   // Create job
-  const jobResult = db.prepare(`
-    INSERT INTO scan_jobs (library_id, status, started_at)
-    VALUES (?, 'running', datetime('now'))
-  `).run(library.id);
-  const jobId = jobResult.lastInsertRowid as number;
+  const job = scanJobService.createRunning(library.id);
 
   // Start scan asynchronously (fire-and-forget)
-  runScan(jobId, library.id, rootAbsPath).catch((err) => {
-    console.error(`[SCAN] Job ${jobId} crashed:`, err);
-    db.prepare(
-      `UPDATE scan_jobs SET status='failed', error_log=?, completed_at=datetime('now') WHERE id=?`
-    ).run(JSON.stringify([String(err)]), jobId);
+  runScan(job.id, library.id, rootAbsPath, coversPath).catch((err) => {
+    console.error(`[SCAN] Job ${job.id} crashed:`, err);
+    scanJobService.markFailed(job.id, err);
   });
 
-  return NextResponse.json({ jobId, status: 'running' }, { status: 202 });
+  return NextResponse.json({ jobId: job.id, status: job.status }, { status: 202 });
 }
 
 /**
@@ -111,34 +100,19 @@ export async function GET(req: NextRequest, { params }: Params) {
   if (auth instanceof NextResponse) return auth;
 
   const { slug } = await params;
-  const db = getDb();
 
-  const library = db.prepare(`SELECT id FROM libraries WHERE slug = ?`).get(slug) as any;
+  const library = libraryService.findBySlug(slug);
   if (!library) return NextResponse.json({ error: 'Library not found' }, { status: 404 });
 
-  expireStaleJobs(library.id);
+  if (inpxScanCompatService.hasSources(library.id)) {
+    return NextResponse.json({ job: inpxScanCompatService.getLatest(library.id) ?? null });
+  }
 
-  const job = db.prepare(`
-    SELECT * FROM scan_jobs WHERE library_id = ?
-    ORDER BY created_at DESC LIMIT 1
-  `).get(library.id) as any;
+  scanJobService.expireStale(library.id, STALE_TIMEOUT_MS);
+
+  const job = scanJobService.getLatest(library.id);
 
   if (!job) return NextResponse.json({ job: null });
 
-  return NextResponse.json({
-    job: {
-      id: job.id,
-      status: job.status,
-      totalFiles: job.total_files,
-      processedFiles: job.processed_files,
-      added: job.added,
-      updated: job.updated,
-      moved: job.moved,
-      removed: job.removed,
-      errors: job.errors,
-      errorLog: job.error_log ? JSON.parse(job.error_log) : [],
-      startedAt: job.started_at,
-      completedAt: job.completed_at,
-    },
-  });
+  return NextResponse.json({ job });
 }

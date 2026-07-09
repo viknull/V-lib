@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { userService } from '@/services/userService';
 import { verifyPassword, generateToken } from '@/libs/auth';
+import { authCookieOptions } from '@/libs/authCookie';
 
 export async function POST(request: NextRequest) {
   try {
@@ -45,14 +46,7 @@ export async function POST(request: NextRequest) {
       token,
     });
 
-    // Устанавливаем cookie с токеном
-    response.cookies.set('auth-token', token, {
-      httpOnly: true,
-      secure: process.env.NODE_ENV === 'production',
-      sameSite: 'lax',
-      maxAge: 60 * 60 * 24 * 7, // 7 days
-      path: '/',
-    });
+    response.cookies.set('auth-token', token, authCookieOptions(request));
 
     return response;
   } catch (error) {

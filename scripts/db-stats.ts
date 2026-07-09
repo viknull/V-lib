@@ -65,7 +65,6 @@ const rows: [string, string][] = [
   ['book_authors', String(count('book_authors'))],
   ['book_genres', String(count('book_genres'))],
   ['book_tags', String(count('book_tags'))],
-  ['inpx_sources', String(count('inpx_sources'))],
   ['inpx_inp_cache', String(count('inpx_inp_cache'))],
   ['books_fts', String(count('books_fts'))],
 ];

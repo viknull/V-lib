@@ -1,12 +1,18 @@
 'use client';
 
-import { useState, useEffect } from 'react';
+import { useCallback, useState, useEffect } from 'react';
 import { Book, BookSection } from '@/types';
 import { Category } from '@/types/library';
 import { MdClose, MdSave, MdCancel, MdContentCopy } from 'react-icons/md';
 import { getGenreName } from '@/utils/genres';
 import { useLibrariesStore } from '@/store/librariesStore';
 import MaterialsManager from '@/components/MaterialsManager';
+import {
+  fetchBookCategoryIds,
+  fetchBookDetails,
+  fetchLibraryCategories,
+  fetchLibraryGenreGroups,
+} from '@/libs/bookEditApi';
 
 interface EditBookModalProps {
   book: Book | null;
@@ -83,6 +89,27 @@ export default function EditBookModal({ book, isOpen, onClose, onSave, sections 
     fetchLibraries();
   }, [fetchLibraries]);
 
+  const loadCategories = useCallback((libId: number) => {
+    fetchLibraryCategories(libId)
+      .then(setCategories)
+      .catch(() => setCategories([]));
+  }, []);
+
+  const loadGenreGroups = useCallback((libId: number) => {
+    fetchLibraryGenreGroups(libId)
+      .then(setGenreGroups)
+      .catch(() => setGenreGroups([]));
+  }, []);
+
+  const loadDetails = useCallback((bookId: number) => {
+    if (details) return; // already loaded
+    setDetailsLoading(true);
+    fetchBookDetails(bookId)
+      .then(setDetails)
+      .catch(() => {})
+      .finally(() => setDetailsLoading(false));
+  }, [details]);
+
   // Инициализация формы при открытии
   useEffect(() => {
     if (book && isOpen) {
@@ -110,26 +137,11 @@ export default function EditBookModal({ book, isOpen, onClose, onSave, sections 
       loadGenreGroups(libId);
 
       // Загружаем текущие категории книги
-      fetch(`/api/books/${book.id}/categories`)
-        .then((r) => r.json())
-        .then((d) => setSelectedCategoryIds((d.categoryIds as number[]) || []))
+      fetchBookCategoryIds(book.id!)
+        .then(setSelectedCategoryIds)
         .catch(() => setSelectedCategoryIds([]));
     }
-  }, [book, isOpen]);
-
-  const loadCategories = (libId: number) => {
-    fetch(`/api/categories?libraryId=${libId}&tree=false`)
-      .then((r) => r.json())
-      .then((d) => setCategories(d.categories || []))
-      .catch(() => setCategories([]));
-  };
-
-  const loadGenreGroups = (libId: number) => {
-    fetch(`/api/library/filters?libraryId=${libId}`)
-      .then((r) => r.json())
-      .then((d) => setGenreGroups(d.genreGroups || []))
-      .catch(() => setGenreGroups([]));
-  };
+  }, [book, initialLibraryId, isOpen, loadCategories, loadGenreGroups]);
 
   // При смене библиотеки перезагружаем категории/жанры и сбрасываем выбранные
   const handleLibraryChange = (libId: number) => {
@@ -137,16 +149,6 @@ export default function EditBookModal({ book, isOpen, onClose, onSave, sections 
     setSelectedCategoryIds([]);
     loadCategories(libId);
     loadGenreGroups(libId);
-  };
-
-  const loadDetails = (bookId: number) => {
-    if (details) return; // already loaded
-    setDetailsLoading(true);
-    fetch(`/api/books/${bookId}/details`)
-      .then(r => r.json())
-      .then(d => setDetails(d))
-      .catch(() => {})
-      .finally(() => setDetailsLoading(false));
   };
 
   if (!isOpen || !book) return null;
@@ -197,13 +199,15 @@ export default function EditBookModal({ book, isOpen, onClose, onSave, sections 
 
   const toggleGenreExpand = (id: string) => {
     const s = new Set(expandedGenres);
-    s.has(id) ? s.delete(id) : s.add(id);
+    if (s.has(id)) s.delete(id);
+    else s.add(id);
     setExpandedGenres(s);
   };
 
   const toggleCategoryExpand = (id: number) => {
     const s = new Set(expandedCategories);
-    s.has(id) ? s.delete(id) : s.add(id);
+    if (s.has(id)) s.delete(id);
+    else s.add(id);
     setExpandedCategories(s);
   };
 

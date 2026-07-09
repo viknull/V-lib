@@ -1,10 +1,12 @@
 import { getDb } from '@/libs/database';
 import { bookService } from '@/services/bookService';
 import { metadataService } from '@/services/metadataService';
-import { hashFile, getDataDir, sanitizeFilename, resolveLibraryPath } from '@/utils/fileUtils';
+import { scanJobService } from '@/services/scanJobService';
+import { hashFile, getDataDir } from '@/utils/fileUtils';
 import { readdirSync, statSync, existsSync } from 'fs';
 import { join, relative, sep } from 'path';
 import { writeFile, mkdir } from 'fs/promises';
+import type { ExtractOptions } from '@/services/extractors/BaseExtractor';
 
 const BOOK_EXTENSIONS = new Set(['epub', 'fb2', 'fbz', 'pdf', 'mobi', 'azw', 'azw3', 'cbz', 'txt', 'md', 'djvu']);
 
@@ -108,7 +110,7 @@ function resolveCategoryFromPath(
     ).get(libraryId, parentId, name) as { id: number } | undefined;
 
     if (!cat) {
-      const uniqueSlug = ensureUniqueSlug(slug, libraryId, parentId);
+      const uniqueSlug = ensureUniqueSlug(slug, libraryId);
       const newId = db.prepare(
         `INSERT INTO categories (library_id, parent_id, name, slug) VALUES (?, ?, ?, ?)`
       ).run(libraryId, parentId, name, uniqueSlug).lastInsertRowid as number;
@@ -138,8 +140,7 @@ function transliterate(text: string): string {
 
 function ensureUniqueSlug(
   slug: string,
-  libraryId: number,
-  parentId: number | null
+  libraryId: number
 ): string {
   const db = getDb();
   let candidate = slug;
@@ -155,38 +156,15 @@ function ensureUniqueSlug(
   return candidate;
 }
 
-/** Updates scan_job progress in DB */
-function updateJobProgress(
-  jobId: number,
-  processed: number,
-  stats: Partial<ScanStats>
-): void {
-  const db = getDb();
-  db.prepare(`
-    UPDATE scan_jobs SET
-      processed_files = ?,
-      added = ?, updated = ?, moved = ?, removed = ?, errors = ?
-    WHERE id = ?
-  `).run(
-    processed,
-    stats.added ?? 0,
-    stats.updated ?? 0,
-    stats.moved ?? 0,
-    stats.removed ?? 0,
-    stats.errors ?? 0,
-    jobId
-  );
-}
-
 /** Main scan function — runs asynchronously after the API responds */
-export async function runScan(jobId: number, libraryId: number, rootAbsPath: string): Promise<void> {
+export async function runScan(jobId: number, libraryId: number, rootAbsPath: string, coversPath?: string): Promise<void> {
   const db = getDb();
   const stats: ScanStats = { added: 0, updated: 0, moved: 0, removed: 0, errors: 0, errorLog: [] };
 
   try {
     // ── Phase 1: Collect files ──────────────────────────────────────────────
     const files = collectFiles(rootAbsPath);
-    db.prepare(`UPDATE scan_jobs SET total_files = ? WHERE id = ?`).run(files.length, jobId);
+    scanJobService.setTotal(jobId, files.length);
 
     // Build a set of discovered paths for phase 2
     const discoveredPaths = new Set<string>(files.map((f) => f.absPath));
@@ -207,7 +185,7 @@ export async function runScan(jobId: number, libraryId: number, rootAbsPath: str
             // Unchanged — skip
           } else {
             // File content changed — rehash and update
-            const newHash = await hashFile(file.absPath);
+            await hashFile(file.absPath);
             bookService.update(existingByPath.id!, {
               totalFileSize: file.size,
             } as any);
@@ -244,17 +222,25 @@ export async function runScan(jobId: number, libraryId: number, rootAbsPath: str
                 const blob = new Blob([fileBuffer]);
                 const mimeType = MIME_MAP[ext] || 'application/octet-stream';
                 const fakeFile = new File([blob], filename, { type: mimeType });
-                metadata = await metadataService.extract(fakeFile, format);
+
+                // Обложка извлекается и сохраняется сразу в coversPath (если нет файла)
+                const extractOptions: ExtractOptions = {
+                  filePath: file.absPath,
+                  coversPath,
+                };
+
+                metadata = await metadataService.extract(fakeFile, format, extractOptions);
               } catch {
                 // metadata stays as filename-based fallback
               }
             }
 
             // Save cover only if a real one was extracted
+            const coverName = metadata.coverFileName || `${hash}.jpg`;
             if (metadata.coverImageBlobUrl) {
               const coversDir = join(getDataDir(), 'covers');
               await mkdir(coversDir, { recursive: true });
-              const coverPath = join(coversDir, `${hash}.jpg`);
+              const coverPath = join(coversDir, coverName);
               try {
                 const stripped = metadata.coverImageBlobUrl.replace(/^data:image\/[^;]+;base64,/, '');
                 const coverBuffer = Buffer.from(stripped, 'base64');
@@ -282,7 +268,7 @@ export async function runScan(jobId: number, libraryId: number, rootAbsPath: str
               tags: metadata.tags?.length ? metadata.tags : tags,
               series: metadata.series,
               seriesIndex: metadata.seriesIndex,
-              coverPath: metadata.coverImageBlobUrl ? `/api/covers/${hash}` : null,
+              coverPath: metadata.coverImageBlobUrl ? `/api/covers/${encodeURIComponent(coverName)}` : null,
               primaryFilePath: file.absPath,
               totalFileSize: file.size,
               pages: metadata.pageCount,
@@ -309,7 +295,7 @@ export async function runScan(jobId: number, libraryId: number, rootAbsPath: str
       // Update progress every 5 files
       if (processed % 5 === 0 || processed === files.length) {
         try {
-          updateJobProgress(jobId, processed, stats);
+          scanJobService.updateProgress(jobId, processed, stats);
         } catch {
           // DB write failed — skip this progress update
         }
@@ -344,29 +330,9 @@ export async function runScan(jobId: number, libraryId: number, rootAbsPath: str
     }
 
     // ── Finalize ───────────────────────────────────────────────────────────
-    db.prepare(`
-      UPDATE scan_jobs SET
-        status = 'completed',
-        total_files = ?,
-        processed_files = ?,
-        added = ?, updated = ?, moved = ?, removed = ?, errors = ?,
-        error_log = ?,
-        completed_at = datetime('now')
-      WHERE id = ?
-    `).run(
-      files.length, processed,
-      stats.added, stats.updated, stats.moved, stats.removed, stats.errors,
-      stats.errorLog.length > 0 ? JSON.stringify(stats.errorLog) : null,
-      jobId
-    );
+    scanJobService.markCompleted(jobId, files.length, processed, stats);
 
   } catch (err: any) {
-    db.prepare(`
-      UPDATE scan_jobs SET
-        status = 'failed',
-        error_log = ?,
-        completed_at = datetime('now')
-      WHERE id = ?
-    `).run(JSON.stringify([String(err)]), jobId);
+    scanJobService.markFailed(jobId, err);
   }
 }

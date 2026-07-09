@@ -1,4 +1,4 @@
-import { BlobReader, ZipReader, TextWriter } from '@zip.js/zip.js';
+import yauzl from 'yauzl';
 import { readFile } from 'fs/promises';
 import { createHash } from 'crypto';
 import type { InpxInpEntry, InpxMeta } from './types';
@@ -12,38 +12,68 @@ export async function readInpxBuffer(inpxPath: string): Promise<{ buffer: Buffer
   return { buffer, fileHash };
 }
 
+/** Collect chunks from a readable stream into a single Buffer. */
+function streamToBuffer(stream: NodeJS.ReadableStream): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    stream.on('data', (chunk: Buffer) => chunks.push(chunk));
+    stream.on('end', () => resolve(Buffer.concat(chunks)));
+    stream.on('error', reject);
+  });
+}
+
 /**
- * Extract .inp entries from an already-loaded INPX buffer (ZIP archive).
- * If `meta` object is provided, populates it with collection.info / version.info
- * found during the same ZIP pass — avoids a second ZIP open.
+ * Extract .inp entries from an INPX buffer (ZIP archive) using yauzl + native zlib.
+ * Returns all entries at once — caller can iterate the array twice without re-decompressing.
+ * If `meta` object is provided, also populates collection.info / version.info.
  */
-export async function* extractInpxEntries(
+export function extractInpxEntries(
   data: Buffer,
   meta?: InpxMeta,
-): AsyncGenerator<InpxInpEntry> {
-  const blob = new Blob([new Uint8Array(data)]);
-  const reader = new ZipReader(new BlobReader(blob));
+): Promise<InpxInpEntry[]> {
+  return new Promise((resolve, reject) => {
+    (yauzl as any).fromBuffer(data, { lazyEntries: true }, (err: Error | null, zipfile: any) => {
+      if (err) return reject(err);
 
-  try {
-    const entries = await reader.getEntries();
+      const results: InpxInpEntry[] = [];
 
-    for (const entry of entries) {
-      if (entry.directory) continue;
-      const name = entry.filename.toLowerCase();
+      zipfile.readEntry();
 
-      if (meta && name === 'collection.info') {
-        meta.collectionInfo = (await entry.getData!(new TextWriter('utf-8'))).trim();
-      } else if (meta && name === 'version.info') {
-        meta.versionInfo = (await entry.getData!(new TextWriter('utf-8'))).trim();
-      } else if (name.endsWith('.inp')) {
-        const content = await entry.getData!(new TextWriter('utf-8'));
-        const contentHash = createHash('sha256').update(content).digest('hex');
-        const filename = entry.filename.replace(/\.inp$/i, '');
+      zipfile.on('entry', (entry: any) => {
+        const name: string = entry.fileName.toLowerCase();
 
-        yield { filename, content, contentHash };
-      }
-    }
-  } finally {
-    await reader.close();
-  }
+        const isMetaFile = meta && (name === 'collection.info' || name === 'version.info');
+        const isInp = name.endsWith('.inp');
+
+        if (!isMetaFile && !isInp) {
+          zipfile.readEntry();
+          return;
+        }
+
+        zipfile.openReadStream(entry, (streamErr: Error | null, stream: NodeJS.ReadableStream) => {
+          if (streamErr) {
+            zipfile.readEntry();
+            return;
+          }
+
+          streamToBuffer(stream).then((buf) => {
+            if (meta && name === 'collection.info') {
+              meta.collectionInfo = buf.toString('utf-8').trim();
+            } else if (meta && name === 'version.info') {
+              meta.versionInfo = buf.toString('utf-8').trim();
+            } else {
+              const content = buf.toString('utf-8');
+              const contentHash = createHash('sha256').update(content).digest('hex');
+              const filename = entry.fileName.replace(/\.inp$/i, '');
+              results.push({ filename, content, contentHash });
+            }
+            zipfile.readEntry();
+          }).catch(() => zipfile.readEntry());
+        });
+      });
+
+      zipfile.on('end', () => resolve(results));
+      zipfile.on('error', reject);
+    });
+  });
 }

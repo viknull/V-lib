@@ -1,6 +1,6 @@
 import { getDb } from '@/libs/database';
-import type { Book } from '@/types';
 import { bookFileService } from './bookFileService';
+import { isSafeTitleForDedup, titleQuality } from './extractors/filenameParser';
 
 // ─── Text normalization ─────────────────────────────────────────────────────
 
@@ -58,6 +58,107 @@ export interface MergeResult {
   mergedBookId: number;
   fieldsUpdated: string[];
   filesMoved: number;
+}
+
+interface BookRelationTable {
+  table: string;
+  columns: string[];
+}
+
+const MERGE_INSERT_IGNORE_TABLES: BookRelationTable[] = [
+  {
+    table: 'book_source_inpx',
+    columns: ['source_id', 'lib_id', 'folder', 'filename', 'inside_no', 'rate'],
+  },
+  {
+    table: 'book_source_flib',
+    columns: ['source_id', 'flib_id', 'avg_rate', 'rate_count', 'has_annotation'],
+  },
+  {
+    table: 'book_source_libgen',
+    columns: ['source_id', 'libgen_id', 'libgen_md5', 'topic_id', 'dpi', 'color', 'searchable'],
+  },
+  {
+    table: 'book_source_catalog',
+    columns: ['source_id', 'catalog_id', 'match_score', 'match_method', 'cover_found', 'cover_filename'],
+  },
+  {
+    table: 'book_source_filesystem',
+    columns: ['source_id', 'cover_filename'],
+  },
+  {
+    table: 'book_authors',
+    columns: ['author_id', 'position'],
+  },
+  {
+    table: 'book_genres',
+    columns: ['genre_id'],
+  },
+  {
+    table: 'book_tags',
+    columns: ['tag_id'],
+  },
+  {
+    table: 'book_series',
+    columns: ['series_id', 'series_index', 'position'],
+  },
+  {
+    table: 'books_to_categories',
+    columns: ['category_id'],
+  },
+  {
+    table: 'book_library_memberships',
+    columns: ['library_id', 'is_primary', 'added_at'],
+  },
+  {
+    table: 'reading_progress',
+    columns: [
+      'user_id',
+      'location_cfi',
+      'section_id',
+      'section_index',
+      'section_href',
+      'fraction',
+      'scroll_position',
+      'started_at',
+      'last_read_at',
+      'finished_at',
+      'is_completed',
+    ],
+  },
+  {
+    table: 'user_reading_list',
+    columns: ['user_id', 'status', 'created_at', 'updated_at'],
+  },
+];
+
+const MERGE_UPDATE_BOOK_ID_TABLES = ['bookmarks', 'annotations', 'book_materials'];
+
+function tableColumns(db: any, table: string): Set<string> {
+  return new Set((db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[])
+    .map((column) => column.name));
+}
+
+function mergeBookRows(db: any, spec: BookRelationTable, keepId: number, mergeId: number): void {
+  const columns = tableColumns(db, spec.table);
+  if (!columns.has('book_id')) return;
+
+  const copiedColumns = spec.columns.filter((column) => columns.has(column));
+  if (copiedColumns.length === 0) return;
+
+  const insertColumns = ['book_id', ...copiedColumns].join(', ');
+  const selectColumns = ['?', ...copiedColumns].join(', ');
+
+  db.prepare(`
+    INSERT OR IGNORE INTO ${spec.table} (${insertColumns})
+    SELECT ${selectColumns} FROM ${spec.table} WHERE book_id = ?
+  `).run(keepId, mergeId);
+  db.prepare(`DELETE FROM ${spec.table} WHERE book_id = ?`).run(mergeId);
+}
+
+function updateBookIdRows(db: any, table: string, keepId: number, mergeId: number): void {
+  if (!tableColumns(db, table).has('book_id')) return;
+  db.prepare(`UPDATE ${table} SET book_id = ? WHERE book_id = ?`).run(keepId, mergeId);
 }
 
 // ─── Service ────────────────────────────────────────────────────────────────
@@ -134,7 +235,7 @@ export const deduplicationService = {
   ): DuplicateCandidate[] {
     const db = getDb();
     const normTitle = normalizeTitle(title);
-    if (!normTitle) return [];
+    if (!normTitle || !isSafeTitleForDedup(title)) return [];
 
     // Get candidates with same normalized title
     const rows = db.prepare(`
@@ -151,6 +252,7 @@ export const deduplicationService = {
     const candidates: DuplicateCandidate[] = [];
 
     for (const row of rows) {
+      if (!isSafeTitleForDedup(row.title)) continue;
       // Get authors for this book
       const bookAuthors = (db.prepare(`
         SELECT ea.name FROM book_authors ba
@@ -241,9 +343,6 @@ export const deduplicationService = {
 
     // Merge scalar fields
     const fieldsToMerge: { col: string; prefer?: 'russian' | 'longer' | 'filled' }[] = [
-      { col: 'title', prefer: 'russian' },
-      { col: 'author', prefer: 'russian' },
-      { col: 'description', prefer: 'longer' },
       { col: 'isbn', prefer: 'filled' },
       { col: 'publisher_id', prefer: 'filled' },
       { col: 'year', prefer: 'filled' },
@@ -269,17 +368,62 @@ export const deduplicationService = {
       fieldsUpdated.push(field.col);
     }
 
-    // Special merge: prefer Russian title/description if B has Cyrillic and A doesn't
-    for (const col of ['title', 'description']) {
-      const keepVal = keep[col] as string | null;
-      const mergeVal = merge[col] as string | null;
-      if (keepVal && mergeVal && !fieldsUpdated.includes(col)) {
-        const keepHasCyrillic = /[а-яА-ЯёЁ]/.test(keepVal);
-        const mergeHasCyrillic = /[а-яА-ЯёЁ]/.test(mergeVal);
+    // ── Title: compare quality, pick best ──
+    {
+      const keepTitle = keep.title as string | null;
+      const mergeTitle = merge.title as string | null;
+      if (keepTitle && mergeTitle) {
+        const keepQ = titleQuality(keepTitle);
+        const mergeQ = titleQuality(mergeTitle);
+        // Upgrade if B is significantly better quality
+        if (mergeQ > keepQ + 5) {
+          updates.push('title = ?');
+          values.push(mergeTitle);
+          fieldsUpdated.push('title');
+        }
+      } else if (!keepTitle && mergeTitle) {
+        updates.push('title = ?');
+        values.push(mergeTitle);
+        fieldsUpdated.push('title');
+      }
+    }
+
+    // ── Author: prefer filled, then better quality ──
+    {
+      const keepAuthor = keep.author as string | null;
+      const mergeAuthor = merge.author as string | null;
+      if (!keepAuthor && mergeAuthor) {
+        updates.push('author = ?');
+        values.push(mergeAuthor);
+        fieldsUpdated.push('author');
+      } else if (keepAuthor && mergeAuthor) {
+        // Prefer Russian author
+        const keepHasCyrillic = /[а-яА-ЯёЁ]/.test(keepAuthor);
+        const mergeHasCyrillic = /[а-яА-ЯёЁ]/.test(mergeAuthor);
         if (!keepHasCyrillic && mergeHasCyrillic) {
-          updates.push(`${col} = ?`);
-          values.push(mergeVal);
-          fieldsUpdated.push(col);
+          updates.push('author = ?');
+          values.push(mergeAuthor);
+          fieldsUpdated.push('author');
+        }
+      }
+    }
+
+    // ── Description: prefer longer, then Russian ──
+    {
+      const keepDesc = keep.description as string | null;
+      const mergeDesc = merge.description as string | null;
+      if (!keepDesc && mergeDesc) {
+        updates.push('description = ?');
+        values.push(mergeDesc);
+        fieldsUpdated.push('description');
+      } else if (keepDesc && mergeDesc && !fieldsUpdated.includes('description')) {
+        const keepHasCyrillic = /[а-яА-ЯёЁ]/.test(keepDesc);
+        const mergeHasCyrillic = /[а-яА-ЯёЁ]/.test(mergeDesc);
+        // Prefer Russian or longer description
+        if ((!keepHasCyrillic && mergeHasCyrillic) || (mergeDesc.length > keepDesc.length * 1.5)) {
+          updates.push('description = ?');
+          values.push(mergeDesc);
+          fieldsUpdated.push('description');
         }
       }
     }
@@ -300,32 +444,15 @@ export const deduplicationService = {
     // Move files from B to A
     const filesMoved = bookFileService.reassignFiles(mergeId, keepId);
 
-    // Move source links from B to A
-    for (const table of ['book_source_inpx', 'book_source_flib', 'book_source_libgen', 'book_source_catalog']) {
-      try {
-        db.prepare(`UPDATE ${table} SET book_id = ? WHERE book_id = ?`).run(keepId, mergeId);
-      } catch {
-        // Ignore PK conflicts (already linked)
-      }
+    // Move source links, junctions, memberships and per-user unique rows.
+    for (const spec of MERGE_INSERT_IGNORE_TABLES) {
+      mergeBookRows(db, spec, keepId, mergeId);
     }
 
-    // Move junction table data
-    for (const table of ['book_authors', 'book_genres', 'book_tags', 'books_to_categories']) {
-      try {
-        db.prepare(`INSERT OR IGNORE INTO ${table} SELECT ?, * FROM (SELECT * FROM ${table} WHERE book_id = ?)`).run(keepId, mergeId);
-      } catch {
-        // Different schemas, handle individually
-      }
+    // Rows without a book-level uniqueness constraint can be reassigned directly.
+    for (const table of MERGE_UPDATE_BOOK_ID_TABLES) {
+      updateBookIdRows(db, table, keepId, mergeId);
     }
-    // Properly merge junction tables
-    db.prepare(`INSERT OR IGNORE INTO book_authors (book_id, author_id, position)
-      SELECT ?, author_id, position FROM book_authors WHERE book_id = ?`).run(keepId, mergeId);
-    db.prepare(`INSERT OR IGNORE INTO book_genres (book_id, genre_id)
-      SELECT ?, genre_id FROM book_genres WHERE book_id = ?`).run(keepId, mergeId);
-    db.prepare(`INSERT OR IGNORE INTO book_tags (book_id, tag_id)
-      SELECT ?, tag_id FROM book_tags WHERE book_id = ?`).run(keepId, mergeId);
-    db.prepare(`INSERT OR IGNORE INTO books_to_categories (book_id, category_id)
-      SELECT ?, category_id FROM books_to_categories WHERE book_id = ?`).run(keepId, mergeId);
 
     // Soft-delete merged book
     db.prepare(`UPDATE books SET deleted_at = unixepoch() WHERE id = ?`).run(mergeId);

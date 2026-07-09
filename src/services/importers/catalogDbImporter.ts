@@ -1,9 +1,10 @@
 import type { SourceConfig, CatalogDbSourceConfig } from '@/types/library';
 import type { BookImporter, ImportedBook, ValidationResult, ScanOptions } from './types';
 import { existsSync, readFileSync } from 'fs';
-import { join } from 'path';
+import { basename, join } from 'path';
 import { readCover } from '@/services/catalogDbCoverService';
 import Database from 'better-sqlite3';
+import { cleanBookAuthors, cleanBookDescription, cleanBookTitle } from './metadataNormalize';
 
 // ─── Compound title parser ──────────────────────────────────────────────────
 // Many catalog.db entries have author/year embedded in the title, e.g.:
@@ -47,6 +48,10 @@ function splitAuthors(s: string): string[] {
     .filter(a => a.length > 1);
 }
 
+function normName(s: string): string {
+  return s.toLowerCase().replace(/ё/g, 'е').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+}
+
 /**
  * Parse compound title that may contain embedded author and year.
  * Only extracts when confident — prefers leaving data as-is over wrong parsing.
@@ -72,6 +77,15 @@ function parseCompoundTitle(
 
   // Skip author extraction if authors already known
   if (authors.length > 0) {
+    const dashIdx = title.indexOf(' - ');
+    if (dashIdx > 2) {
+      const left = title.slice(0, dashIdx).trim();
+      const right = title.slice(dashIdx + 3).trim();
+      const leftNorm = normName(left);
+      if (right && authors.some(author => normName(author) === leftNorm)) {
+        title = right;
+      }
+    }
     return { title, authors, year };
   }
 
@@ -83,6 +97,11 @@ function parseCompoundTitle(
     if (right && looksLikeAuthors(right)) {
       title = left;
       authors = splitAuthors(right);
+      return { title, authors, year };
+    }
+    if (left && looksLikeAuthors(left) && !SUBTITLE_RE.test(right)) {
+      title = right;
+      authors = splitAuthors(left);
       return { title, authors, year };
     }
   }
@@ -184,25 +203,33 @@ export class CatalogDbImporter implements BookImporter {
         const lang = (row.language || row.lang_detected || '').toLowerCase();
         if (options?.languages && lang && !options.languages.includes(lang)) continue;
 
-        const rawAuthors = row._authors
+        const rawAuthors = cleanBookAuthors(row._authors
           ? row._authors.split('|||').filter(Boolean)
-          : (row.file_meta_authors ? [row.file_meta_authors] : []);
+          : (row.file_meta_authors ? [row.file_meta_authors] : []));
 
         const tags = row._tags
           ? row._tags.split('|||').filter(Boolean)
           : [];
 
-        // Description: prefer meta_description, then description
-        const description = row.meta_description || row.description || undefined;
-
-        // Title: prefer Russian, then meta, then original
-        const rawTitle = row.title || row.meta_title || row.file_meta_title || `Book ${row.id}`;
+        // Title: prefer the first clean candidate. catalog.db may contain
+        // service titles like "database - 123" while metadata has the real title.
+        const rawTitle = [
+          row.title,
+          row.meta_title,
+          row.file_meta_title,
+          row.file_name ? basename(row.file_name.replace(/\\/g, '/')) : undefined,
+        ].map(cleanBookTitle).find(Boolean) || `Book ${row.id}`;
 
         // Parse compound title — extract embedded author/year
         const rawYear = row.year ? parseInt(row.year, 10) || undefined : undefined;
         const parsed = parseCompoundTitle(rawTitle, rawAuthors, rawYear);
-        const title = parsed.title;
-        const authors = parsed.authors;
+        const title = cleanBookTitle(parsed.title) || rawTitle;
+        const authors = cleanBookAuthors(parsed.authors);
+        const description = cleanBookDescription(
+          row.meta_description || row.description || undefined,
+          title,
+          authors,
+        );
 
         // ISBN
         const isbn = row.isbn || row.meta_isbn || undefined;
@@ -214,6 +241,7 @@ export class CatalogDbImporter implements BookImporter {
         const filePath = row.file_name
           ? `catalog_db://${sourceId}/${row.file_name.replace(/\\/g, '/')}`
           : `catalog_db://${sourceId}/`;
+        const coverFilename = row.cover || row.cover_url || undefined;
 
         // Get cross-references
         let flibId: number | undefined;
@@ -249,9 +277,13 @@ export class CatalogDbImporter implements BookImporter {
           genres: tags, // catalog.db uses tags as genre-like classification
           format,
           filePath,
-          coverPath: row.cover || row.cover_url || undefined,
+          fileSize: row.file_size || row.size || undefined,
+          md5: row.md5 || row.file_md5 || undefined,
+          coverPath: coverFilename,
           sourceMetadata: {
             catalogId: row.id,
+            originalFilename: row.file_name ? basename(row.file_name.replace(/\\/g, '/')) : undefined,
+            coverFilename,
             flibId,
             libgenId,
             libgenMd5,

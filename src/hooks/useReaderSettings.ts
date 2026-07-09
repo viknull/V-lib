@@ -3,7 +3,7 @@
 import { useEffect, useCallback, RefObject } from 'react';
 import { useReaderSettingsStore } from '@/store/readerSettingsStore';
 import { ReaderViewSettings } from '@/types';
-import { getGoogleFontsUrl } from '@/config/googleFonts';
+import { getLocalFontsCssUrl } from '@/config/googleFonts';
 
 export function useReaderSettings(bookId?: string, viewRef?: RefObject<any>) {
   const viewSettings = useReaderSettingsStore(state =>
@@ -46,7 +46,7 @@ export function useReaderSettings(bookId?: string, viewRef?: RefObject<any>) {
 
     const isDarkMode = theme === 'dark' || theme === 'night';
 
-    let css = `@import url('${getGoogleFontsUrl()}');\n`;
+    let css = `@import url('${getLocalFontsCssUrl()}');\n`;
 
     // Font styles
     let fontFamily: string;

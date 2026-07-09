@@ -11,14 +11,21 @@ import {
   MdDelete,
   MdDownload,
   MdAdd,
-  MdExpandMore,
-  MdExpandLess,
   MdKeyboardArrowUp,
   MdKeyboardArrowDown,
   MdEdit,
   MdCheck,
   MdClose,
 } from 'react-icons/md';
+import RawImage from '@/components/RawImage';
+import {
+  createBookMaterial,
+  deleteBookMaterial,
+  fetchBookMaterials,
+  getBookMaterialFileUrl,
+  reorderBookMaterials,
+  updateBookMaterial,
+} from '@/components/reader/readerApi';
 
 interface MaterialsManagerProps {
   bookId: number;
@@ -67,7 +74,7 @@ function getAttachmentMode(m: BookMaterial): 'none' | 'section' | 'progress' | '
   return 'none';
 }
 
-function groupMaterials(materials: BookMaterial[], sections: BookSection[]) {
+function groupMaterials(materials: BookMaterial[]) {
   const bySection: Record<number, BookMaterial[]> = {};
   const byProgress: BookMaterial[] = [];
   const common: BookMaterial[] = [];
@@ -107,20 +114,28 @@ export default function MaterialsManager({ bookId, sections = [], readOnly = fal
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
-    fetch(`/api/books/${bookId}/materials`)
-      .then((r) => r.json())
-      .then((d) => setMaterials(d.materials ?? []))
-      .finally(() => setLoading(false));
-  }, [bookId]);
+    let cancelled = false;
 
-  const reload = () =>
-    fetch(`/api/books/${bookId}/materials`)
-      .then((r) => r.json())
-      .then((d) => setMaterials(d.materials ?? []));
+    setLoading(true);
+    fetchBookMaterials(bookId)
+      .then((items) => {
+        if (!cancelled) setMaterials(items);
+      })
+      .catch(() => {
+        if (!cancelled) setMaterials([]);
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [bookId]);
 
   const handleDelete = async (id: number) => {
     if (!confirm('Удалить материал?')) return;
-    await fetch(`/api/books/${bookId}/materials/${id}`, { method: 'DELETE' });
+    await deleteBookMaterial(bookId, id);
     setMaterials((prev) => prev.filter((m) => m.id !== id));
   };
 
@@ -129,11 +144,7 @@ export default function MaterialsManager({ bookId, sections = [], readOnly = fal
     const newList = [...materials];
     [newList[idx - 1], newList[idx]] = [newList[idx], newList[idx - 1]];
     setMaterials(newList);
-    await fetch(`/api/books/${bookId}/materials/reorder`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ids: newList.map((m) => m.id) }),
-    }).catch(() => {});
+    await reorderBookMaterials(bookId, newList.map((m) => m.id)).catch(() => {});
   };
 
   const handleMoveDown = async (idx: number) => {
@@ -141,11 +152,7 @@ export default function MaterialsManager({ bookId, sections = [], readOnly = fal
     const newList = [...materials];
     [newList[idx], newList[idx + 1]] = [newList[idx + 1], newList[idx]];
     setMaterials(newList);
-    await fetch(`/api/books/${bookId}/materials/reorder`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ids: newList.map((m) => m.id) }),
-    }).catch(() => {});
+    await reorderBookMaterials(bookId, newList.map((m) => m.id)).catch(() => {});
   };
 
   const startEdit = (m: BookMaterial) => {
@@ -183,17 +190,12 @@ export default function MaterialsManager({ bookId, sections = [], readOnly = fal
       payload.pageNumber = Number(editState.pageNumber);
     }
 
-    const res = await fetch(`/api/books/${bookId}/materials/${m.id}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-    if (res.ok) {
-      const data = await res.json();
-      setMaterials((prev) => prev.map((x) => (x.id === m.id ? data.material : x)));
+    try {
+      const updatedMaterial = await updateBookMaterial(bookId, m.id, payload);
+      setMaterials((prev) => prev.map((x) => (x.id === m.id ? updatedMaterial : x)));
       setEditingId(null);
       setEditState(null);
-    }
+    } catch {}
   };
 
   const handleSubmitNew = async () => {
@@ -204,7 +206,7 @@ export default function MaterialsManager({ bookId, sections = [], readOnly = fal
 
     setSubmitting(true);
     try {
-      let res: Response;
+      let createdMaterial: BookMaterial;
 
       if (newType === 'link') {
         const payload: Record<string, unknown> = {
@@ -217,11 +219,7 @@ export default function MaterialsManager({ bookId, sections = [], readOnly = fal
         else if (newAttachMode === 'progress' && newProgressPercent) payload.progressPercent = Number(newProgressPercent) / 100;
         else if (newAttachMode === 'page' && newPageNumber) payload.pageNumber = Number(newPageNumber);
 
-        res = await fetch(`/api/books/${bookId}/materials`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload),
-        });
+        createdMaterial = await createBookMaterial(bookId, payload);
       } else {
         const fd = new FormData();
         fd.append('type', newType);
@@ -232,34 +230,29 @@ export default function MaterialsManager({ bookId, sections = [], readOnly = fal
         else if (newAttachMode === 'progress' && newProgressPercent) fd.append('progressPercent', String(Number(newProgressPercent) / 100));
         else if (newAttachMode === 'page' && newPageNumber) fd.append('pageNumber', newPageNumber);
 
-        res = await fetch(`/api/books/${bookId}/materials`, { method: 'POST', body: fd });
+        createdMaterial = await createBookMaterial(bookId, fd);
       }
 
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({ error: 'Ошибка' }));
-        setSubmitError(err.error ?? 'Ошибка сохранения');
-        return;
-      }
-
-      const data = await res.json();
-      setMaterials((prev) => [...prev, data.material]);
+      setMaterials((prev) => [...prev, createdMaterial]);
       // Reset form
       setNewTitle(''); setNewDescription(''); setNewUrl(''); setNewFile(null);
       setNewAttachMode('none'); setNewSectionIndex(''); setNewPageNumber(''); setNewProgressPercent('');
       if (fileInputRef.current) fileInputRef.current.value = '';
       setShowForm(false);
+    } catch (error) {
+      setSubmitError(error instanceof Error ? error.message : 'Ошибка сохранения');
     } finally {
       setSubmitting(false);
     }
   };
 
-  const fileUrl = (m: BookMaterial) => `/api/books/${bookId}/materials/${m.id}/file`;
+  const fileUrl = (m: BookMaterial) => getBookMaterialFileUrl(bookId, m.id);
 
   if (loading) {
     return <div className="flex justify-center py-8"><span className="loading loading-spinner" /></div>;
   }
 
-  const { bySection, byProgress, common } = groupMaterials(materials, sections);
+  const { bySection, byProgress, common } = groupMaterials(materials);
 
   const renderMaterial = (m: BookMaterial, idx: number) => {
     const isEditing = editingId === m.id;
@@ -346,7 +339,7 @@ export default function MaterialsManager({ bookId, sections = [], readOnly = fal
 
               {/* Preview */}
               {m.type === 'image' && m.filePath && (
-                <img
+                <RawImage
                   src={fileUrl(m)}
                   alt={m.title}
                   className="mt-2 max-h-32 rounded object-contain border border-base-200"
@@ -416,7 +409,7 @@ export default function MaterialsManager({ bookId, sections = [], readOnly = fal
           {common.length > 0 && (
             <div>
               <div className="text-xs font-semibold text-base-content/40 uppercase tracking-wide mb-1">Общие</div>
-              <div className="space-y-2">{common.map((m, i) => renderMaterial(m, materials.indexOf(m)))}</div>
+              <div className="space-y-2">{common.map((m) => renderMaterial(m, materials.indexOf(m)))}</div>
             </div>
           )}
 

@@ -12,7 +12,7 @@ interface ControlPanelProps {
 export default function ControlPanel({ viewRef, onRegisterReset }: ControlPanelProps) {
   const { viewSettings, updateSetting } = useReaderSettings(undefined, viewRef);
 
-  const handleReset = () => {
+  const handleReset = React.useCallback(() => {
     updateSetting('scrolled', false);
     updateSetting('continuousScroll', false);
     updateSetting('scrollingOverlap', 50);
@@ -24,11 +24,11 @@ export default function ControlPanel({ viewRef, onRegisterReset }: ControlPanelP
     updateSetting('showHeader', true);
     updateSetting('showFooter', true);
     updateSetting('showProgressInfo', true);
-  };
+  }, [updateSetting]);
 
   React.useEffect(() => {
     onRegisterReset?.(handleReset);
-  }, []);
+  }, [handleReset, onRegisterReset]);
 
   return (
     <div className="my-4 w-full space-y-6">

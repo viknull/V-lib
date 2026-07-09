@@ -35,9 +35,6 @@ function isTagLike(name: string): boolean {
   return false;
 }
 
-/** UPPER_CASE genres that should be converted to keywords */
-const UPPER_TO_KEYWORD: Record<string, string> = {};
-
 /** Genre group → library slug mapping (same as importService) */
 const GROUP_TO_LIB: Record<string, string> = {
   'Фантастика': 'fiction', 'Фэнтези': 'fiction', 'Детективы и Триллеры': 'fiction',

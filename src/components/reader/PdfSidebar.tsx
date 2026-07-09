@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useRef, useState, useEffect, useCallback, memo } from 'react';
+import React, { useRef, useState, useEffect, memo } from 'react';
 import { MdClose } from 'react-icons/md';
 
 // ─── Типы ────────────────────────────────────────────────────────────────────

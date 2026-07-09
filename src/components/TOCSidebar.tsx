@@ -7,6 +7,8 @@ import {
   MdAttachFile, MdImage, MdAudiotrack, MdVideocam, MdLink, MdDownload, MdOpenInNew,
   MdPlayArrow, MdPause, MdVolumeUp, MdVolumeOff, MdVolumeDown,
 } from 'react-icons/md';
+import RawImage from '@/components/RawImage';
+import { fetchBookMaterials, fetchBookSections, getBookMaterialFileUrl } from '@/components/reader/readerApi';
 
 interface TOCSidebarProps {
   bookId: number;
@@ -190,7 +192,7 @@ export default function TOCSidebar({
     };
   }, []);
 
-  const fileUrl = (id: number) => `/api/books/${bookId}/materials/${id}/file`;
+  const fileUrl = useCallback((id: number) => getBookMaterialFileUrl(bookId, id), [bookId]);
 
   const handlePlay = useCallback((id: number) => {
     const audio = audioRef.current;
@@ -204,7 +206,7 @@ export default function TOCSidebar({
       setDuration(0);
     }
     audio.play();
-  }, [playingId, bookId]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [fileUrl, playingId]);
 
   const handlePause = useCallback(() => {
     audioRef.current?.pause();
@@ -247,14 +249,39 @@ export default function TOCSidebar({
 
   // ── Sections ─────────────────────────────────────────────────────────────────
 
+  const loadSections = useCallback(async () => {
+    setLoading(true);
+    try {
+      setSections(await fetchBookSections(bookId));
+    } catch (error) {
+      console.error('Error loading sections:', error);
+    } finally {
+      setLoading(false);
+    }
+  }, [bookId]);
+
+  const loadMaterials = useCallback(async () => {
+    setMaterialsLoading(true);
+    try {
+      setMaterials(await fetchBookMaterials(bookId));
+    } catch {
+      // Materials are optional; keep the tab usable if loading fails.
+    } finally {
+      setMaterialsLoading(false);
+    }
+  }, [bookId]);
+
   useEffect(() => {
     if (propSections && propSections.length > 0) {
       setSections(propSections);
       setLoading(false);
-    } else if (bookId) {
-      loadSections();
+      return;
     }
-  }, [bookId, propSections]);
+
+    if (bookId) {
+      void loadSections();
+    }
+  }, [bookId, loadSections, propSections]);
 
   useEffect(() => {
     const newTree = buildTree(sections);
@@ -269,46 +296,24 @@ export default function TOCSidebar({
     const currentSection = sections.find(s => s.href === currentTocHref || s.index === currentSectionIndex);
     if (currentSection) {
       const level = currentSection.level ?? 0;
-      const toExpand = new Set(expandedIds);
+      const toExpand = new Set<number>();
       for (const s of sections) {
         if (s.index >= currentSection.index) break;
         if ((s.level ?? 0) < level) toExpand.add(s.index);
       }
-      setExpandedIds(toExpand);
+      setExpandedIds((current) => {
+        const next = new Set(current);
+        toExpand.forEach((index) => next.add(index));
+        return next;
+      });
     }
-  }, [currentTocHref, currentSectionIndex, sections]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [currentTocHref, currentSectionIndex, sections]);
 
   useEffect(() => {
     if (tab === 'materials' && materials.length === 0 && !materialsLoading) {
-      loadMaterials();
+      void loadMaterials();
     }
-  }, [tab]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  const loadMaterials = async () => {
-    setMaterialsLoading(true);
-    try {
-      const res = await fetch(`/api/books/${bookId}/materials`);
-      if (res.ok) {
-        const data = await res.json();
-        setMaterials(data.materials ?? []);
-      }
-    } catch { /* ignore */ } finally {
-      setMaterialsLoading(false);
-    }
-  };
-
-  const loadSections = async () => {
-    try {
-      const res = await fetch(`/api/books/${bookId}/sections`);
-      if (!res.ok) throw new Error('Failed to load sections');
-      const data = await res.json();
-      setSections(data.sections || []);
-    } catch (error) {
-      console.error('Error loading sections:', error);
-    } finally {
-      setLoading(false);
-    }
-  };
+  }, [loadMaterials, materials.length, materialsLoading, tab]);
 
   const toggleExpanded = (index: number, e: React.MouseEvent) => {
     e.stopPropagation();
@@ -422,7 +427,7 @@ export default function TOCSidebar({
 
               {/* Image preview */}
               {m.type === 'image' && m.filePath && (
-                <img
+                <RawImage
                   src={url}
                   alt={m.title}
                   className="mt-2 w-full rounded-lg object-contain max-h-48 bg-base-200"

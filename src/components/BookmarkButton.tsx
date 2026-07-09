@@ -1,7 +1,7 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
-import { MdBookmark, MdBookmarkBorder, MdMenuBook, MdCheckCircle, MdSchedule, MdClose } from 'react-icons/md';
+import { MdBookmark, MdBookmarkBorder, MdMenuBook, MdCheckCircle, MdSchedule, MdClose, MdCloudDone, MdErrorOutline, MdSync } from 'react-icons/md';
 import { ReadingListStatus, READING_LIST_STATUS_LABELS } from '@/types';
 import { useReadingListStore } from '@/store/readingListStore';
 
@@ -29,14 +29,16 @@ interface BookmarkButtonProps {
 }
 
 export default function BookmarkButton({ bookId, size = 'md', className = '', fullWidth = false }: BookmarkButtonProps) {
-  const { ensureLoaded, getStatus, setStatus, removeStatus } = useReadingListStore();
+  const { ensureLoaded, getStatus, getOfflineStatus, refreshOfflineStatus, setStatus, removeStatus } = useReadingListStore();
   const status = getStatus(bookId);
+  const offlineStatus = getOfflineStatus(bookId);
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     ensureLoaded();
-  }, [ensureLoaded]);
+    refreshOfflineStatus(bookId);
+  }, [bookId, ensureLoaded, refreshOfflineStatus]);
 
   // Закрывать дропдаун по клику снаружи
   useEffect(() => {
@@ -75,6 +77,15 @@ export default function BookmarkButton({ bookId, size = 'md', className = '', fu
           <span className="text-sm">
             {status ? READING_LIST_STATUS_LABELS[status] : 'Закладка'}
           </span>
+        )}
+        {status && status !== 'not_interested' && offlineStatus === 'saving' && (
+          <MdSync size={14} className="animate-spin text-info" aria-label="Сохраняется офлайн" />
+        )}
+        {status && status !== 'not_interested' && offlineStatus === 'saved' && (
+          <MdCloudDone size={14} className="text-success" aria-label="Доступно офлайн" />
+        )}
+        {status && status !== 'not_interested' && offlineStatus === 'error' && (
+          <MdErrorOutline size={14} className="text-error" aria-label="Не удалось сохранить офлайн" />
         )}
       </button>
 

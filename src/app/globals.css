@@ -10,6 +10,16 @@
   --btn-focus-scale: 1;
 }
 
+html:not([data-theme-ready]) body {
+  visibility: hidden;
+}
+
+html,
+body {
+  background-color: oklch(var(--b2));
+  color: oklch(var(--bc));
+}
+
 @media (prefers-color-scheme: dark) {
   :root {
     --background: #0a0a0a;

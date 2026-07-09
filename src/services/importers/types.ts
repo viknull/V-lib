@@ -1,5 +1,4 @@
-import type { SourceConfig, BookFile } from '@/types/library';
-import type { BookFormat } from '@/types';
+import type { SourceConfig } from '@/types/library';
 
 /**
  * Imported book — intermediate representation from any source
@@ -69,6 +68,8 @@ export interface ScanOptions {
   formats?: string[];
   /** Callback for progress updates */
   onProgress?: (processed: number, total: number) => void;
+  /** Callback for human-readable stage description (shown in UI) */
+  onStage?: (message: string) => void;
 }
 
 /**

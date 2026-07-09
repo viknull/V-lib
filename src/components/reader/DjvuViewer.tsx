@@ -6,13 +6,17 @@ import { Book } from '@/types';
 import { useProgressTracker } from '@/components/ProgressTracker';
 import { useReaderSettings } from '@/hooks/useReaderSettings';
 import { useReaderSettingsStore } from '@/store/readerSettingsStore';
+import { resolveBookArrayBuffer } from '@/offline/bookAssetResolver';
 import SettingsDialog from '@/components/reader/SettingsDialog';
 import DjvuSidebar, { DjvuBookmark } from '@/components/reader/DjvuSidebar';
+import ReaderProgressBar from '@/components/reader/ReaderProgressBar';
+import RawImage from '@/components/RawImage';
 import {
   MdHome, MdList, MdSettings,
   MdArrowBack, MdArrowForward,
   MdAdd, MdRemove,
   MdCropPortrait, MdMenuBook, MdOutlineBook,
+  MdFullscreen, MdFullscreenExit,
 } from 'react-icons/md';
 
 function IconScrollVertical({ size = 20 }: { size?: number }) {
@@ -32,6 +36,7 @@ function IconScrollVertical({ size = 20 }: { size?: number }) {
 
 interface DjvuViewerProps {
   book: Book;
+  format?: string;
   onProgress?: (progress: { cfi: string; fraction: number; sectionId: number }) => void;
   onLoad?: () => void;
 }
@@ -252,7 +257,7 @@ const DjvuScrollPage = memo(function DjvuScrollPage({
       loadObs.disconnect();
       visObs.disconnect();
     };
-  }, [fetchPage, getFromCache, pageNum]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [fetchPage, getFromCache, getActivePage, onVisible, pageNum]);
 
   return (
     <div
@@ -262,7 +267,7 @@ const DjvuScrollPage = memo(function DjvuScrollPage({
       style={{ minHeight: displayH }}
     >
       {cachedPage ? (
-        <img
+        <RawImage
           src={cachedPage.url}
           alt={`Страница ${pageNum}`}
           className="block shadow-md"
@@ -277,7 +282,7 @@ const DjvuScrollPage = memo(function DjvuScrollPage({
 
 // ─── Главный компонент ────────────────────────────────────────────────────────
 
-export default function DjvuViewer({ book, onProgress, onLoad }: DjvuViewerProps) {
+export default function DjvuViewer({ book, format, onProgress, onLoad }: DjvuViewerProps) {
   const router = useRouter();
   const containerRef    = useRef<HTMLDivElement>(null);
   const scrollRef       = useRef<HTMLDivElement>(null);
@@ -296,11 +301,13 @@ export default function DjvuViewer({ book, onProgress, onLoad }: DjvuViewerProps
   const [pageSizes,    setPageSizes]    = useState<PageSize[]>([]);
   const [containerW,   setContainerW]   = useState(0);
   const [containerH,   setContainerH]   = useState(0);
-  const [djvuWorker,   setDjvuWorker]   = useState<any>(null);
-  const [sidebarOpen,  setSidebarOpen]  = useState(false);
-  const [sidebarTab,   setSidebarTab]   = useState<'pages' | 'outline'>('pages');
-  const [outlineTree,  setOutlineTree]  = useState<DjvuBookmark[]>([]);
-  const [pageLoading,  setPageLoading]  = useState(false);
+  const [sidebarOpen,      setSidebarOpen]      = useState(false);
+  const [sidebarTab,       setSidebarTab]       = useState<'pages' | 'outline'>('pages');
+  const [outlineTree,      setOutlineTree]      = useState<DjvuBookmark[]>([]);
+  const [pageLoading,      setPageLoading]      = useState(false);
+  const [isFullscreen,     setIsFullscreen]     = useState(false);
+  const [zoomDropdownOpen, setZoomDropdownOpen] = useState(false);
+  const zoomDropdownRef = useRef<HTMLDivElement>(null);
 
   // Текущие отображаемые страницы (PNG URL + native размеры)
   const [page1, setPage1] = useState<CachedPage | null>(null);
@@ -316,6 +323,16 @@ export default function DjvuViewer({ book, onProgress, onLoad }: DjvuViewerProps
     savedProgressRef.current = savedProgress;
     if (!progressLoading) progressLoadedRef.current = true;
   }, [savedProgress, progressLoading]);
+
+  useEffect(() => {
+    if (!zoomDropdownOpen) return;
+    const close = (e: MouseEvent) => {
+      if (zoomDropdownRef.current && !zoomDropdownRef.current.contains(e.target as Node))
+        setZoomDropdownOpen(false);
+    };
+    document.addEventListener('mousedown', close);
+    return () => document.removeEventListener('mousedown', close);
+  }, [zoomDropdownOpen]);
 
   // ─── Refs синхронизированные с state ───────────────────────────────────────
   const renderingRef   = useRef(false);
@@ -351,11 +368,17 @@ export default function DjvuViewer({ book, onProgress, onLoad }: DjvuViewerProps
   // ─── Загрузка одной страницы через worker (PNG URL, с дедупликацией) ───────
   const fetchPage = useCallback(async (pageNum: number): Promise<CachedPage | null> => {
     const cached = pageCacheRef.current.get(pageNum);
-    if (cached) { PERF && perfLog(`fetchPage p${pageNum} CACHE HIT`, perfNow()); return cached; }
+    if (cached) {
+      if (PERF) perfLog(`fetchPage p${pageNum} CACHE HIT`, perfNow());
+      return cached;
+    }
 
     // Дедупликация: если уже идёт загрузка этой страницы — присоединяемся к promise
     const inflight = inflightRef.current.get(pageNum);
-    if (inflight) { PERF && console.log(`[DjVu perf] fetchPage p${pageNum} DEDUP (joining inflight)`); return inflight; }
+    if (inflight) {
+      if (PERF) console.log(`[DjVu perf] fetchPage p${pageNum} DEDUP (joining inflight)`);
+      return inflight;
+    }
 
     if (!workerRef.current) return null;
 
@@ -432,7 +455,11 @@ export default function DjvuViewer({ book, onProgress, onLoad }: DjvuViewerProps
     // Убрать уже закэшированные
     const toFetch = pagesToPrefetch.filter(p => !pageCacheRef.current.has(p));
 
-    PERF && toFetch.length && console.log(`[DjVu perf] prefetch start: pages [${toFetch.join(',')}] from center p${centerPage}`);
+    if (PERF) {
+      if (toFetch.length) {
+        console.log(`[DjVu perf] prefetch start: pages [${toFetch.join(',')}] from center p${centerPage}`);
+      }
+    }
 
     if (scrollModeRef.current === 'scroll') {
       // Scroll: грузим страницы впереди; если пользователь ушёл далеко — очищаем очередь и выходим
@@ -440,7 +467,7 @@ export default function DjvuViewer({ book, onProgress, onLoad }: DjvuViewerProps
       for (const p of toFetch) {
         if (!workerRef.current) break;
         if (Math.abs(pageRef.current - centerPage) > 3) {
-          PERF && console.log(`[DjVu perf] prefetch ABORTED: user moved far (center=${centerPage} current=${pageRef.current})`);
+          if (PERF) console.log(`[DjVu perf] prefetch ABORTED: user moved far (center=${centerPage} current=${pageRef.current})`);
           aborted = true;
           break;
         }
@@ -459,7 +486,10 @@ export default function DjvuViewer({ book, onProgress, onLoad }: DjvuViewerProps
     } else {
       // Page: последовательно, прерываем если пользователь переключил страницу
       for (const p of toFetch) {
-        if (pageRef.current !== centerPage) { PERF && console.log(`[DjVu perf] prefetch ABORTED (user moved)`); break; }
+        if (pageRef.current !== centerPage) {
+          if (PERF) console.log(`[DjVu perf] prefetch ABORTED (user moved)`);
+          break;
+        }
         if (!workerRef.current) break;
         await fetchPage(p);
       }
@@ -472,7 +502,11 @@ export default function DjvuViewer({ book, onProgress, onLoad }: DjvuViewerProps
   // ─── Основной рендер страницы (устанавливает page1/page2 state) ───────────
   const renderPage = useCallback(async (pageNum: number) => {
     if (!workerRef.current) return;
-    if (renderingRef.current) { pendingRef.current = pageNum; PERF && console.log(`[DjVu perf] renderPage p${pageNum} QUEUED (pending)`); return; }
+    if (renderingRef.current) {
+      pendingRef.current = pageNum;
+      if (PERF) console.log(`[DjVu perf] renderPage p${pageNum} QUEUED (pending)`);
+      return;
+    }
 
     renderingRef.current = true;
     const tRender = perfNow();
@@ -548,11 +582,12 @@ export default function DjvuViewer({ book, onProgress, onLoad }: DjvuViewerProps
       prefetchAdjacent(pageNum);
       if (pendingRef.current !== null) { const next = pendingRef.current; pendingRef.current = null; renderPage(next); }
     }
-  }, [fetchPage, prefetchAdjacent]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [fetchPage, prefetchAdjacent]);
 
   // ─── Инициализация ───────────────────────────────────────────────────────
   useEffect(() => {
     let mounted = true;
+    const pageCache = pageCacheRef.current;
     const init = async () => {
       if (!containerRef.current) return;
       const tInit = perfNow();
@@ -577,13 +612,7 @@ export default function DjvuViewer({ book, onProgress, onLoad }: DjvuViewerProps
         if (!mounted) return;
 
         t0 = perfNow();
-        const resp = await fetch(`/api/books/${book.id}/file`);
-        if (!resp.ok) throw new Error('Не удалось загрузить файл');
-        if (!mounted) return;
-        perfLog('init: fetch response', t0);
-
-        t0 = perfNow();
-        const arrayBuffer = await resp.arrayBuffer();
+        const arrayBuffer = await resolveBookArrayBuffer(book, format);
         perfLog('init: arrayBuffer', t0, `| ${(arrayBuffer.byteLength / 1024 / 1024).toFixed(1)}MB`);
         if (!mounted) return;
 
@@ -607,7 +636,6 @@ export default function DjvuViewer({ book, onProgress, onLoad }: DjvuViewerProps
         setTotalPages(total);
         setOutlineTree(contents ?? []);
         setPageSizes(sizes ?? []);
-        setDjvuWorker(worker);
         if (containerRef.current) {
           setContainerW(containerRef.current.clientWidth);
           setContainerH(containerRef.current.clientHeight);
@@ -650,7 +678,7 @@ export default function DjvuViewer({ book, onProgress, onLoad }: DjvuViewerProps
       mounted = false;
       if (prefetchRestartRef.current) { clearTimeout(prefetchRestartRef.current); prefetchRestartRef.current = null; }
       if (scrollEndTimerRef.current) { clearTimeout(scrollEndTimerRef.current); scrollEndTimerRef.current = null; }
-      pageCacheRef.current.clear();
+      pageCache.clear();
       if (workerRef.current) {
         try { workerRef.current.cancelAllTasks?.(); } catch {}
         try { workerRef.current.terminate?.(); } catch {}
@@ -670,7 +698,7 @@ export default function DjvuViewer({ book, onProgress, onLoad }: DjvuViewerProps
         ?.scrollIntoView({ behavior: 'instant', block: 'start' });
       setTimeout(() => { suppressScrollVisible.current = false; }, 200);
     });
-  }, [loading]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [loading]);
 
   // ─── Переключение scroll/page → перерисовать / восстановить позицию ─────────
   useEffect(() => {
@@ -685,7 +713,7 @@ export default function DjvuViewer({ book, onProgress, onLoad }: DjvuViewerProps
         setTimeout(() => { suppressScrollVisible.current = false; }, 200);
       });
     }
-  }, [scrollMode]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [loading, renderPage, scrollMode]);
 
   // ─── Переключение spread → перерисовать / восстановить позицию ───────────
   useEffect(() => {
@@ -700,7 +728,7 @@ export default function DjvuViewer({ book, onProgress, onLoad }: DjvuViewerProps
         setTimeout(() => { suppressScrollVisible.current = false; }, 200);
       });
     }
-  }, [spreadMode]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [loading, renderPage, spreadMode]);
 
   // ─── Навигация ────────────────────────────────────────────────────────────
   const emitProgress = useCallback((p: number, total: number) => {
@@ -723,9 +751,9 @@ export default function DjvuViewer({ book, onProgress, onLoad }: DjvuViewerProps
     }
   }, [emitProgress, renderPage]);
 
-  const pageStep = () => spreadModeRef.current && scrollModeRef.current === 'page' ? 2 : 1;
-  const handlePrev = useCallback(() => goToPage(pageRef.current - pageStep()), [goToPage]); // eslint-disable-line react-hooks/exhaustive-deps
-  const handleNext = useCallback(() => goToPage(pageRef.current + pageStep()), [goToPage]); // eslint-disable-line react-hooks/exhaustive-deps
+  const pageStep = () => spreadModeRef.current ? 2 : 1;
+  const handlePrev = useCallback(() => goToPage(pageRef.current - pageStep()), [goToPage]);
+  const handleNext = useCallback(() => goToPage(pageRef.current + pageStep()), [goToPage]);
 
   const handlePageSelect = useCallback((p: number) => { goToPage(p); setSidebarOpen(false); }, [goToPage]);
   const handleOutlineSelect = useCallback(async (url: string) => {
@@ -765,6 +793,20 @@ export default function DjvuViewer({ book, onProgress, onLoad }: DjvuViewerProps
     setScrollMode(mode);
     updateSetting('djvuScrollMode', mode);
   }, [updateSetting]);
+
+  const toggleFullscreen = useCallback(() => {
+    if (!document.fullscreenElement) {
+      document.documentElement.requestFullscreen();
+    } else {
+      document.exitFullscreen();
+    }
+  }, []);
+
+  useEffect(() => {
+    const handler = () => setIsFullscreen(!!document.fullscreenElement);
+    document.addEventListener('fullscreenchange', handler);
+    return () => document.removeEventListener('fullscreenchange', handler);
+  }, []);
 
   const handleSpreadToggle = useCallback(() => {
     const newVal = !spreadModeRef.current;
@@ -879,12 +921,12 @@ export default function DjvuViewer({ book, onProgress, onLoad }: DjvuViewerProps
 
       {/* ── Header ──────────────────────────────────────────────────────────── */}
       {viewSettings.showHeader && (
-        <div className="absolute top-0 left-0 right-0 h-14 bg-base-100 shadow-md z-30 flex items-center px-2 gap-1">
+        <div className="absolute top-0 left-0 right-0 h-14 bg-base-100 shadow-md z-30 flex items-center px-2 gap-1" onMouseDown={(e) => e.preventDefault()}>
 
-          <button className="btn btn-ghost btn-square flex-shrink-0" onClick={() => router.back()} title="Назад">
+          <button tabIndex={-1} className="btn btn-ghost btn-square flex-shrink-0" onClick={() => router.back()} title="Назад">
             <MdHome size={22} />
           </button>
-          <button className="btn btn-ghost btn-square flex-shrink-0" onClick={() => setSidebarOpen(true)} title="Страницы">
+          <button tabIndex={-1} className="btn btn-ghost btn-square flex-shrink-0" onClick={() => setSidebarOpen(true)} title="Страницы">
             <MdList size={24} />
           </button>
 
@@ -897,29 +939,42 @@ export default function DjvuViewer({ book, onProgress, onLoad }: DjvuViewerProps
 
           {/* Zoom */}
           <div className="flex items-center gap-0.5 flex-shrink-0">
-            <button className="btn btn-ghost btn-xs btn-square" onClick={handleZoomOut} title="Уменьшить"><MdRemove size={16} /></button>
-            <div className="dropdown dropdown-bottom">
-              <button tabIndex={0} className="btn btn-ghost btn-xs px-1.5 min-w-[3.5rem] text-xs font-mono">{displayScaleLabel}</button>
-              <ul tabIndex={0} className="dropdown-content z-50 menu menu-xs bg-base-100 shadow-lg rounded-box w-40 p-1">
-                {ZOOM_PRESETS.map(p => (
-                  <li key={p.value}><button onClick={() => handleZoomPreset(p.value)}>{p.label}</button></li>
-                ))}
-              </ul>
+            <button tabIndex={-1} className="btn btn-ghost btn-xs btn-square" onClick={handleZoomOut} title="Уменьшить"><MdRemove size={16} /></button>
+            <div ref={zoomDropdownRef} className="relative" onMouseDown={(e) => e.stopPropagation()}>
+              <button
+                tabIndex={-1}
+                className="btn btn-ghost btn-xs px-1.5 min-w-[3.5rem] text-xs font-mono"
+                title="Масштаб"
+                onMouseDown={(e) => { e.preventDefault(); setZoomDropdownOpen((o) => !o); }}
+              >
+                {displayScaleLabel}
+              </button>
+              {zoomDropdownOpen && (
+                <ul className="absolute top-full left-1/2 -translate-x-1/2 z-50 menu menu-xs bg-base-100 shadow-lg rounded-box w-40 p-1 mt-1">
+                  {ZOOM_PRESETS.map((p) => (
+                    <li key={p.value}>
+                      <button
+                        onMouseDown={(e) => { e.preventDefault(); handleZoomPreset(p.value); setZoomDropdownOpen(false); }}
+                      >{p.label}</button>
+                    </li>
+                  ))}
+                </ul>
+              )}
             </div>
-            <button className="btn btn-ghost btn-xs btn-square" onClick={handleZoomIn} title="Увеличить"><MdAdd size={16} /></button>
+            <button tabIndex={-1} className="btn btn-ghost btn-xs btn-square" onClick={handleZoomIn} title="Увеличить"><MdAdd size={16} /></button>
           </div>
 
           {/* Scroll mode + spread */}
           <div className="flex items-center gap-0.5 flex-shrink-0">
             <button
-              className="btn btn-ghost btn-square"
+              tabIndex={-1} className="btn btn-ghost btn-square"
               onClick={() => handleScrollModeChange(scrollMode === 'page' ? 'scroll' : 'page')}
               title={scrollMode === 'page' ? 'Прокрутка' : 'По страницам'}
             >
               {scrollMode === 'page' ? <IconScrollVertical size={20} /> : <MdCropPortrait size={20} />}
             </button>
             <button
-              className="btn btn-ghost btn-square"
+              tabIndex={-1} className="btn btn-ghost btn-square"
               onClick={handleSpreadToggle}
               title={spreadMode ? 'Убрать разворот' : 'Разворот (2 страницы)'}
             >
@@ -929,18 +984,24 @@ export default function DjvuViewer({ book, onProgress, onLoad }: DjvuViewerProps
 
           {/* Settings / nav */}
           <div className="flex items-center gap-0.5 flex-shrink-0">
-            <button className="btn btn-ghost btn-square" onClick={() => openSettingsDialog('')} title="Настройки"><MdSettings size={20} /></button>
-            <button className="btn btn-ghost btn-square" onClick={handlePrev} title="Предыдущая"><MdArrowBack size={20} /></button>
-            <button className="btn btn-ghost btn-square" onClick={handleNext} title="Следующая"><MdArrowForward size={20} /></button>
+            <button tabIndex={-1} className="btn btn-ghost btn-square" onClick={toggleFullscreen} title={isFullscreen ? 'Выйти из полного экрана' : 'Полный экран'}>
+              {isFullscreen ? <MdFullscreenExit size={20} /> : <MdFullscreen size={20} />}
+            </button>
+            <button tabIndex={-1} className="btn btn-ghost btn-square" onClick={() => openSettingsDialog('')} title="Настройки"><MdSettings size={20} /></button>
+            <button tabIndex={-1} className="btn btn-ghost btn-square" onClick={handlePrev} title="Предыдущая"><MdArrowBack size={20} /></button>
+            <button tabIndex={-1} className="btn btn-ghost btn-square" onClick={handleNext} title="Следующая"><MdArrowForward size={20} /></button>
           </div>
         </div>
       )}
 
       {/* Progress bar */}
       {viewSettings.showProgressInfo && (
-        <div className="absolute bottom-0 left-0 right-0 h-1 bg-base-300 z-30">
-          <div className="h-full bg-primary transition-all duration-300" style={{ width: `${fraction * 100}%` }} />
-        </div>
+        <ReaderProgressBar
+          fraction={fraction}
+          onSeek={(f) => {
+            if (totalPages > 0) goToPage(Math.max(1, Math.round(f * totalPages)));
+          }}
+        />
       )}
 
       {/* ── DjVu container ───────────────────────────────────────────────────── */}
@@ -955,7 +1016,7 @@ export default function DjvuViewer({ book, onProgress, onLoad }: DjvuViewerProps
           <div className="m-auto flex items-center gap-2">
             {/* Слот 1 */}
             {display1 ? (
-              <img
+              <RawImage
                 src={page1!.url}
                 alt={`Страница ${currentPage}`}
                 className="block shadow-md flex-shrink-0"
@@ -973,7 +1034,7 @@ export default function DjvuViewer({ book, onProgress, onLoad }: DjvuViewerProps
             {/* Слот 2 (spread) */}
             {spreadMode && (
               display2 ? (
-                <img
+                <RawImage
                   src={page2!.url}
                   alt={`Страница ${currentPage + 1}`}
                   className="block shadow-md flex-shrink-0"

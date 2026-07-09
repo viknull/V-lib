@@ -7,7 +7,6 @@ import {
   MdArrowBack,
   MdMenuBook,
   MdStar,
-  MdCalendarToday,
   MdDelete,
   MdDownload,
   MdEdit,
@@ -21,11 +20,13 @@ import EditBookModal from '@/components/EditBookModal';
 import BookCoverPlaceholder from '@/components/BookCoverPlaceholder';
 import MaterialsManager from '@/components/MaterialsManager';
 import BookmarkButton from '@/components/BookmarkButton';
-import { MdAttachFile } from 'react-icons/md';
 import { useLibrariesStore } from '@/store/librariesStore';
 import { useReadingListStore } from '@/store/readingListStore';
 import TopBar from '@/components/TopBar';
+import RawImage from '@/components/RawImage';
 import { usePageTitle } from '@/hooks/usePageTitle';
+import { useCurrentUser } from '@/hooks/useCurrentUser';
+import { deleteBook, fetchBookDetailBootstrap, updateBook } from './bookDetailApi';
 
 const FORMAT_BADGE: Record<string, string> = {
   EPUB: 'badge-primary',
@@ -49,7 +50,7 @@ export default function BookDetailPage() {
   const [sections, setSections] = useState<BookSection[]>([]);
   const [loading, setLoading] = useState(true);
   const [activeTab, setActiveTab] = useState<Tab>('annotation');
-  const [isAdmin, setIsAdmin] = useState(false);
+  const { isAdmin } = useCurrentUser();
   const [readingProgress, setReadingProgress] = useState<{ fraction: number; isCompleted: boolean } | null>(null);
   const [editOpen, setEditOpen] = useState(false);
   const [coverOpen, setCoverOpen] = useState(false);
@@ -85,26 +86,27 @@ export default function BookDetailPage() {
     router.push(getFilterUrl(type, value));
   };
 
-  useEffect(() => {
+  const loadBookDetails = useCallback(async () => {
     if (!bookId) return;
-    Promise.all([
-      fetch(`/api/books/${bookId}`).then((r) => r.json()),
-      fetch(`/api/books/${bookId}/sections`).then((r) => r.json()),
-      fetch('/api/auth/me').then((r) => r.json()),
-      fetch(`/api/books/${bookId}/covers`).then((r) => r.json()),
-      fetch(`/api/books/${bookId}/progress`).then((r) => r.json()).catch(() => ({})),
-    ]).then(([bookData, sectionsData, meData, coversData, progressData]) => {
-      setBook(bookData.book ?? null);
-      setSections(sectionsData.sections ?? []);
-      setIsAdmin(meData.user?.username === 'admin');
-      setCoverVariants(coversData.variants ?? []);
-      const p = progressData.progress;
-      if (p) setReadingProgress({ fraction: p.fraction ?? 0, isCompleted: Boolean(p.isCompleted) });
-    }).finally(() => setLoading(false));
-
-    // Свежо синхронизируем статус закладки — мог измениться на сервере (напр. авто-добавление при чтении)
-    refreshBook(parseInt(bookId, 10));
+    setLoading(true);
+    try {
+      const data = await fetchBookDetailBootstrap(Number(bookId));
+      setBook(data.book);
+      setSections(data.sections);
+      setCoverVariants(data.coverVariants);
+      setReadingProgress(data.readingProgress);
+    } catch {
+      setBook(null);
+    } finally {
+      setLoading(false);
+    }
   }, [bookId]);
+
+  useEffect(() => {
+    void loadBookDetails();
+    // Свежо синхронизируем статус закладки — мог измениться на сервере (напр. авто-добавление при чтении)
+    if (bookId) void refreshBook(parseInt(bookId, 10));
+  }, [bookId, loadBookDetails, refreshBook]);
 
   const openLightbox = useCallback(() => {
     setCoverIndex(0);
@@ -140,22 +142,15 @@ export default function BookDetailPage() {
 
   const handleDelete = async () => {
     if (!book?.id || !confirm('Удалить эту книгу?')) return;
-    const res = await fetch(`/api/books/${book.id}`, { method: 'DELETE' });
-    if (res.ok) {
+    try {
+      await deleteBook(book.id);
       const slug = getLibrarySlug();
       router.push(slug ? `/lib/${slug}` : '/library');
-    }
+    } catch {}
   };
 
   const handleSave = async (bookId: number, updates: Partial<Book>) => {
-    const res = await fetch(`/api/books/${bookId}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(updates),
-    });
-    if (!res.ok) throw new Error('Save failed');
-    const data = await res.json();
-    setBook(data.book);
+    setBook(await updateBook(bookId, updates));
   };
 
   if (loading) {
@@ -205,7 +200,7 @@ export default function BookDetailPage() {
             className={`w-full aspect-[2/3] rounded-lg shadow-md overflow-hidden ${book.coverPath || coverVariants.length > 0 ? 'cursor-zoom-in' : ''}`}
             onClick={() => (book.coverPath || coverVariants.length > 0) && openLightbox()}
           >
-            <img
+            <RawImage
               src={`/api/covers/${book.id}`}
               alt={book.title}
               className="w-full h-full object-cover"
@@ -243,29 +238,119 @@ export default function BookDetailPage() {
             </div>
           )}
 
-          {/* Читать */}
-          <a
-            href={`/reader/${book.id}`}
-            className="btn btn-success w-full text-base font-semibold text-white"
-            onClick={(e) => {
-              if (e.ctrlKey || e.metaKey || e.shiftKey || e.button === 1) return;
-              e.preventDefault();
-              router.push(`/reader/${book.id}`);
-            }}
-          >
-            <MdMenuBook size={20} />
-            Читать книгу
-          </a>
+          {/* Читать (с dropdown выбора формата если их несколько) */}
+          {book.formats && book.formats.length > 1 ? (
+            <div className="flex gap-1 w-full">
+              <a
+                href={`/reader/${book.id}`}
+                className="btn btn-success flex-1 text-base font-semibold text-white"
+                onClick={(e) => {
+                  if (e.ctrlKey || e.metaKey || e.shiftKey || e.button === 1) return;
+                  e.preventDefault();
+                  router.push(`/reader/${book.id}`);
+                }}
+              >
+                <MdMenuBook size={20} />
+                Читать книгу
+              </a>
+              <div className="dropdown dropdown-end">
+                <button
+                  tabIndex={0}
+                  className="btn btn-success text-white px-2"
+                  title="Выбрать формат"
+                >
+                  <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="currentColor">
+                    <path d="M7 10l5 5 5-5z"/>
+                  </svg>
+                </button>
+                <ul tabIndex={0} className="dropdown-content menu bg-base-100 rounded-box shadow-lg border border-base-300 z-50 w-36 p-1 mt-1">
+                  {book.formats.map((fmt) => (
+                    <li key={fmt}>
+                      <a
+                        href={`/reader/${book.id}?format=${fmt.toLowerCase()}`}
+                        className="flex items-center gap-2 text-sm"
+                        onClick={(e) => {
+                          if (e.ctrlKey || e.metaKey || e.shiftKey || e.button === 1) return;
+                          e.preventDefault();
+                          router.push(`/reader/${book.id}?format=${fmt.toLowerCase()}`);
+                        }}
+                      >
+                        <span className={`badge badge-xs ${FORMAT_BADGE[fmt.toUpperCase()] ?? 'badge-ghost'}`} />
+                        {fmt.toLowerCase()}
+                        {fmt.toUpperCase() === book.primaryFormat && (
+                          <span className="text-base-content/40 text-xs ml-auto">осн.</span>
+                        )}
+                      </a>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            </div>
+          ) : (
+            <a
+              href={`/reader/${book.id}`}
+              className="btn btn-success w-full text-base font-semibold text-white"
+              onClick={(e) => {
+                if (e.ctrlKey || e.metaKey || e.shiftKey || e.button === 1) return;
+                e.preventDefault();
+                router.push(`/reader/${book.id}`);
+              }}
+            >
+              <MdMenuBook size={20} />
+              Читать книгу
+            </a>
+          )}
 
-          {/* Скачать */}
-          <a
-            href={`/api/books/${book.id}/file`}
-            download
-            className="btn btn-outline w-full"
-          >
-            <MdDownload size={18} />
-            Скачать файл
-          </a>
+          {/* Скачать (с dropdown если несколько форматов) */}
+          {book.formats && book.formats.length > 1 ? (
+            <div className="flex gap-1 w-full">
+              <a
+                href={`/api/books/${book.id}/file`}
+                download
+                className="btn btn-outline flex-1"
+              >
+                <MdDownload size={18} />
+                Скачать файл
+              </a>
+              <div className="dropdown dropdown-end">
+                <button
+                  tabIndex={0}
+                  className="btn btn-outline px-2"
+                  title="Выбрать формат для скачивания"
+                >
+                  <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="currentColor">
+                    <path d="M7 10l5 5 5-5z"/>
+                  </svg>
+                </button>
+                <ul tabIndex={0} className="dropdown-content menu bg-base-100 rounded-box shadow-lg border border-base-300 z-50 w-36 p-1 mt-1">
+                  {book.formats.map((fmt) => (
+                    <li key={fmt}>
+                      <a
+                        href={`/api/books/${book.id}/file?format=${fmt.toLowerCase()}`}
+                        download
+                        className="flex items-center gap-2 text-sm"
+                      >
+                        <span className={`badge badge-xs ${FORMAT_BADGE[fmt.toUpperCase()] ?? 'badge-ghost'}`} />
+                        {fmt.toLowerCase()}
+                        {fmt.toUpperCase() === book.primaryFormat && (
+                          <span className="text-base-content/40 text-xs ml-auto">осн.</span>
+                        )}
+                      </a>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            </div>
+          ) : (
+            <a
+              href={`/api/books/${book.id}/file`}
+              download
+              className="btn btn-outline w-full"
+            >
+              <MdDownload size={18} />
+              Скачать файл
+            </a>
+          )}
 
           {/* Редактировать (только admin) */}
           {isAdmin && (
@@ -561,7 +646,7 @@ export default function BookDetailPage() {
                 </button>
               )}
 
-              <img
+              <RawImage
                 key={activeUrl}
                 src={activeUrl}
                 alt={book.title}
@@ -598,7 +683,7 @@ export default function BookDetailPage() {
                       }`}
                       title={v.label}
                     >
-                      <img src={v.url} alt={v.label} className="w-full h-full object-cover" />
+                      <RawImage src={v.url} alt={v.label} className="w-full h-full object-cover" />
                     </button>
                   ))}
                 </div>

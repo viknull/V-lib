@@ -1,23 +1,25 @@
 /**
- * Create a fresh database with the latest schema (V2).
+ * Create a fresh database with the latest schema.
  *
- * Creates all tables, indexes, FTS5, and seeds default users + 13 libraries.
- * No migration logic — just the final schema.
+ * Creates all tables, indexes, FTS5, and seeds default users + libraries.
+ * Sets PRAGMA user_version = CURRENT_DB_VERSION so the migration runner
+ * knows no migrations are needed on a freshly created database.
  *
  * Run: npx tsx scripts/create-db.ts
  */
 
 import Database from 'better-sqlite3';
 import bcrypt from 'bcryptjs';
+import { CURRENT_DB_VERSION } from '../src/libs/migrations';
 import { fileURLToPath } from 'url';
-import { dirname, join } from 'path';
+import { dirname, join, resolve } from 'path';
 import { mkdirSync, existsSync } from 'fs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 const rootDir = join(__dirname, '..');
-const dataDir = join(rootDir, 'data');
-const dbPath = join(dataDir, 'library.db');
+const dataDir = resolve(process.env.DATA_DIR || join(rootDir, 'data'));
+const dbPath = resolve(process.env.DATABASE_PATH || join(dataDir, 'library.db'));
 
 // ─── Safety check ────────────────────────────────────────────────────────────
 
@@ -27,6 +29,7 @@ if (existsSync(dbPath)) {
   process.exit(1);
 }
 
+mkdirSync(dirname(dbPath), { recursive: true });
 mkdirSync(dataDir, { recursive: true });
 mkdirSync(join(dataDir, 'covers'), { recursive: true });
 
@@ -71,6 +74,23 @@ db.exec(`
     scroll_mode  INTEGER DEFAULT 0,
     text_align   TEXT DEFAULT 'justify',
     hyphenation  INTEGER DEFAULT 1
+  )
+`);
+
+db.exec(`
+  CREATE TABLE reader_settings (
+    user_id          INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    scrolled_mode    INTEGER DEFAULT 0,
+    theme            TEXT DEFAULT 'light',
+    font_family      TEXT,
+    font_size        INTEGER DEFAULT 16,
+    line_height      REAL DEFAULT 1.5,
+    margin_size      INTEGER DEFAULT 20,
+    text_align       TEXT DEFAULT 'justify',
+    hyphenation      INTEGER DEFAULT 0,
+    background_color TEXT,
+    created_at       TEXT DEFAULT CURRENT_TIMESTAMP,
+    updated_at       TEXT DEFAULT CURRENT_TIMESTAMP
   )
 `);
 
@@ -167,6 +187,13 @@ db.exec(`
   )
 `);
 
+db.exec(`
+  CREATE TABLE enum_inpx_folders (
+    id   INTEGER PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE
+  )
+`);
+
 // ─── books ──────────────────────────────────────────────────────────────────
 // A book belongs to exactly one library (library_id).
 // series_id is NOT on books — series membership lives in book_series junction.
@@ -193,7 +220,9 @@ db.exec(`
     primary_source_id INTEGER REFERENCES sources(id),
     created_at        INTEGER DEFAULT (unixepoch()),
     updated_at        INTEGER DEFAULT (unixepoch()),
-    deleted_at        INTEGER
+    deleted_at        INTEGER,
+    title_sort        TEXT NOT NULL DEFAULT '',
+    author_sort       TEXT NOT NULL DEFAULT ''
   )
 `);
 
@@ -318,14 +347,26 @@ db.exec(`
 
 db.exec(`
   CREATE TABLE book_source_catalog (
-    book_id      INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
-    source_id    INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
-    catalog_id   INTEGER NOT NULL,
-    match_score  REAL,
-    match_method TEXT,
+    book_id        INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+    source_id      INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+    catalog_id     INTEGER NOT NULL,
+    match_score    REAL,
+    match_method   TEXT,
+    cover_found    INTEGER,
+    cover_filename TEXT,
     PRIMARY KEY (book_id, source_id)
   )
 `);
+
+db.exec(`
+  CREATE TABLE book_source_filesystem (
+    book_id        INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+    source_id      INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+    cover_filename TEXT,
+    PRIMARY KEY (book_id, source_id)
+  )
+`);
+db.exec(`CREATE INDEX idx_bsfs_book ON book_source_filesystem(book_id)`);
 
 // ─── import_jobs ────────────────────────────────────────────────────────────
 
@@ -341,6 +382,26 @@ db.exec(`
     duplicates      INTEGER NOT NULL DEFAULT 0,
     errors          INTEGER NOT NULL DEFAULT 0,
     error_log       TEXT,
+    started_at      INTEGER,
+    completed_at    INTEGER,
+    created_at      INTEGER NOT NULL DEFAULT (unixepoch()),
+    current_stage   TEXT
+  )
+`);
+
+// ─── admin_jobs ─────────────────────────────────────────────────────────────
+
+db.exec(`
+  CREATE TABLE admin_jobs (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind            TEXT NOT NULL,
+    status          TEXT NOT NULL DEFAULT 'pending',
+    payload_json    TEXT,
+    result_json     TEXT,
+    total_items     INTEGER NOT NULL DEFAULT 0,
+    processed_items INTEGER NOT NULL DEFAULT 0,
+    error_log       TEXT,
+    current_stage   TEXT,
     started_at      INTEGER,
     completed_at    INTEGER,
     created_at      INTEGER NOT NULL DEFAULT (unixepoch())
@@ -367,13 +428,14 @@ db.exec(`
 
 db.exec(`
   CREATE TABLE library_filter_cache (
-    library_id    INTEGER PRIMARY KEY,
-    genres_json   TEXT NOT NULL DEFAULT '[]',
-    author_count  INTEGER NOT NULL DEFAULT 0,
-    series_count  INTEGER NOT NULL DEFAULT 0,
-    tag_count     INTEGER NOT NULL DEFAULT 0,
-    book_count    INTEGER NOT NULL DEFAULT 0,
-    computed_at   INTEGER NOT NULL DEFAULT 0
+    library_id        INTEGER PRIMARY KEY,
+    genres_json       TEXT NOT NULL DEFAULT '[]',
+    genre_groups_json TEXT,
+    author_count      INTEGER NOT NULL DEFAULT 0,
+    series_count      INTEGER NOT NULL DEFAULT 0,
+    tag_count         INTEGER NOT NULL DEFAULT 0,
+    book_count        INTEGER NOT NULL DEFAULT 0,
+    computed_at       INTEGER NOT NULL DEFAULT 0
   )
 `);
 
@@ -451,6 +513,45 @@ db.exec(`
   )
 `);
 
+// ─── user_reading_list ──────────────────────────────────────────────────────
+
+db.exec(`
+  CREATE TABLE user_reading_list (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    book_id    INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+    status     TEXT NOT NULL DEFAULT 'want_to_read',
+    created_at INTEGER DEFAULT (unixepoch()),
+    updated_at INTEGER DEFAULT (unixepoch()),
+    UNIQUE(user_id, book_id)
+  )
+`);
+
+// ─── book_materials ─────────────────────────────────────────────────────────
+
+db.exec(`
+  CREATE TABLE book_materials (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    book_id           INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+    user_id           INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    type              TEXT NOT NULL CHECK(type IN ('file', 'image', 'audio', 'video', 'link')),
+    title             TEXT NOT NULL,
+    description       TEXT,
+    file_path         TEXT,
+    file_size         INTEGER,
+    mime_type         TEXT,
+    original_filename TEXT,
+    url               TEXT,
+    section_index     INTEGER,
+    page_number       INTEGER,
+    progress_percent  REAL,
+    location_cfi      TEXT,
+    sort_order        INTEGER DEFAULT 0,
+    created_at        INTEGER DEFAULT (unixepoch()),
+    updated_at        INTEGER DEFAULT (unixepoch())
+  )
+`);
+
 // ─── FTS5 ───────────────────────────────────────────────────────────────────
 
 db.exec(`
@@ -499,11 +600,13 @@ db.exec(`CREATE INDEX idx_books_active_dateadded ON books(date_added) WHERE dele
 db.exec(`CREATE INDEX idx_books_active_title  ON books(title) WHERE deleted_at IS NULL`);
 db.exec(`CREATE INDEX idx_books_active_author ON books(author, title) WHERE deleted_at IS NULL`);
 // Composite library+sort indexes for filtered listing (covering)
-db.exec(`CREATE INDEX idx_books_lib_year      ON books(library_id, year DESC, id)        WHERE deleted_at IS NULL`);
-db.exec(`CREATE INDEX idx_books_lib_dateadded ON books(library_id, date_added DESC, id) WHERE deleted_at IS NULL`);
-db.exec(`CREATE INDEX idx_books_lib_title     ON books(library_id, title, id)           WHERE deleted_at IS NULL`);
-db.exec(`CREATE INDEX idx_books_lib_author    ON books(library_id, author, title, id)   WHERE deleted_at IS NULL`);
-db.exec(`CREATE INDEX idx_books_lib_created   ON books(library_id, created_at ASC, id)  WHERE deleted_at IS NULL`);
+db.exec(`CREATE INDEX idx_books_lib_year      ON books(library_id, year DESC, id)              WHERE deleted_at IS NULL`);
+db.exec(`CREATE INDEX idx_books_lib_dateadded ON books(library_id, date_added DESC, id)        WHERE deleted_at IS NULL`);
+db.exec(`CREATE INDEX idx_books_lib_title     ON books(library_id, title, id)                  WHERE deleted_at IS NULL`);
+db.exec(`CREATE INDEX idx_books_lib_author    ON books(library_id, author, title, id)          WHERE deleted_at IS NULL`);
+db.exec(`CREATE INDEX idx_books_lib_titlesort ON books(library_id, title_sort, id)             WHERE deleted_at IS NULL`);
+db.exec(`CREATE INDEX idx_books_lib_authorsort ON books(library_id, author_sort, title_sort, id) WHERE deleted_at IS NULL`);
+db.exec(`CREATE INDEX idx_books_lib_created   ON books(library_id, created_at ASC, id)         WHERE deleted_at IS NULL`);
 db.exec(`CREATE INDEX idx_books_lib_active    ON books(library_id) WHERE deleted_at IS NULL`);
 
 // book_files
@@ -516,10 +619,12 @@ db.exec(`CREATE INDEX idx_bf_path ON book_files(file_path)`);
 db.exec(`CREATE INDEX idx_bsf_flib_id ON book_source_flib(flib_id)`);
 db.exec(`CREATE INDEX idx_bsl_libgen_id ON book_source_libgen(libgen_id)`);
 db.exec(`CREATE INDEX idx_bsl_md5 ON book_source_libgen(libgen_md5) WHERE libgen_md5 IS NOT NULL`);
+db.exec(`CREATE INDEX idx_bsc_cover_found ON book_source_catalog(book_id, cover_found)`);
 
 // enum_genres hierarchy
 db.exec(`CREATE INDEX idx_genres_parent  ON enum_genres(parent_id) WHERE parent_id IS NOT NULL`);
 db.exec(`CREATE INDEX idx_genres_fb2code ON enum_genres(fb2_code)  WHERE fb2_code IS NOT NULL`);
+db.exec(`CREATE INDEX idx_inpx_folders_name ON enum_inpx_folders(name)`);
 
 // junction tables
 db.exec(`CREATE INDEX idx_book_authors_author ON book_authors(author_id)`);
@@ -534,15 +639,23 @@ db.exec(`CREATE INDEX idx_books_to_cats_book ON books_to_categories(book_id)`);
 // import_jobs
 db.exec(`CREATE INDEX idx_ij_source ON import_jobs(source_id, status)`);
 
+// admin_jobs
+db.exec(`CREATE INDEX idx_admin_jobs_kind_status ON admin_jobs(kind, status, created_at DESC)`);
+
 // inpx_inp_cache
 db.exec(`CREATE INDEX idx_inpx_inp_cache_source_id ON inpx_inp_cache(source_id)`);
 
 // book_sections
 db.exec(`CREATE INDEX idx_sections_book ON book_sections(book_id, section_index)`);
 
-// reading/annotations
+// reading/annotations/reading_list
 db.exec(`CREATE INDEX idx_progress_user_book ON reading_progress(user_id, book_id)`);
 db.exec(`CREATE INDEX idx_annotations_user_book ON annotations(user_id, book_id, deleted_at)`);
+db.exec(`CREATE INDEX idx_reading_list_user ON user_reading_list(user_id, status)`);
+
+// book_materials
+db.exec(`CREATE INDEX idx_book_materials_book ON book_materials(book_id)`);
+db.exec(`CREATE INDEX idx_book_materials_progress ON book_materials(book_id, progress_percent)`);
 
 // ═══════════════════════════════════════════════════════════════════════════════
 //  SEED DATA
@@ -560,11 +673,17 @@ const defaultUsers = [
 
 const insertUser = db.prepare(`INSERT INTO users (username, password_hash) VALUES (?, ?)`);
 const insertSettings = db.prepare(`INSERT INTO user_settings (user_id, theme, font_size, line_height) VALUES (?, 'light', 16, 1.5)`);
+const insertReaderSettings = db.prepare(`
+  INSERT INTO reader_settings (user_id, scrolled_mode, theme, font_size, line_height, margin_size, text_align, hyphenation)
+  VALUES (?, 0, 'light', 16, 1.5, 20, 'justify', 1)
+`);
 
 for (const u of defaultUsers) {
   const hash = bcrypt.hashSync(u.password, 10);
   const result = insertUser.run(u.username, hash);
-  insertSettings.run(result.lastInsertRowid);
+  const userId = result.lastInsertRowid as number;
+  insertSettings.run(userId);
+  insertReaderSettings.run(userId);
   console.log(`  User: ${u.username} (id=${result.lastInsertRowid})`);
 }
 
@@ -675,12 +794,22 @@ const LIBRARIES: LibDef[] = [
     ],
   },
   {
-    slug: 'misc', name: 'Разное', icon: '📦', sortOrder: 8,
+    slug: 'periodicals', name: 'Журналы и периодика', icon: '📰', sortOrder: 8,
+    categories: [
+      { name: 'Наука и образование', slug: 'science-edu', description: 'Квант, Наука и жизнь, Успехи физических наук' },
+      { name: 'Компьютеры и технологии', slug: 'computers', description: 'Хакер, Upgrade, Компьютерра, ][akep' },
+      { name: 'Электроника и радио', slug: 'electronics', description: 'Радио, Схемотехника, Электроника' },
+      { name: 'Техника и инженерия', slug: 'engineering', description: 'Техника молодёжи, Юный техник, Моделист-конструктор' },
+      { name: 'Научно-популярное', slug: 'popular-science', description: 'Вокруг света, National Geographic, Scientific American' },
+      { name: 'Прочая периодика', slug: 'other', description: 'Газеты, сборники, прочие журналы' },
+    ],
+  },
+  {
+    slug: 'misc', name: 'Разное', icon: '📦', sortOrder: 9,
     categories: [
       { name: 'Справочники', slug: 'reference', description: 'Энциклопедии, словари' },
       { name: 'Домоводство и хобби', slug: 'hobby', description: 'Кулинария, рукоделие, спорт' },
       { name: 'Религия и эзотерика', slug: 'religion', description: 'Религиоведение, духовные практики' },
-      { name: 'Периодика', slug: 'periodicals', description: 'Журналы, газеты, сборники' },
     ],
   },
 ];
@@ -720,7 +849,7 @@ db.transaction(() => {
 
 console.log('\nSeeding genre hierarchy...');
 
-import { INPX_GENRE_HIERARCHY, FB2_GENRE_MAP, FB2_GENRE_GROUP_MAP } from '../src/services/inpx/genreMap';
+import { INPX_GENRE_HIERARCHY, FB2_GENRE_MAP } from '../src/services/inpx/genreMap';
 
 const insertParentGenre = db.prepare(`
   INSERT OR IGNORE INTO enum_genres (name, group_name, sort_order)
@@ -783,6 +912,7 @@ console.log(`  ✓ ${genreCount} genre rows seeded (${INPX_GENRE_HIERARCHY.lengt
 // ═══════════════════════════════════════════════════════════════════════════════
 
 db.exec('ANALYZE');
+db.pragma(`user_version = ${CURRENT_DB_VERSION}`);
 
 const stats = {
   libraries: (db.prepare(`SELECT COUNT(*) as c FROM libraries`).get() as { c: number }).c,
@@ -797,6 +927,7 @@ console.log(`  Libraries:   ${stats.libraries}`);
 console.log(`  Categories:  ${stats.categories}`);
 console.log(`  Users:       ${stats.users}`);
 console.log(`  Database:    ${dbPath}`);
+console.log(`  Schema v:    ${CURRENT_DB_VERSION}`);
 console.log('\nDefault users: admin/admin, user1/user1, user2/user2');
 
 db.close();

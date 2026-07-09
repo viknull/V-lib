@@ -1,7 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireAdmin } from '@/libs/requireAdmin';
-import { getDb } from '@/libs/database';
-import { inpxImportService } from '@/services/inpxImportService';
+import { importService } from '@/services/importService';
+import { inpxSourceCompatService } from '@/services/inpxSourceCompatService';
+import { libraryService } from '@/services/libraryService';
+import { sourceService } from '@/services/sourceService';
 
 type Params = { params: Promise<{ slug: string; sourceId: string }> };
 
@@ -14,25 +16,24 @@ export async function POST(req: NextRequest, { params }: Params) {
   if (auth instanceof NextResponse) return auth;
 
   const { slug, sourceId: sourceIdStr } = await params;
-  const db = getDb();
 
-  const library = db.prepare(`SELECT * FROM libraries WHERE slug = ?`).get(slug) as any;
+  const library = libraryService.findBySlug(slug);
   if (!library) return NextResponse.json({ error: 'Library not found' }, { status: 404 });
 
   const sourceId = parseInt(sourceIdStr, 10);
-  const source = inpxImportService.getSourceById(sourceId);
-  if (!source || source.libraryId !== library.id) {
+  const source = inpxSourceCompatService.findCanonicalById(sourceId, library.id);
+  if (!source) {
     return NextResponse.json({ error: 'Source not found' }, { status: 404 });
   }
 
   // Check for running job
-  const running = db.prepare(
-    `SELECT id FROM scan_jobs WHERE library_id = ? AND status = 'running'`
-  ).get(library.id) as { id: number } | undefined;
+  const running = sourceService
+    .getJobsBySource(source.id, 5)
+    .find((job) => job.status === 'pending' || job.status === 'running' || job.status === 'cancelling');
 
   if (running) {
     return NextResponse.json(
-      { error: 'Import already running', jobId: running.id },
+      { error: 'Import already running', jobId: running.id, job: running },
       { status: 409 }
     );
   }
@@ -41,20 +42,13 @@ export async function POST(req: NextRequest, { params }: Params) {
   const body = await req.json().catch(() => ({}));
   const force = body.force === true;
 
-  // Create scan job
-  const jobResult = db.prepare(`
-    INSERT INTO scan_jobs (library_id, status, started_at)
-    VALUES (?, 'running', datetime('now'))
-  `).run(library.id);
-  const jobId = jobResult.lastInsertRowid as number;
+  const job = sourceService.createJob(source.id);
 
   // Run import asynchronously
-  inpxImportService.runImport(jobId, sourceId, library.id, force).catch((err) => {
-    console.error(`[INPX] Import job ${jobId} crashed:`, err);
-    db.prepare(
-      `UPDATE scan_jobs SET status='failed', error_log=?, completed_at=datetime('now') WHERE id=?`
-    ).run(JSON.stringify([String(err)]), jobId);
-  });
+  importService.runImport(source.id, {
+    jobId: job.id,
+    incremental: !force,
+  }).catch(() => { /* errors are captured in import_jobs */ });
 
-  return NextResponse.json({ jobId, status: 'running' }, { status: 202 });
+  return NextResponse.json({ jobId: job.id, status: job.status, job }, { status: 202 });
 }

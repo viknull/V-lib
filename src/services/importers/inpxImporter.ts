@@ -5,9 +5,79 @@ import { parseInpxLine } from '@/services/inpx/parser';
 import { mapGenres, getGenreGroup } from '@/services/inpx/genreMap';
 import { sourceService } from '@/services/sourceService';
 import { existsSync, readFileSync } from 'fs';
+import { mkdir, readdir, readFile, rm } from 'fs/promises';
 import { join, extname, basename } from 'path';
-import { execFileSync } from 'child_process';
+import { tmpdir } from 'os';
+import { execFile, execFileSync } from 'child_process';
+import { promisify } from 'util';
 import { restoreFb2Images } from '@/services/inpxImageRestoreService';
+
+const execFileAsync = promisify(execFile);
+
+/** Parse annotation XML file, returns map of filename → annotation text */
+function parseAnnotationsXml(xml: string): Map<string, string> {
+  const result = new Map<string, string>();
+  const fileRegex = /<file\s+name="([^"]+)"[^>]*>([\s\S]*?)<\/file>/g;
+  let match;
+  while ((match = fileRegex.exec(xml)) !== null) {
+    const filename = match[1];
+    const content = match[2];
+    const paragraphs: string[] = [];
+    const pRegex = /<p>([\s\S]*?)<\/p>/g;
+    let pMatch;
+    while ((pMatch = pRegex.exec(content)) !== null) {
+      const text = pMatch[1].trim();
+      if (text) paragraphs.push(text);
+    }
+    if (paragraphs.length > 0) {
+      result.set(filename, paragraphs.join('\n'));
+    }
+  }
+  return result;
+}
+
+/**
+ * Load annotations from etc/annotations.7z in the archives directory.
+ * Returns map of archiveFolderName (without extension) → Map<bookFilename, annotationText>.
+ */
+async function loadAnnotations(archivesPath: string, log: (msg: string) => void): Promise<Map<string, Map<string, string>>> {
+  const annotationsPath = join(archivesPath, 'etc', 'annotations.7z');
+  const result = new Map<string, Map<string, string>>();
+
+  if (!existsSync(annotationsPath)) return result;
+
+  log(`loading annotations from ${annotationsPath}`);
+  const { path7za } = await import('7zip-bin');
+  const tmpDir = join(tmpdir(), `book-lib-ann-${Date.now()}`);
+  await mkdir(tmpDir, { recursive: true });
+
+  try {
+    // Async extraction — does not block the event loop, runs concurrently with INPX read
+    await execFileAsync(path7za, ['e', annotationsPath, `-o${tmpDir}`, '-y'], { maxBuffer: 512 * 1024 * 1024 });
+
+    // Read + parse all XML files in parallel
+    const files = await readdir(tmpDir);
+    const entries = await Promise.all(
+      files.map(async (file) => {
+        try {
+          const xml = await readFile(join(tmpDir, file), 'utf-8');
+          const folderKey = file.replace(/\.(7z|zip)$/i, '');
+          return [folderKey, parseAnnotationsXml(xml)] as const;
+        } catch { return null; }
+      })
+    );
+    for (const entry of entries) {
+      if (entry) result.set(entry[0], entry[1]);
+    }
+    log(`annotations loaded: ${result.size} archive folders`);
+  } catch (err) {
+    log(`WARNING: failed to load annotations: ${err}`);
+  } finally {
+    try { await rm(tmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
+  }
+
+  return result;
+}
 
 export class InpxImporter implements BookImporter {
   readonly type = 'inpx';
@@ -50,10 +120,18 @@ export class InpxImporter implements BookImporter {
       console.log(`[INPX] ${ts} — ${msg}`);
     };
 
-    log(`reading INPX file: ${c.inpx_file}`);
-    const { buffer: inpxBuffer } = await readInpxBuffer(c.inpx_file);
+    // Run annotation loading and INPX file reading+decompression concurrently
+    options?.onStage?.('Чтение INPX...');
+    log(`reading INPX + annotations in parallel...`);
+    const [annotations, { buffer: inpxBuffer }] = await Promise.all([
+      loadAnnotations(c.archives_path, log),
+      readInpxBuffer(c.inpx_file),
+    ]);
     log(`INPX loaded: ${(inpxBuffer.length / 1024 / 1024).toFixed(1)} MB, extracting entries...`);
-    const entries = extractInpxEntries(inpxBuffer);
+
+    // Decompress ZIP once — all .inp content is now in memory
+    const allEntries = await extractInpxEntries(inpxBuffer);
+    log(`extracted ${allEntries.length} inp files`);
 
     // Load cache for incremental import
     const cache = new Map<string, string>();
@@ -66,12 +144,28 @@ export class InpxImporter implements BookImporter {
       log(`incremental cache: ${cache.size} entries`);
     }
 
+    // Single pass over already-decompressed content: filter + count lines
+    options?.onStage?.('Подсчёт записей...');
+    let totalLines = 0;
+    const entriesToProcess: typeof allEntries = [];
+    for (const entry of allEntries) {
+      if (options?.incremental && cache.get(entry.filename) === entry.contentHash) continue;
+      const raw = entry.content;
+      for (let i = 0; i < raw.length; i++) {
+        if (raw[i] === '\n' && i > 0 && raw[i - 1] !== '\n') totalLines++;
+      }
+      if (raw.length > 0 && raw[raw.length - 1] !== '\n') totalLines++;
+      entriesToProcess.push(entry);
+    }
+    log(`~${totalLines.toLocaleString()} records to process`);
+    options?.onProgress?.(0, totalLines);
+    options?.onStage?.('Импорт книг...');
+
     let processed = 0;
-    let totalEstimate = 0;
     let inpCount = 0;
     let lastLogTime = Date.now();
 
-    for await (const entry of entries) {
+    for (const entry of entriesToProcess) {
       // extractInpxEntries already strips .inp suffix from filename
       // and provides contentHash — use entry directly
       const { filename: folder, content, contentHash } = entry;
@@ -83,7 +177,6 @@ export class InpxImporter implements BookImporter {
       }
 
       const lines = content.split('\n').filter(Boolean);
-      totalEstimate += lines.length;
 
       let inpBookCount = 0;
       for (const line of lines) {
@@ -110,10 +203,14 @@ export class InpxImporter implements BookImporter {
           const genres = mapGenres(record.genres);
           const virtualPath = `inpx://${sourceId}/${folder}/${record.fileName}.${record.extension}`;
 
+          const fileKey = `${record.fileName}.${record.extension}`;
+          const description = annotations.get(folder)?.get(fileKey);
+
           const book: ImportedBook = {
             title: record.title,
             authors: authorNames,
             year: record.year || undefined,
+            description,
             language: record.language || undefined,
             series: record.series || undefined,
             seriesIndex: record.seriesNumber || undefined,
@@ -136,7 +233,7 @@ export class InpxImporter implements BookImporter {
 
           processed++;
           inpBookCount++;
-          options?.onProgress?.(processed, totalEstimate);
+          options?.onProgress?.(processed, totalLines);
 
           yield book;
         } catch { /* skip malformed lines */ }
@@ -145,10 +242,18 @@ export class InpxImporter implements BookImporter {
       // Update cache for this inp file
       sourceService.upsertInpxCache(sourceId, folder, contentHash, inpBookCount);
 
-      // Periodic log (every 10s)
+      // Periodic log (every 10s) with %, speed, ETA
       const now = Date.now();
       if (now - lastLogTime >= 10000) {
-        log(`inp #${inpCount} "${folder}": ${lines.length} lines, ${inpBookCount} yielded | total: ${processed.toLocaleString()}`);
+        const elapsed = (now - t0) / 1000;
+        const speed = elapsed > 0 ? processed / elapsed : 0;
+        const pct = totalLines > 0 ? Math.round(processed / totalLines * 100) : 0;
+        const etaSec = speed > 0 && totalLines > 0 ? Math.round((totalLines - processed) / speed) : 0;
+        const etaStr = etaSec > 60 ? `${Math.floor(etaSec / 60)}m ${etaSec % 60}s` : `${etaSec}s`;
+        log(
+          `inp #${inpCount} | ${processed.toLocaleString()} / ${totalLines.toLocaleString()} (${pct}%) | ` +
+          `${Math.round(speed).toLocaleString()} кн/с | ETA ~${etaStr}`
+        );
         lastLogTime = now;
       }
     }

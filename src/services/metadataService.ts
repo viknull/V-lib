@@ -1,4 +1,5 @@
 import { BookMetadata as BaseBookMetadata } from '@/types';
+import type { ExtractOptions } from '@/services/extractors/BaseExtractor';
 import { MetadataExtractorFactory, extractMetadata } from './extractors';
 import { subjectsToGenres, extractTags } from '@/utils/genres';
 
@@ -9,6 +10,7 @@ export interface BookMetadata extends BaseBookMetadata {
   description?: string;
   series?: string;
   seriesIndex?: number;
+  coverFileName?: string;
   pageCount?: number;
   fileSize?: number;
 }
@@ -21,10 +23,11 @@ export class MetadataService {
   /**
    * Извлечь метаданные из файла
    */
-  async extract(file: File, format: string): Promise<BookMetadata> {
+  async extract(file: File, format: string, options?: ExtractOptions): Promise<BookMetadata> {
     try {
+      console.log(`[META] extract: file=${file.name}, format=${format}, options.filePath=${options?.filePath ?? '—'}, options.skipCover=${options?.skipCover ?? false}`);
       // Использовать фабрику экстракторов
-      const metadata = await extractMetadata(file);
+      const metadata = await extractMetadata(file, options);
 
       // Конвертировать жанры и теги
       const genres = subjectsToGenres(metadata.subjects || []);
@@ -45,6 +48,7 @@ export class MetadataService {
           console.log(`[META] cover blob → dataUrl: blob.size=${metadata.coverImage!.size}, type=${metadata.coverImage!.type}, dataUrl.len=${url.length}`);
           return url;
         }) : undefined,
+        coverFileName: metadata.coverFileName,
         pageCount: metadata.pageCount,
         fileSize: metadata.fileSize,
       };
