@@ -1,5 +1,15 @@
 import { getDb, normalizeYo, naturalSortKey } from '@/libs/database';
-import { Book, BookSection, ReadingListStatus } from '@/types';
+import {
+  clearBookRelations,
+  getOrCreateLanguageId,
+  getOrCreatePublisherId,
+  getOrCreateSeriesId,
+  saveBookRelations,
+} from '@/services/books/bookRelationWriter';
+import { LIST_BOOK_COLUMNS, mapBookRow, RELATION_SUBQUERIES } from '@/services/books/bookRowMapper';
+import { Book, BookSection } from '@/types';
+
+export { RELATION_SUBQUERIES } from '@/services/books/bookRowMapper';
 
 // ─── Filters cache ──────────────────────────────────────────────────────────
 const _filtersCache = new Map<number | undefined, { data: any; ts: number }>();
@@ -14,161 +24,8 @@ export function invalidateFiltersCache() {
   _countCache.clear();
 }
 
-/** Correlated subqueries that resolve junction-table data via GROUP_CONCAT.
- *  Append to any `SELECT b.* ...` query (requires alias `b` for books table). */
-export const RELATION_SUBQUERIES = `
-  ,(SELECT GROUP_CONCAT(ea.name, '|||') FROM book_authors ba JOIN enum_authors ea ON ba.author_id = ea.id WHERE ba.book_id = b.id ORDER BY ba.position) AS _authors
-  ,(SELECT GROUP_CONCAT(eg.name, '|||') FROM book_genres bg JOIN enum_genres eg ON bg.genre_id = eg.id WHERE bg.book_id = b.id) AS _genres
-  ,(SELECT GROUP_CONCAT(et.name, '|||') FROM book_tags bt JOIN enum_tags et ON bt.tag_id = et.id WHERE bt.book_id = b.id) AS _tags
-  ,(SELECT json_group_array(json_object('name',es.name,'index',bseries.series_index,'position',bseries.position)) FROM book_series bseries JOIN enum_series es ON es.id = bseries.series_id WHERE bseries.book_id = b.id ORDER BY bseries.position) AS _series_json
-  ,(SELECT el.code FROM enum_languages el WHERE el.id = b.language_id) AS _language_code
-  ,(SELECT ep.name FROM enum_publishers ep WHERE ep.id = b.publisher_id) AS _publisher_name
-  ,(SELECT json_object('formats',(SELECT GROUP_CONCAT(fmt,'|||') FROM (SELECT DISTINCT format AS fmt FROM book_files WHERE book_id=b.id)),'pp',MAX(CASE WHEN bf.is_primary=1 THEN bf.file_path END),'pf',MAX(CASE WHEN bf.is_primary=1 THEN bf.format END),'sz',COALESCE(SUM(bf.file_size),0)) FROM book_files bf WHERE bf.book_id=b.id) AS _files_json
-`;
-
-const LIST_BOOK_COLUMNS = `
-  b.id, b.title, b.author, b.year, b.description, b.pages, b.rating, b.rating_count,
-  b.cover_path, b.data_quality, b.primary_source_id, b.date_added, b.created_at,
-  b.updated_at, b.deleted_at
-`;
-
-function splitJoined(v: string | null | undefined): string[] | undefined {
-  return v ? v.split('|||') : undefined;
-}
-
-function mapBook(row: any): Book {
-  if (!row) return undefined as any;
-  let seriesList: { name: string; index?: number; position: number }[] | undefined;
-  if (row._series_json) {
-    try { seriesList = JSON.parse(row._series_json); } catch { seriesList = undefined; }
-  }
-  const primarySeries = seriesList?.[0];
-
-  return {
-    id: row.id,
-    title: row.title,
-    author: row.author,
-    authors: splitJoined(row._authors),
-    year: row.year ?? undefined,
-    description: row.description,
-    isbn: row.isbn ?? undefined,
-    language: row._language_code ?? undefined,
-    publisher: row._publisher_name ?? row.publisher ?? undefined,
-    // Primary series (first by position) for backward compat; full list in seriesList
-    series: primarySeries?.name ?? undefined,
-    seriesIndex: primarySeries?.index ?? undefined,
-    seriesList,
-    pages: row.pages ?? undefined,
-    rating: row.rating ?? undefined,
-    ratingCount: row.rating_count ?? undefined,
-    ageRestriction: row.age_restriction ?? undefined,
-    coverPath: row.cover_path,
-    dataQuality: row.data_quality ?? undefined,
-    primarySourceId: row.primary_source_id ?? undefined,
-    genres: splitJoined(row._genres),
-    tags: splitJoined(row._tags),
-    subjects: row.subjects ? (() => { try { return JSON.parse(row.subjects); } catch { return []; } })() : undefined,
-    // File info (from _files_json combined subquery)
-    ...(() => {
-      if (!row._files_json) return {};
-      try {
-        const f = JSON.parse(row._files_json);
-        return {
-          formats: f.formats ? f.formats.split('|||') : undefined,
-          primaryFilePath: f.pp ?? undefined,
-          primaryFormat: f.pf ? f.pf.toUpperCase() : undefined,
-          totalFileSize: f.sz ?? undefined,
-        };
-      } catch { return {}; }
-    })(),
-    // Organization — libraryId not stored on books; populated by query context when needed
-    dateAdded: row.date_added,
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
-    deletedAt: row.deleted_at,
-    readingListStatus: (row._reading_list_status as ReadingListStatus | null | undefined) ?? null,
-  };
-}
-
-// ─── Enum helpers ──────────────────────────────────────────────────────────
-
-function getOrCreateAuthorId(db: any, name: string): number {
-  db.prepare(`INSERT OR IGNORE INTO enum_authors (name) VALUES (?)`).run(name);
-  return (db.prepare(`SELECT id FROM enum_authors WHERE name = ?`).get(name) as { id: number }).id;
-}
-
-function getOrCreateGenreId(db: any, name: string, groupName?: string | null): number {
-  const parentRow = groupName
-    ? (db.prepare(`SELECT id FROM enum_genres WHERE name = ?`).get(groupName) as { id: number } | undefined)
-    : undefined;
-  db.prepare(`
-    INSERT INTO enum_genres (name, group_name, parent_id) VALUES (?, ?, ?)
-    ON CONFLICT(name) DO UPDATE SET
-      group_name = COALESCE(excluded.group_name, group_name),
-      parent_id  = COALESCE(parent_id, excluded.parent_id)
-  `).run(name, groupName || null, parentRow?.id ?? null);
-  return (db.prepare(`SELECT id FROM enum_genres WHERE name = ?`).get(name) as { id: number }).id;
-}
-
-function getOrCreateSeriesId(db: any, name: string): number {
-  db.prepare(`INSERT OR IGNORE INTO enum_series (name) VALUES (?)`).run(name);
-  return (db.prepare(`SELECT id FROM enum_series WHERE name = ?`).get(name) as { id: number }).id;
-}
-
-function getOrCreateTagId(db: any, name: string): number {
-  db.prepare(`INSERT OR IGNORE INTO enum_tags (name) VALUES (?)`).run(name);
-  return (db.prepare(`SELECT id FROM enum_tags WHERE name = ?`).get(name) as { id: number }).id;
-}
-
-function getOrCreateLanguageId(db: any, code: string): number {
-  db.prepare(`INSERT OR IGNORE INTO enum_languages (code) VALUES (?)`).run(code);
-  return (db.prepare(`SELECT id FROM enum_languages WHERE code = ?`).get(code) as { id: number }).id;
-}
-
-function getOrCreatePublisherId(db: any, name: string): number {
-  db.prepare(`INSERT OR IGNORE INTO enum_publishers (name) VALUES (?)`).run(name);
-  return (db.prepare(`SELECT id FROM enum_publishers WHERE name = ?`).get(name) as { id: number }).id;
-}
-
-/** Save authors/genres/tags junction rows for a book */
-function saveBookRelations(
-  db: any,
-  bookId: number,
-  book: { authors?: string[]; genres?: string[]; tags?: string[] }
-) {
-  if (book.authors && book.authors.length > 0) {
-    const stmt = db.prepare(`INSERT OR IGNORE INTO book_authors (book_id, author_id, position) VALUES (?, ?, ?)`);
-    for (let i = 0; i < book.authors.length; i++) {
-      if (!book.authors[i]) continue;
-      stmt.run(bookId, getOrCreateAuthorId(db, book.authors[i]), i);
-    }
-  }
-  if (book.genres && book.genres.length > 0) {
-    const stmt = db.prepare(`INSERT OR IGNORE INTO book_genres (book_id, genre_id) VALUES (?, ?)`);
-    for (const g of book.genres) {
-      if (!g) continue;
-      stmt.run(bookId, getOrCreateGenreId(db, g));
-    }
-  }
-  if (book.tags && book.tags.length > 0) {
-    const stmt = db.prepare(`INSERT OR IGNORE INTO book_tags (book_id, tag_id) VALUES (?, ?)`);
-    for (const t of book.tags) {
-      if (!t) continue;
-      stmt.run(bookId, getOrCreateTagId(db, t));
-    }
-  }
-}
-
-/** Delete all junction rows for a book (before re-saving) */
-function clearBookRelations(db: any, bookId: number) {
-  db.prepare(`DELETE FROM book_authors WHERE book_id = ?`).run(bookId);
-  db.prepare(`DELETE FROM book_genres WHERE book_id = ?`).run(bookId);
-  db.prepare(`DELETE FROM book_tags WHERE book_id = ?`).run(bookId);
-  // book_series is handled separately in the seriesChanged block
-}
-
 export const bookService = {
-  mapRow: mapBook,
+  mapRow: mapBookRow,
 
   findAll(
     options: {
@@ -313,7 +170,7 @@ export const bookService = {
           ORDER BY ${innerOrder} LIMIT ? OFFSET ?
         )
         ORDER BY ${orderBy}
-      `).all(...selectParams, ...params, effectiveLimit, effectiveOffset).map(mapBook) as Book[];
+      `).all(...selectParams, ...params, effectiveLimit, effectiveOffset).map(mapBookRow) as Book[];
 
       return { books: rows, total };
     }
@@ -329,14 +186,14 @@ export const bookService = {
         ORDER BY ${innerOrder} LIMIT ? OFFSET ?
       )
       ORDER BY ${orderBy}
-    `).all(...selectParams, ...params, limit, offset).map(mapBook) as Book[];
+    `).all(...selectParams, ...params, limit, offset).map(mapBookRow) as Book[];
 
     return { books, total };
   },
 
   findById(id: number): Book | undefined {
     const db = getDb();
-    return mapBook(db.prepare(
+    return mapBookRow(db.prepare(
       `SELECT b.* ${RELATION_SUBQUERIES} FROM books b WHERE b.id = ? AND b.deleted_at IS NULL`
     ).get(id));
   },
@@ -344,7 +201,7 @@ export const bookService = {
   /** Find book by MD5 hash of any of its files */
   findByMd5(md5: string): Book | undefined {
     const db = getDb();
-    return mapBook(db.prepare(`
+    return mapBookRow(db.prepare(`
       SELECT b.* ${RELATION_SUBQUERIES} FROM books b
       WHERE b.id IN (SELECT bf.book_id FROM book_files bf WHERE bf.md5 = ?)
       AND b.deleted_at IS NULL LIMIT 1
@@ -366,7 +223,7 @@ export const bookService = {
   /** Find book by file path (searches book_files table) */
   findByPath(filePath: string): Book | undefined {
     const db = getDb();
-    return mapBook(db.prepare(`
+    return mapBookRow(db.prepare(`
       SELECT b.* ${RELATION_SUBQUERIES} FROM books b
       WHERE b.id IN (SELECT bf.book_id FROM book_files bf WHERE bf.file_path = ?)
       AND b.deleted_at IS NULL LIMIT 1
