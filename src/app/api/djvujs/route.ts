@@ -1,12 +1,7 @@
-import { readFile } from 'fs/promises'
-import path from 'path'
-import { NextResponse } from 'next/server'
+import { withApi } from '@/libs/apiResponse';
+import { serveStaticAsset } from '@/libs/staticAssetRoute';
 
 // Serves the DjVu.js library (IIFE, assigns global DjVu)
-export async function GET() {
-    const filePath = path.join(process.cwd(), 'djvujs/library/dist/djvu.js')
-    const data = await readFile(filePath)
-    return new NextResponse(data, {
-        headers: { 'Content-Type': 'text/javascript' },
-    })
-}
+export const GET = withApi(() => (
+  serveStaticAsset('djvujs/library/dist/djvu.js', 'text/javascript')
+), { logLabel: 'DjVu.js asset error' });

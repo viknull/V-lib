@@ -1,19 +1,13 @@
-import { readFile } from 'fs/promises'
-import path from 'path'
-import { NextResponse } from 'next/server'
+import { join } from 'path';
+import { readRouteParams, withApi } from '@/libs/apiResponse';
+import { serveStaticAsset } from '@/libs/staticAssetRoute';
 
-export async function GET(
-    _req: Request,
-    { params }: { params: Promise<{ cmap: string }> },
-) {
-    const { cmap } = await params
-    const filePath = path.join(process.cwd(), 'foliate-js/vendor/pdfjs/cmaps', cmap)
-    try {
-        const data = await readFile(filePath)
-        return new NextResponse(data, {
-            headers: { 'Content-Type': 'application/octet-stream' },
-        })
-    } catch {
-        return new NextResponse(null, { status: 404 })
-    }
-}
+type Params = { cmap: string };
+
+export const GET = withApi<Params>(async (_req, context) => {
+  const { cmap } = await readRouteParams(context);
+  return serveStaticAsset(cmap, 'application/octet-stream', {
+    root: join(process.cwd(), 'foliate-js/vendor/pdfjs/cmaps'),
+    missingStatus: 404,
+  });
+}, { logLabel: 'PDF.js cmap asset error' });
