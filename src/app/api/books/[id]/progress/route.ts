@@ -1,83 +1,57 @@
-import { NextRequest, NextResponse } from 'next/server';
+import { NextResponse } from 'next/server';
 import { progressService } from '@/services/progressService';
 import { bookService } from '@/services/bookService';
-import { requireAuth } from '@/libs/requireAuth';
+import { ApiError, readRouteParams, withAuth } from '@/libs/apiResponse';
 
-export async function POST(
-  request: NextRequest,
-  { params }: { params: Promise<{ id: string }> }
-) {
-  try {
-    const auth = await requireAuth(request);
-    if (auth instanceof NextResponse) return auth;
+type Params = { id: string };
 
-    const { id } = await params;
-    const book = bookService.findByIdOrMd5(id);
-    if (!book) {
-      return NextResponse.json({ error: 'Book not found' }, { status: 404 });
-    }
-    const bookId = book.id!;
-
-    const body = await request.json();
-    progressService.saveProgress({
-      userId: auth.userId,
-      bookId,
-      locationCfi: body.cfi,
-      sectionId: body.sectionId,
-      sectionIndex: body.sectionIndex,
-      sectionHref: body.sectionHref,
-      fraction: body.fraction,
-      scrollPosition: body.scrollPosition,
-      isCompleted: body.isCompleted,
-    });
-
-    return NextResponse.json({ success: true });
-  } catch (error) {
-    console.error('Save progress error:', error);
-    return NextResponse.json(
-      { error: 'Internal server error' },
-      { status: 500 }
-    );
+export const POST = withAuth<Params>(async (request, context) => {
+  const { id } = await readRouteParams(context);
+  const book = bookService.findByIdOrMd5(id);
+  if (!book) {
+    throw new ApiError('Book not found', 404);
   }
-}
+  const bookId = book.id!;
 
-export async function GET(
-  request: NextRequest,
-  { params }: { params: Promise<{ id: string }> }
-) {
-  try {
-    const auth = await requireAuth(request);
-    if (auth instanceof NextResponse) return auth;
+  const body = await request.json();
+  progressService.saveProgress({
+    userId: context.auth.userId,
+    bookId,
+    locationCfi: body.cfi,
+    sectionId: body.sectionId,
+    sectionIndex: body.sectionIndex,
+    sectionHref: body.sectionHref,
+    fraction: body.fraction,
+    scrollPosition: body.scrollPosition,
+    isCompleted: body.isCompleted,
+  });
 
-    const { id } = await params;
-    const book = bookService.findByIdOrMd5(id);
-    if (!book) {
-      return NextResponse.json({ error: 'Book not found' }, { status: 404 });
-    }
-    const bookId = book.id!;
+  return NextResponse.json({ success: true });
+}, { logLabel: 'Save progress error' });
 
-    const progress = progressService.getProgress(auth.userId, bookId);
-
-    if (!progress) {
-      return NextResponse.json({ progress: null });
-    }
-
-    return NextResponse.json({
-      progress: {
-        locationCfi: progress.locationCfi,
-        sectionId: progress.sectionId,
-        sectionIndex: progress.sectionIndex,
-        sectionHref: progress.sectionHref,
-        fraction: progress.fraction,
-        scrollPosition: progress.scrollPosition,
-        isCompleted: progress.isCompleted,
-      },
-    });
-  } catch (error) {
-    console.error('Get progress error:', error);
-    return NextResponse.json(
-      { error: 'Internal server error' },
-      { status: 500 }
-    );
+export const GET = withAuth<Params>(async (_request, context) => {
+  const { id } = await readRouteParams(context);
+  const book = bookService.findByIdOrMd5(id);
+  if (!book) {
+    throw new ApiError('Book not found', 404);
   }
-}
+  const bookId = book.id!;
+
+  const progress = progressService.getProgress(context.auth.userId, bookId);
+
+  if (!progress) {
+    return NextResponse.json({ progress: null });
+  }
+
+  return NextResponse.json({
+    progress: {
+      locationCfi: progress.locationCfi,
+      sectionId: progress.sectionId,
+      sectionIndex: progress.sectionIndex,
+      sectionHref: progress.sectionHref,
+      fraction: progress.fraction,
+      scrollPosition: progress.scrollPosition,
+      isCompleted: progress.isCompleted,
+    },
+  });
+}, { logLabel: 'Get progress error' });

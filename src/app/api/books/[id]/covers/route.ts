@@ -1,22 +1,13 @@
-import { NextRequest, NextResponse } from 'next/server';
-import { requireAuth } from '@/libs/requireAuth';
+import { NextResponse } from 'next/server';
+import { ApiError, readRouteParams, withAuth } from '@/libs/apiResponse';
 import { bookCoverVariantService } from '@/services/bookCoverVariantService';
 
-export async function GET(
-  request: NextRequest,
-  { params }: { params: Promise<{ id: string }> }
-) {
-  try {
-    const auth = await requireAuth(request);
-    if (auth instanceof NextResponse) return auth;
+type Params = { id: string };
 
-    const { id } = await params;
-    const bookId = parseInt(id, 10);
-    if (isNaN(bookId)) return NextResponse.json({ error: 'Invalid id' }, { status: 400 });
+export const GET = withAuth<Params>(async (_request, context) => {
+  const { id } = await readRouteParams(context);
+  const bookId = parseInt(id, 10);
+  if (isNaN(bookId)) throw new ApiError('Invalid id', 400);
 
-    return NextResponse.json({ variants: await bookCoverVariantService.listVariants(bookId) });
-  } catch (error) {
-    console.error('[covers-list] error:', error);
-    return NextResponse.json({ error: 'Internal error' }, { status: 500 });
-  }
-}
+  return NextResponse.json({ variants: await bookCoverVariantService.listVariants(bookId) });
+}, { logLabel: '[covers-list] error' });
