@@ -1,33 +1,25 @@
-import { NextRequest, NextResponse } from 'next/server';
-import { requireAuth } from '@/libs/requireAuth';
+import { NextResponse } from 'next/server';
+import { ApiError, readRouteParams, withAuth } from '@/libs/apiResponse';
 import { bookService } from '@/services/bookService';
 import { bookNoteService } from '@/services/bookNoteService';
 
-type Params = { params: Promise<{ id: string; bookmarkId: string }> };
+type Params = { id: string; bookmarkId: string };
 
-export async function DELETE(request: NextRequest, { params }: Params) {
-  try {
-    const auth = await requireAuth(request);
-    if (auth instanceof NextResponse) return auth;
-
-    const { id, bookmarkId } = await params;
-    const book = bookService.findByIdOrMd5(id);
-    if (!book?.id) {
-      return NextResponse.json({ error: 'Book not found' }, { status: 404 });
-    }
-
-    const parsedBookmarkId = Number(bookmarkId);
-    if (!Number.isInteger(parsedBookmarkId) || parsedBookmarkId <= 0) {
-      return NextResponse.json({ error: 'Invalid bookmark id' }, { status: 400 });
-    }
-
-    if (!bookNoteService.deleteBookmark(auth.userId, book.id, parsedBookmarkId)) {
-      return NextResponse.json({ error: 'Bookmark not found' }, { status: 404 });
-    }
-
-    return NextResponse.json({ success: true });
-  } catch (error) {
-    console.error('Delete bookmark error:', error);
-    return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
+export const DELETE = withAuth<Params>(async (_request, context) => {
+  const { id, bookmarkId } = await readRouteParams(context);
+  const book = bookService.findByIdOrMd5(id);
+  if (!book?.id) {
+    throw new ApiError('Book not found', 404);
   }
-}
+
+  const parsedBookmarkId = Number(bookmarkId);
+  if (!Number.isInteger(parsedBookmarkId) || parsedBookmarkId <= 0) {
+    throw new ApiError('Invalid bookmark id', 400);
+  }
+
+  if (!bookNoteService.deleteBookmark(context.auth.userId, book.id, parsedBookmarkId)) {
+    throw new ApiError('Bookmark not found', 404);
+  }
+
+  return NextResponse.json({ success: true });
+}, { logLabel: 'Delete bookmark error' });
