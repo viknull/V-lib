@@ -1,62 +1,53 @@
-import { NextRequest, NextResponse } from 'next/server';
-import { requireAdmin } from '@/libs/requireAdmin';
+import { NextResponse } from 'next/server';
+import { ApiError, readRouteParams, withAdmin } from '@/libs/apiResponse';
 import { inpxSourceCompatService } from '@/services/inpxSourceCompatService';
 import { libraryService } from '@/services/libraryService';
 import { existsSync } from 'fs';
 
-type Params = { params: Promise<{ slug: string }> };
+type Params = { slug: string };
 
 /**
  * GET /api/libraries/{slug}/inpx-sources
  * List all INPX sources for a library.
  */
-export async function GET(req: NextRequest, { params }: Params) {
-  const auth = await requireAdmin(req);
-  if (auth instanceof NextResponse) return auth;
-
-  const { slug } = await params;
+export const GET = withAdmin<Params>(async (_req, context) => {
+  const { slug } = await readRouteParams(context);
   const library = libraryService.findBySlug(slug);
-  if (!library) return NextResponse.json({ error: 'Library not found' }, { status: 404 });
+  if (!library) throw new ApiError('Library not found', 404);
 
   const sources = inpxSourceCompatService.getSourcesByLibrary(library.id);
   return NextResponse.json({ sources });
-}
+}, { logLabel: 'Library INPX sources API error' });
 
 /**
  * POST /api/libraries/{slug}/inpx-sources
  * Add a new INPX source to a library.
  */
-export async function POST(req: NextRequest, { params }: Params) {
-  const auth = await requireAdmin(req);
-  if (auth instanceof NextResponse) return auth;
-
-  const { slug } = await params;
+export const POST = withAdmin<Params>(async (req, context) => {
+  const { slug } = await readRouteParams(context);
   const library = libraryService.findBySlug(slug);
-  if (!library) return NextResponse.json({ error: 'Library not found' }, { status: 404 });
+  if (!library) throw new ApiError('Library not found', 404);
 
   const body = await req.json();
   const { name, inpxFile, archivesPath } = body;
 
   if (!name || !inpxFile || !archivesPath) {
-    return NextResponse.json(
-      { error: 'name, inpxFile, and archivesPath are required' },
-      { status: 400 }
-    );
+    throw new ApiError('name, inpxFile, and archivesPath are required', 400);
   }
 
   if (!existsSync(inpxFile)) {
-    return NextResponse.json({ error: `INPX file not found: ${inpxFile}` }, { status: 400 });
+    throw new ApiError(`INPX file not found: ${inpxFile}`, 400);
   }
 
   if (!existsSync(archivesPath)) {
-    return NextResponse.json({ error: `Archives path not found: ${archivesPath}` }, { status: 400 });
+    throw new ApiError(`Archives path not found: ${archivesPath}`, 400);
   }
 
   let source;
   try {
     source = inpxSourceCompatService.createSource(library.id, name, inpxFile, archivesPath);
   } catch (err: any) {
-    return NextResponse.json({ error: err.message }, { status: 400 });
+    throw new ApiError(err.message, 400);
   }
 
   return NextResponse.json(
@@ -66,4 +57,4 @@ export async function POST(req: NextRequest, { params }: Params) {
     },
     { status: 201 }
   );
-}
+}, { logLabel: 'Create library INPX source API error' });

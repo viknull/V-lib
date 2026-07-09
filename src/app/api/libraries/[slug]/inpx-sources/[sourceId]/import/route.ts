@@ -1,29 +1,26 @@
-import { NextRequest, NextResponse } from 'next/server';
-import { requireAdmin } from '@/libs/requireAdmin';
+import { NextResponse } from 'next/server';
+import { ApiError, readRouteParams, withAdmin } from '@/libs/apiResponse';
 import { importService } from '@/services/importService';
 import { inpxSourceCompatService } from '@/services/inpxSourceCompatService';
 import { libraryService } from '@/services/libraryService';
 import { sourceService } from '@/services/sourceService';
 
-type Params = { params: Promise<{ slug: string; sourceId: string }> };
+type Params = { slug: string; sourceId: string };
 
 /**
  * POST /api/libraries/{slug}/inpx-sources/{sourceId}/import
  * Start importing books from an INPX source. Runs asynchronously.
  */
-export async function POST(req: NextRequest, { params }: Params) {
-  const auth = await requireAdmin(req);
-  if (auth instanceof NextResponse) return auth;
-
-  const { slug, sourceId: sourceIdStr } = await params;
+export const POST = withAdmin<Params>(async (req, context) => {
+  const { slug, sourceId: sourceIdStr } = await readRouteParams(context);
 
   const library = libraryService.findBySlug(slug);
-  if (!library) return NextResponse.json({ error: 'Library not found' }, { status: 404 });
+  if (!library) throw new ApiError('Library not found', 404);
 
   const sourceId = parseInt(sourceIdStr, 10);
   const source = inpxSourceCompatService.findCanonicalById(sourceId, library.id);
   if (!source) {
-    return NextResponse.json({ error: 'Source not found' }, { status: 404 });
+    throw new ApiError('Source not found', 404);
   }
 
   // Check for running job
@@ -51,4 +48,4 @@ export async function POST(req: NextRequest, { params }: Params) {
   }).catch(() => { /* errors are captured in import_jobs */ });
 
   return NextResponse.json({ jobId: job.id, status: job.status, job }, { status: 202 });
-}
+}, { logLabel: 'Library INPX import API error' });

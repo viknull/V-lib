@@ -1,23 +1,20 @@
-import { NextRequest, NextResponse } from 'next/server';
-import { requireAdmin } from '@/libs/requireAdmin';
+import { NextResponse } from 'next/server';
+import { ApiError, readRouteParams, withAdmin } from '@/libs/apiResponse';
 import { sourceService } from '@/services/sourceService';
 import { importService } from '@/services/importService';
 
-type Params = { params: Promise<{ id: string }> };
+type Params = { id: string };
 
 /**
  * POST /api/sources/:id/import
  * Start import from this source.
  * Body (optional): { force?: boolean, limit?: number, languages?: string[], formats?: string[] }
  */
-export async function POST(req: NextRequest, { params }: Params) {
-  const auth = await requireAdmin(req);
-  if (auth instanceof NextResponse) return auth;
-
-  const { id } = await params;
+export const POST = withAdmin<Params>(async (req, context) => {
+  const { id } = await readRouteParams(context);
   const sourceId = Number(id);
   const source = sourceService.findById(sourceId);
-  if (!source) return NextResponse.json({ error: 'Source not found' }, { status: 404 });
+  if (!source) throw new ApiError('Source not found', 404);
 
   // Check if already importing
   if (source.status === 'syncing') {
@@ -45,23 +42,20 @@ export async function POST(req: NextRequest, { params }: Params) {
   }).catch(() => { /* errors are captured in job */ });
 
   return NextResponse.json({ job }, { status: 202 });
-}
+}, { logLabel: 'Source import API error' });
 
 /**
  * DELETE /api/sources/:id/import
  * Cancel a running import for this source.
  */
-export async function DELETE(req: NextRequest, { params }: Params) {
-  const auth = await requireAdmin(req);
-  if (auth instanceof NextResponse) return auth;
-
-  const { id } = await params;
+export const DELETE = withAdmin<Params>(async (_req, context) => {
+  const { id } = await readRouteParams(context);
   const sourceId = Number(id);
 
   const cancelled = importService.cancelImport(sourceId);
   if (!cancelled) {
-    return NextResponse.json({ error: 'No running import for this source' }, { status: 404 });
+    throw new ApiError('No running import for this source', 404);
   }
 
   return NextResponse.json({ ok: true, message: 'Cancellation requested' });
-}
+}, { logLabel: 'Source import cancel API error' });

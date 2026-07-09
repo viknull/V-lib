@@ -1,5 +1,5 @@
-import { NextRequest, NextResponse } from 'next/server';
-import { requireAdmin } from '@/libs/requireAdmin';
+import { NextResponse } from 'next/server';
+import { ApiError, readRouteParams, withAdmin } from '@/libs/apiResponse';
 import { validateRootPath, resolveLibraryPath } from '@/utils/fileUtils';
 import { runScan } from '@/services/scanService';
 import { inpxScanCompatService } from '@/services/inpxScanCompatService';
@@ -8,7 +8,7 @@ import { scanJobService } from '@/services/scanJobService';
 import { sourceService } from '@/services/sourceService';
 import { existsSync } from 'fs';
 
-type Params = { params: Promise<{ slug: string }> };
+type Params = { slug: string };
 
 const STALE_TIMEOUT_MS = 60 * 60 * 1000; // 1 hour
 
@@ -16,14 +16,11 @@ const STALE_TIMEOUT_MS = 60 * 60 * 1000; // 1 hour
  * POST /api/libraries/{slug}/scan
  * Starts a background scan for the library. Admin only.
  */
-export async function POST(req: NextRequest, { params }: Params) {
-  const auth = await requireAdmin(req);
-  if (auth instanceof NextResponse) return auth;
-
-  const { slug } = await params;
+export const POST = withAdmin<Params>(async (req, context) => {
+  const { slug } = await readRouteParams(context);
 
   const library = libraryService.findBySlug(slug);
-  if (!library) return NextResponse.json({ error: 'Library not found' }, { status: 404 });
+  if (!library) throw new ApiError('Library not found', 404);
 
   const hasInpxSources = inpxScanCompatService.hasSources(library.id);
 
@@ -35,10 +32,6 @@ export async function POST(req: NextRequest, { params }: Params) {
         { error: 'Import already running', jobId: running.id, job: running },
         { status: 409 }
       );
-    }
-
-    if (!hasInpxSources) {
-      return NextResponse.json({ error: 'No INPX sources configured' }, { status: 400 });
     }
 
     const body = await req.json().catch(() => ({}));
@@ -66,15 +59,12 @@ export async function POST(req: NextRequest, { params }: Params) {
   const rootPath = `libraries/${library.slug}`;
   const validation = validateRootPath(rootPath);
   if (!validation.valid) {
-    return NextResponse.json({ error: validation.error }, { status: 400 });
+    throw new ApiError(validation.error ?? 'Invalid root path', 400);
   }
 
   const rootAbsPath = resolveLibraryPath(rootPath);
   if (!existsSync(rootAbsPath)) {
-    return NextResponse.json(
-      { error: `Root path does not exist: ${rootPath}` },
-      { status: 400 }
-    );
+    throw new ApiError(`Root path does not exist: ${rootPath}`, 400);
   }
 
   const coversPath = sourceService.getFirstFilesystemCoversPath();
@@ -89,20 +79,17 @@ export async function POST(req: NextRequest, { params }: Params) {
   });
 
   return NextResponse.json({ jobId: job.id, status: job.status }, { status: 202 });
-}
+}, { logLabel: 'Library scan API error' });
 
 /**
  * GET /api/libraries/{slug}/scan/status
  * Returns the current/latest scan job status.
  */
-export async function GET(req: NextRequest, { params }: Params) {
-  const auth = await requireAdmin(req);
-  if (auth instanceof NextResponse) return auth;
-
-  const { slug } = await params;
+export const GET = withAdmin<Params>(async (_req, context) => {
+  const { slug } = await readRouteParams(context);
 
   const library = libraryService.findBySlug(slug);
-  if (!library) return NextResponse.json({ error: 'Library not found' }, { status: 404 });
+  if (!library) throw new ApiError('Library not found', 404);
 
   if (inpxScanCompatService.hasSources(library.id)) {
     return NextResponse.json({ job: inpxScanCompatService.getLatest(library.id) ?? null });
@@ -115,4 +102,4 @@ export async function GET(req: NextRequest, { params }: Params) {
   if (!job) return NextResponse.json({ job: null });
 
   return NextResponse.json({ job });
-}
+}, { logLabel: 'Library scan status API error' });
