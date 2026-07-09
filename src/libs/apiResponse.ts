@@ -1,4 +1,28 @@
-import { NextResponse } from 'next/server';
+import { NextRequest, NextResponse } from 'next/server';
+import { requireAdmin } from '@/libs/requireAdmin';
+import { requireAuth } from '@/libs/requireAuth';
+
+type AuthSuccess = { userId: number; username: string };
+type RouteContext<TParams extends Record<string, string> = Record<string, string>> = {
+  params?: Promise<TParams>;
+};
+type AuthRouteContext<TParams extends Record<string, string> = Record<string, string>> =
+  RouteContext<TParams> & { auth: AuthSuccess };
+type AuthRouteHandler<TParams extends Record<string, string> = Record<string, string>> = (
+  request: NextRequest,
+  context: AuthRouteContext<TParams>,
+) => Response | Promise<Response>;
+
+export class ApiError extends Error {
+  constructor(
+    message: string,
+    readonly status = 400,
+    readonly detail?: unknown,
+  ) {
+    super(message);
+    this.name = 'ApiError';
+  }
+}
 
 export function jsonError(message: string, status = 400): NextResponse {
   return NextResponse.json({ error: message }, { status });
@@ -6,6 +30,68 @@ export function jsonError(message: string, status = 400): NextResponse {
 
 export function internalError(): NextResponse {
   return jsonError('Internal server error', 500);
+}
+
+export function handleApiError(error: unknown, logLabel = 'API route error'): NextResponse {
+  if (error instanceof ApiError) {
+    return NextResponse.json(
+      { error: error.message, ...(error.detail == null ? {} : { detail: error.detail }) },
+      { status: error.status },
+    );
+  }
+
+  const sqliteCode = typeof error === 'object' && error != null && 'code' in error
+    ? String((error as { code?: unknown }).code)
+    : '';
+  if (sqliteCode === 'SQLITE_CONSTRAINT_UNIQUE') {
+    return jsonError('Conflict', 409);
+  }
+
+  console.error(logLabel, error);
+  return internalError();
+}
+
+export function withAuth<TParams extends Record<string, string> = Record<string, string>>(
+  handler: AuthRouteHandler<TParams>,
+  options: { logLabel?: string } = {},
+) {
+  return async (
+    request: NextRequest,
+    context: RouteContext<TParams> = {},
+  ): Promise<Response> => {
+    try {
+      const auth = await requireAuth(request);
+      if (auth instanceof NextResponse) return auth;
+      return await handler(request, { ...context, auth });
+    } catch (error) {
+      return handleApiError(error, options.logLabel);
+    }
+  };
+}
+
+export function withAdmin<TParams extends Record<string, string> = Record<string, string>>(
+  handler: AuthRouteHandler<TParams>,
+  options: { logLabel?: string } = {},
+) {
+  return async (
+    request: NextRequest,
+    context: RouteContext<TParams> = {},
+  ): Promise<Response> => {
+    try {
+      const auth = await requireAdmin(request);
+      if (auth instanceof NextResponse) return auth;
+      return await handler(request, { ...context, auth });
+    } catch (error) {
+      return handleApiError(error, options.logLabel);
+    }
+  };
+}
+
+export async function readRouteParams<TParams extends Record<string, string>>(
+  context: RouteContext<TParams>,
+): Promise<TParams> {
+  if (!context.params) throw new ApiError('Missing route params', 400);
+  return context.params;
 }
 
 export function parsePositiveInt(value: string | null | undefined): number | null {
