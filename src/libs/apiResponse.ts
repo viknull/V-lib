@@ -8,9 +8,15 @@ type RouteContext<TParams extends Record<string, string> = Record<string, string
 };
 type AuthRouteContext<TParams extends Record<string, string> = Record<string, string>> =
   RouteContext<TParams> & { auth: AuthSuccess };
+type TimedAuthRouteContext<TParams extends Record<string, string> = Record<string, string>> =
+  AuthRouteContext<TParams> & { timing: { startedAt: number; authMs: number } };
 type AuthRouteHandler<TParams extends Record<string, string> = Record<string, string>> = (
   request: NextRequest,
   context: AuthRouteContext<TParams>,
+) => Response | Promise<Response>;
+type TimedAuthRouteHandler<TParams extends Record<string, string> = Record<string, string>> = (
+  request: NextRequest,
+  context: TimedAuthRouteContext<TParams>,
 ) => Response | Promise<Response>;
 
 export class ApiError extends Error {
@@ -63,6 +69,27 @@ export function withAuth<TParams extends Record<string, string> = Record<string,
       const auth = await requireAuth(request);
       if (auth instanceof NextResponse) return auth;
       return await handler(request, { ...context, auth });
+    } catch (error) {
+      return handleApiError(error, options.logLabel);
+    }
+  };
+}
+
+export function withAuthTiming<TParams extends Record<string, string> = Record<string, string>>(
+  handler: TimedAuthRouteHandler<TParams>,
+  options: { logLabel?: string } = {},
+) {
+  return async (
+    request: NextRequest,
+    context: RouteContext<TParams> = {},
+  ): Promise<Response> => {
+    const startedAt = performance.now();
+    try {
+      const authStart = performance.now();
+      const auth = await requireAuth(request);
+      if (auth instanceof NextResponse) return auth;
+      const authMs = performance.now() - authStart;
+      return await handler(request, { ...context, auth, timing: { startedAt, authMs } });
     } catch (error) {
       return handleApiError(error, options.logLabel);
     }
