@@ -10,7 +10,7 @@ E-book library management and reader application. Handles multi-library book col
 
 - **Next.js 16** (App Router) + **React 19** + **TypeScript** (strict, ES2022)
 - **SQLite** (better-sqlite3, WAL mode) as primary DB; **MySQL2** for external source imports
-- **Tailwind CSS 3.4** + **DaisyUI 4** (light/dark/sepia themes)
+- **Tailwind CSS 4.3** + **DaisyUI 5.6** (light/dark/sepia themes)
 - **Zustand 5** for client state
 - **JWT auth** (jose + bcryptjs), httpOnly cookies
 - **foliate-js** — vendored e-book reader library in `/foliate-js/`
