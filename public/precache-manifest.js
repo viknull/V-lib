@@ -54,7 +54,7 @@ self.__BOOK_LIB_PRECACHE = [
   "/_next/static/chunks/41hpapqs8lrne.js",
   "/_next/static/chunks/44glksuti2bbu.js",
   "/_next/static/chunks/turbopack-3uah-b8z9q81l.js",
-  "/_next/static/l348geuJw2pNp4NPJ1vZ5/_buildManifest.js",
-  "/_next/static/l348geuJw2pNp4NPJ1vZ5/_clientMiddlewareManifest.js",
-  "/_next/static/l348geuJw2pNp4NPJ1vZ5/_ssgManifest.js"
+  "/_next/static/npSGiiol9g7BHZwbEclu4/_buildManifest.js",
+  "/_next/static/npSGiiol9g7BHZwbEclu4/_clientMiddlewareManifest.js",
+  "/_next/static/npSGiiol9g7BHZwbEclu4/_ssgManifest.js"
 ];
