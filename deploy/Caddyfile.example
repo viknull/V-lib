@@ -1,0 +1,13 @@
+# Public deployment: Caddy provisions TLS automatically and serves clients over
+# HTTP/2 or HTTP/3 while Next.js remains bound to the local interface.
+booklib.example.com {
+    encode zstd gzip
+    reverse_proxy 127.0.0.1:1099
+}
+
+# LAN-only alternative (install Caddy's local CA on client devices):
+# https://192.168.1.108 {
+#     tls internal
+#     encode zstd gzip
+#     reverse_proxy 127.0.0.1:1099
+# }

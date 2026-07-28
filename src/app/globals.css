@@ -1,13 +1,236 @@
-@tailwind base;
-@tailwind components;
-@tailwind utilities;
+@import "tailwindcss";
+
+@plugin "@tailwindcss/typography";
+
+@plugin "daisyui" {
+  themes: light --default, dark --prefersdark, dim;
+  include: properties, scrollbar, svg, rootscrolllock, rootscrollgutter, rootcolor,
+    alert, avatar, badge, breadcrumbs, button, card, checkbox, divider, dropdown,
+    input, kbd, link, menu, modal, navbar, progress, radio,
+    range, rating, select, skeleton, stack, stat, table, textarea, toast,
+    toggle, typography, join, radius;
+}
+
+/* Keep the application palettes stable while migrating to daisyUI 5 tokens. */
+@plugin "daisyui/theme" {
+  name: "nord";
+  default: false;
+  prefersdark: false;
+  color-scheme: light;
+  --color-primary: #5e81ac;
+  --color-primary-content: #ffffff;
+  --color-secondary: #81a1c1;
+  --color-secondary-content: #2e3440;
+  --color-accent: #88c0d0;
+  --color-accent-content: #2e3440;
+  --color-neutral: #4c566a;
+  --color-neutral-content: #eceff4;
+  --color-base-100: #eceff4;
+  --color-base-200: #e5e9f0;
+  --color-base-300: #d8dee9;
+  --color-base-content: #2e3440;
+  --color-info: #5e81ac;
+  --color-info-content: #ffffff;
+  --color-success: #a3be8c;
+  --color-success-content: #2e3440;
+  --color-warning: #ebcb8b;
+  --color-warning-content: #2e3440;
+  --color-error: #bf616a;
+  --color-error-content: #ffffff;
+  --radius-selector: 1.9rem;
+  --radius-field: 0.5rem;
+  --radius-box: 1rem;
+  --size-selector: 0.25rem;
+  --size-field: 0.25rem;
+  --border: 1px;
+  --depth: 1;
+  --noise: 0;
+}
+
+@plugin "daisyui/theme" {
+  name: "sepia";
+  default: false;
+  prefersdark: false;
+  color-scheme: light;
+  --color-primary: #8b6914;
+  --color-primary-content: #ffffff;
+  --color-secondary: #6b5c3e;
+  --color-secondary-content: #ffffff;
+  --color-accent: #7a6a4f;
+  --color-accent-content: #ffffff;
+  --color-neutral: #5c4a32;
+  --color-neutral-content: #f0e6d2;
+  --color-base-100: #f8f1e3;
+  --color-base-200: #efe5d0;
+  --color-base-300: #e2d5bc;
+  --color-base-content: #4a3728;
+  --color-info: #2e8bc9;
+  --color-info-content: #ffffff;
+  --color-success: #5a8a3c;
+  --color-success-content: #ffffff;
+  --color-warning: #c48a1a;
+  --color-warning-content: #ffffff;
+  --color-error: #b84233;
+  --color-error-content: #ffffff;
+  --radius-selector: 1.9rem;
+  --radius-field: 0.5rem;
+  --radius-box: 1rem;
+  --size-selector: 0.25rem;
+  --size-field: 0.25rem;
+  --border: 1px;
+  --depth: 1;
+  --noise: 0;
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+}
+
+/* daisyUI 5 leaves the pointer cursor opt-in for buttons. Keep that behavior
+   elsewhere, but make every actionable item in the application sidebar
+   visually consistent with navigation links. */
+[data-app-sidebar] :where(a[href], button:not(:disabled), [role="button"]:not([aria-disabled="true"])) {
+  cursor: pointer;
+}
+
+[data-app-sidebar] :where(button:disabled, [aria-disabled="true"]) {
+  cursor: not-allowed;
+}
+
+/* Lightweight replacements for the two largest daisyUI component modules. */
+@layer components {
+  .loading {
+    display: inline-block;
+    width: 1.5rem;
+    height: 1.5rem;
+    flex: none;
+    vertical-align: middle;
+  }
+
+  .loading-spinner {
+    border: 2px solid color-mix(in srgb, currentColor 25%, transparent);
+    border-top-color: currentColor;
+    border-radius: 9999px;
+    animation: book-lib-spin 0.8s linear infinite;
+  }
+
+  [data-theme="sepia"] .loading-spinner {
+    color: var(--color-primary);
+  }
+
+  [data-theme="sepia"] .btn .loading-spinner {
+    color: inherit;
+  }
+
+  .loading-xs {
+    width: 0.75rem;
+    height: 0.75rem;
+  }
+
+  .loading-sm {
+    width: 1rem;
+    height: 1rem;
+  }
+
+  .loading-md {
+    width: 1.5rem;
+    height: 1.5rem;
+  }
+
+  .loading-lg {
+    width: 2.5rem;
+    height: 2.5rem;
+  }
+
+  .file-input {
+    display: inline-flex;
+    width: 100%;
+    height: 2.5rem;
+    overflow: hidden;
+    border: var(--border) solid var(--color-base-300);
+    border-radius: var(--radius-field);
+    background: var(--color-base-100);
+    color: var(--color-base-content);
+    font-size: 0.875rem;
+  }
+
+  .file-input::file-selector-button {
+    height: 100%;
+    margin-inline-end: 0.75rem;
+    padding-inline: 0.75rem;
+    cursor: pointer;
+    border: 0;
+    border-inline-end: var(--border) solid var(--color-base-300);
+    background: var(--color-base-200);
+    color: var(--color-base-content);
+    font: inherit;
+  }
+
+  .file-input-sm {
+    height: 2rem;
+    font-size: 0.75rem;
+  }
+
+  .tabs {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+  }
+
+  .tab {
+    display: inline-flex;
+    height: 2rem;
+    cursor: pointer;
+    align-items: center;
+    justify-content: center;
+    padding-inline: 0.75rem;
+    color: color-mix(in oklab, var(--color-base-content) 65%, transparent);
+    transition: color 150ms, background-color 150ms, border-color 150ms;
+  }
+
+  .tabs-sm .tab {
+    height: 1.5rem;
+    padding-inline: 0.5rem;
+    font-size: 0.75rem;
+  }
+
+  .tabs-box {
+    gap: 0.25rem;
+    padding: 0.25rem;
+    border-radius: var(--radius-field);
+    background: var(--color-base-200);
+  }
+
+  .tabs-box .tab {
+    border-radius: max(calc(var(--radius-field) - 0.25rem), 0.25rem);
+  }
+
+  .tabs-box .tab-active {
+    background: var(--color-base-100);
+    color: var(--color-base-content);
+    box-shadow: 0 1px 2px color-mix(in oklab, var(--color-base-content) 15%, transparent);
+  }
+
+  .tabs-border .tab {
+    border-bottom: 2px solid transparent;
+  }
+
+  .tabs-border .tab-active {
+    border-bottom-color: var(--color-primary);
+    color: var(--color-primary);
+  }
+}
+
+@keyframes book-lib-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
 
 :root {
   --background: #ffffff;
   --foreground: #171717;
-  --animation-btn: 0;
-  --animation-input: 0;
-  --btn-focus-scale: 1;
 }
 
 html:not([data-theme-ready]) body {
@@ -16,8 +239,8 @@ html:not([data-theme-ready]) body {
 
 html,
 body {
-  background-color: oklch(var(--b2));
-  color: oklch(var(--bc));
+  background-color: var(--color-base-200);
+  color: var(--color-base-content);
 }
 
 @media (prefers-color-scheme: dark) {
@@ -53,12 +276,12 @@ foliate-view::part(filter) {
 }
 
 ::-webkit-scrollbar-thumb {
-  background: oklch(var(--bc) / 0.3);
+  background: color-mix(in oklab, var(--color-base-content) 30%, transparent);
   border-radius: 4px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: oklch(var(--bc) / 0.5);
+  background: color-mix(in oklab, var(--color-base-content) 50%, transparent);
 }
 
 /* Utility classes */
@@ -72,6 +295,17 @@ foliate-view::part(filter) {
 .line-clamp-3 {
   display: -webkit-box;
   -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+/* Use a consistent five-line annotation preview in catalog list cards. This is
+ * a dedicated class because the global line-clamp utilities are emitted after
+ * Tailwind's responsive variants and would otherwise override a responsive
+ * line-clamp utility. */
+.catalog-list-annotation {
+  display: -webkit-box;
+  -webkit-line-clamp: 5;
   -webkit-box-orient: vertical;
   overflow: hidden;
 }
@@ -146,7 +380,7 @@ foliate-view::part(filter) {
 }
 
 .dropdown-menu-links li:hover {
-  background: oklch(var(--b2));
+  background: var(--color-base-200);
 }
 
 /* Hint/Tooltip styles */
@@ -161,8 +395,8 @@ foliate-view::part(filter) {
   bottom: 100%;
   left: 50%;
   transform: translateX(-50%) translateY(-4px);
-  background: oklch(var(--n));
-  color: oklch(var(--nc));
+  background: var(--color-neutral);
+  color: var(--color-neutral-content);
   padding: 4px 8px;
   border-radius: 4px;
   font-size: 11px;
@@ -180,7 +414,7 @@ foliate-view::part(filter) {
 /* Stats separator */
 .stats-sep {
   margin: 0 4px;
-  color: var(--bc, #9ca3af);
+  color: var(--color-base-content, #9ca3af);
 }
 
 /* Text truncate */
