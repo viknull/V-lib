@@ -11,6 +11,8 @@
 import Database from 'better-sqlite3';
 import bcrypt from 'bcryptjs';
 import { CURRENT_DB_VERSION } from '../src/libs/migrations';
+import { BOOK_LIST_INDEXES } from '../src/libs/databaseIndexCatalog';
+import { seedBuiltinPeriodicals } from '../src/services/periodicals/periodicalDefinitions';
 import { fileURLToPath } from 'url';
 import { dirname, join, resolve } from 'path';
 import { mkdirSync, existsSync } from 'fs';
@@ -206,11 +208,16 @@ db.exec(`
     year              INTEGER,
     description       TEXT,
     isbn              TEXT,
+    isbn_key          TEXT,
     subjects          TEXT,
     date_added        INTEGER,
     cover_path        TEXT,
-    rating            INTEGER DEFAULT 0,
+    rating            REAL,
     rating_count      INTEGER,
+    rating_source_id  INTEGER REFERENCES sources(id),
+    rating_is_manual  INTEGER NOT NULL DEFAULT 0,
+    rating_origin     TEXT,
+    rating_source_key TEXT,
     age_restriction   INTEGER DEFAULT 0,
     language_id       INTEGER REFERENCES enum_languages(id),
     publisher_id      INTEGER REFERENCES enum_publishers(id),
@@ -314,8 +321,111 @@ db.exec(`
     filename   TEXT,
     inside_no  INTEGER,
     rate       INTEGER,
+    record_hash TEXT,
     PRIMARY KEY (book_id, source_id)
   )
+`);
+
+// Exact external INPX identities are intentionally separate from the
+// one-row-per-source compatibility summary above. Deduplication may attach
+// several LIBID/file aliases to one canonical book.
+db.exec(`
+  CREATE TABLE book_source_inpx_records (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    book_id     INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+    source_id   INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+    lib_id      TEXT NOT NULL,
+    folder      TEXT NOT NULL DEFAULT '',
+    filename    TEXT NOT NULL,
+    extension   TEXT NOT NULL DEFAULT 'fb2',
+    inside_no   INTEGER,
+    rate        REAL,
+    record_hash TEXT,
+    UNIQUE(source_id, folder, filename, extension)
+  )
+`);
+
+db.exec(`
+  CREATE TABLE inpx_sidecar_shards (
+    source_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL,
+    shard_key TEXT NOT NULL,
+    file_path TEXT NOT NULL,
+    file_size INTEGER NOT NULL,
+    file_mtime INTEGER NOT NULL,
+    pipeline_version INTEGER NOT NULL,
+    record_count INTEGER NOT NULL DEFAULT 0,
+    imported_at INTEGER NOT NULL DEFAULT (unixepoch()),
+    PRIMARY KEY(source_id, kind, shard_key)
+  );
+  CREATE TABLE book_external_ratings (
+    source_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+    book_id INTEGER REFERENCES books(id) ON DELETE CASCADE,
+    record_id INTEGER REFERENCES book_source_inpx_records(id) ON DELETE CASCADE,
+    folder TEXT NOT NULL,
+    filename TEXT NOT NULL,
+    rating_sum REAL NOT NULL,
+    rating_count INTEGER NOT NULL,
+    rating REAL NOT NULL,
+    PRIMARY KEY(source_id, folder, filename)
+  );
+  CREATE INDEX idx_ber_book ON book_external_ratings(book_id, rating_count DESC);
+  CREATE INDEX idx_ber_source_book
+    ON book_external_ratings(source_id, book_id, rating_count DESC, filename);
+  CREATE TABLE book_reviews (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    source_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+    book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+    record_id INTEGER REFERENCES book_source_inpx_records(id) ON DELETE SET NULL,
+    shard_key TEXT NOT NULL,
+    entry_name TEXT NOT NULL,
+    reviewer TEXT,
+    review_text TEXT NOT NULL,
+    reviewed_at TEXT,
+    rating REAL,
+    position INTEGER NOT NULL DEFAULT 0,
+    UNIQUE(source_id, shard_key, entry_name, position)
+  );
+  CREATE INDEX idx_book_reviews_book ON book_reviews(book_id, reviewed_at DESC);
+  CREATE TABLE inpx_compilations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    source_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+    output_book_id INTEGER REFERENCES books(id) ON DELETE SET NULL,
+    output_record_id INTEGER REFERENCES book_source_inpx_records(id) ON DELETE SET NULL,
+    folder TEXT NOT NULL,
+    filename TEXT NOT NULL,
+    covered INTEGER NOT NULL DEFAULT 0,
+    UNIQUE(source_id, folder, filename)
+  );
+  CREATE TABLE inpx_compilation_items (
+    compilation_id INTEGER NOT NULL REFERENCES inpx_compilations(id) ON DELETE CASCADE,
+    position INTEGER NOT NULL,
+    part INTEGER,
+    book_id INTEGER REFERENCES books(id) ON DELETE SET NULL,
+    record_id INTEGER REFERENCES book_source_inpx_records(id) ON DELETE SET NULL,
+    folder TEXT NOT NULL,
+    filename TEXT NOT NULL,
+    PRIMARY KEY(compilation_id, position)
+  );
+  CREATE TABLE inpx_author_profiles (
+    source_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+    external_hash TEXT NOT NULL,
+    author_id INTEGER REFERENCES enum_authors(id) ON DELETE SET NULL,
+    biography_html TEXT NOT NULL,
+    shard_key TEXT NOT NULL,
+    PRIMARY KEY(source_id, external_hash)
+  );
+  CREATE INDEX idx_iap_author ON inpx_author_profiles(author_id);
+  CREATE TABLE inpx_author_assets (
+    source_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+    external_hash TEXT NOT NULL,
+    author_id INTEGER REFERENCES enum_authors(id) ON DELETE SET NULL,
+    archive_path TEXT NOT NULL,
+    entry_name TEXT NOT NULL,
+    shard_key TEXT NOT NULL,
+    PRIMARY KEY(source_id, archive_path, entry_name)
+  );
+  CREATE INDEX idx_iaa_author ON inpx_author_assets(author_id);
 `);
 
 db.exec(`
@@ -353,9 +463,10 @@ db.exec(`
     match_method   TEXT,
     cover_found    INTEGER,
     cover_filename TEXT,
-    PRIMARY KEY (book_id, source_id)
+    PRIMARY KEY (source_id, catalog_id)
   )
 `);
+db.exec(`CREATE INDEX idx_bsc_book ON book_source_catalog(book_id)`);
 
 db.exec(`
   CREATE TABLE book_source_filesystem (
@@ -367,6 +478,198 @@ db.exec(`
 `);
 db.exec(`CREATE INDEX idx_bsfs_book ON book_source_filesystem(book_id)`);
 
+// Source-scoped identity for sibling formats of one filesystem work. The
+// import pipeline stores the relative directory plus filename stem here;
+// source_id remains part of the primary key so separate roots never collide.
+db.exec(`
+  CREATE TABLE book_source_filesystem_groups (
+    source_id           INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+    work_key            TEXT NOT NULL,
+    book_id             INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+    representative_path TEXT NOT NULL,
+    created_at          INTEGER NOT NULL DEFAULT (unixepoch()),
+    updated_at          INTEGER NOT NULL DEFAULT (unixepoch()),
+    PRIMARY KEY (source_id, work_key)
+  )
+`);
+db.exec(`CREATE INDEX idx_bsfg_book ON book_source_filesystem_groups(book_id)`);
+
+// Exact identity of a file exposed by a local source root.  Several sources
+// (for example filesystem and catalog.db) may share a root, so source_id is
+// provenance rather than part of the physical identity.
+db.exec(`
+  CREATE TABLE book_file_identities (
+    source_id         INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+    file_path         TEXT NOT NULL,
+    storage_key       TEXT NOT NULL,
+    relative_path_key TEXT NOT NULL,
+    book_id           INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+    created_at        INTEGER NOT NULL DEFAULT (unixepoch()),
+    updated_at        INTEGER NOT NULL DEFAULT (unixepoch()),
+    PRIMARY KEY (source_id, file_path)
+  )
+`);
+db.exec(`CREATE INDEX idx_bfi_physical_book
+  ON book_file_identities(storage_key, relative_path_key, book_id)`);
+db.exec(`CREATE INDEX idx_bfi_book ON book_file_identities(book_id)`);
+
+// Normalized magazine registry. The book card remains the file/container;
+// periodical_issues supplies a stable edition/year/issue identity for routing,
+// browsing and exact duplicate detection.
+db.exec(`
+  CREATE TABLE periodicals (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    code                TEXT NOT NULL UNIQUE,
+    name                TEXT NOT NULL,
+    topic_slug          TEXT NOT NULL DEFAULT 'other',
+    min_auto_confidence INTEGER NOT NULL DEFAULT 90 CHECK(min_auto_confidence BETWEEN 0 AND 100),
+    is_active           INTEGER NOT NULL DEFAULT 1,
+    created_at          INTEGER NOT NULL DEFAULT (unixepoch()),
+    updated_at          INTEGER NOT NULL DEFAULT (unixepoch())
+  );
+  CREATE TABLE periodical_aliases (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    periodical_id       INTEGER NOT NULL REFERENCES periodicals(id) ON DELETE CASCADE,
+    alias               TEXT NOT NULL,
+    normalized_alias    TEXT NOT NULL,
+    edition_key         TEXT NOT NULL DEFAULT '',
+    parser_profile      TEXT NOT NULL DEFAULT 'issue',
+    is_active           INTEGER NOT NULL DEFAULT 1,
+    created_at          INTEGER NOT NULL DEFAULT (unixepoch()),
+    updated_at          INTEGER NOT NULL DEFAULT (unixepoch()),
+    UNIQUE(periodical_id, normalized_alias, edition_key)
+  );
+  CREATE INDEX idx_periodical_alias_lookup ON periodical_aliases(normalized_alias, is_active);
+  CREATE TABLE periodical_issues (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    periodical_id       INTEGER NOT NULL REFERENCES periodicals(id) ON DELETE CASCADE,
+    edition_key         TEXT NOT NULL DEFAULT '',
+    issue_key           TEXT NOT NULL,
+    issue_year          INTEGER NOT NULL,
+    issue_number        INTEGER,
+    issue_label         TEXT,
+    created_at          INTEGER NOT NULL DEFAULT (unixepoch()),
+    updated_at          INTEGER NOT NULL DEFAULT (unixepoch()),
+    UNIQUE(periodical_id, edition_key, issue_key)
+  );
+  CREATE INDEX idx_periodical_issues_browse
+    ON periodical_issues(periodical_id, edition_key, issue_year DESC, issue_number DESC);
+  CREATE TABLE book_periodical_issues (
+    book_id             INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+    issue_id            INTEGER NOT NULL REFERENCES periodical_issues(id) ON DELETE CASCADE,
+    confidence          INTEGER NOT NULL CHECK(confidence BETWEEN 0 AND 100),
+    status              TEXT NOT NULL CHECK(status IN ('auto', 'confirmed', 'review', 'ignored')),
+    detection_source    TEXT NOT NULL DEFAULT 'import',
+    evidence_json       TEXT NOT NULL DEFAULT '[]',
+    parser_version      TEXT NOT NULL,
+    created_at          INTEGER NOT NULL DEFAULT (unixepoch()),
+    updated_at          INTEGER NOT NULL DEFAULT (unixepoch()),
+    PRIMARY KEY(book_id, issue_id)
+  );
+  CREATE INDEX idx_bpi_issue_status ON book_periodical_issues(issue_id, status, book_id);
+  CREATE INDEX idx_bpi_book ON book_periodical_issues(book_id);
+`);
+
+// Raw observations from every imported representation, deliberately separate
+// from the resolved books row. This lets a later resolver compare EPUB/FB2,
+// filename and PDF evidence without losing what each extractor originally saw.
+db.exec(`
+  CREATE TABLE book_file_metadata (
+    source_id          INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+    file_path          TEXT NOT NULL,
+    book_id            INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+    extractor          TEXT NOT NULL,
+    observed_title     TEXT,
+    resolved_title     TEXT,
+    observed_authors   TEXT,
+    observed_year      INTEGER,
+    technical_date     TEXT,
+    observed_isbn      TEXT,
+    observed_language  TEXT,
+    observed_publisher TEXT,
+    observed_description TEXT,
+    observed_series    TEXT,
+    observed_pages     INTEGER,
+    field_provenance   TEXT NOT NULL DEFAULT '{}',
+    observed_at        INTEGER NOT NULL DEFAULT (unixepoch()),
+    PRIMARY KEY (source_id, file_path)
+  )
+`);
+db.exec(`CREATE INDEX idx_bfm_book ON book_file_metadata(book_id)`);
+db.exec(`CREATE INDEX idx_bfm_isbn ON book_file_metadata(observed_isbn) WHERE observed_isbn IS NOT NULL`);
+db.exec(`CREATE INDEX idx_bfm_book_observed ON book_file_metadata(book_id, observed_at DESC, file_path ASC)`);
+
+// Audit trail for explicit reconciliation. Automated import never creates
+// merge events: a conflict is reviewed first, then a human-triggered merge is
+// captured with its original scalar metadata.
+db.exec(`
+  CREATE TABLE book_merge_events (
+    id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+    kept_book_id         INTEGER NOT NULL REFERENCES books(id),
+    merged_book_id       INTEGER NOT NULL,
+    reason               TEXT NOT NULL,
+    fields_updated       TEXT NOT NULL DEFAULT '[]',
+    merged_book_snapshot TEXT NOT NULL DEFAULT '{}',
+    files_moved          INTEGER NOT NULL DEFAULT 0,
+    created_at           INTEGER NOT NULL DEFAULT (unixepoch())
+  )
+`);
+db.exec(`CREATE INDEX idx_book_merge_events_kept ON book_merge_events(kept_book_id, created_at DESC)`);
+
+// Persistent, auditable manual-review queue for connected duplicate clusters.
+// The queue stores a snapshot rather than ephemeral pairwise suggestions, so
+// rejected false positives do not come back until their input data changes.
+db.exec(`
+  CREATE TABLE duplicate_review_candidates (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    candidate_key       TEXT NOT NULL UNIQUE,
+    kind                TEXT NOT NULL,
+    status              TEXT NOT NULL,
+    recommended_keep_id INTEGER,
+    book_ids            TEXT NOT NULL,
+    source_ids          TEXT NOT NULL,
+    work_keys           TEXT NOT NULL,
+    input_hash          TEXT NOT NULL,
+    evidence            TEXT NOT NULL DEFAULT '{}',
+    blockers            TEXT NOT NULL DEFAULT '[]',
+    confidence          INTEGER NOT NULL DEFAULT 0,
+    decision_note       TEXT,
+    reviewed_by         INTEGER REFERENCES users(id),
+    reviewed_at         INTEGER,
+    last_seen_at        INTEGER NOT NULL DEFAULT (unixepoch()),
+    created_at          INTEGER NOT NULL DEFAULT (unixepoch()),
+    updated_at          INTEGER NOT NULL DEFAULT (unixepoch())
+  )
+`);
+db.exec(`CREATE INDEX idx_drc_status_updated ON duplicate_review_candidates(status, updated_at DESC)`);
+db.exec(`CREATE INDEX idx_drc_last_seen ON duplicate_review_candidates(last_seen_at DESC)`);
+db.exec(`CREATE INDEX idx_drc_auto_ready_priority
+  ON duplicate_review_candidates(confidence DESC, id ASC) WHERE status = 'auto_ready'`);
+db.exec(`CREATE INDEX idx_drc_open_priority
+  ON duplicate_review_candidates(
+    CASE status WHEN 'auto_ready' THEN 0 WHEN 'review' THEN 1 WHEN 'blocked' THEN 2 ELSE 3 END,
+    confidence DESC, updated_at DESC, id DESC
+  ) WHERE status IN ('auto_ready', 'review', 'blocked')`);
+db.exec(`CREATE INDEX idx_drc_confident_priority
+  ON duplicate_review_candidates(
+    CASE status WHEN 'auto_ready' THEN 0 WHEN 'review' THEN 1 ELSE 3 END,
+    confidence DESC, updated_at DESC, id DESC
+  ) WHERE status IN ('auto_ready', 'review') AND confidence > 90`);
+db.exec(`
+  CREATE TABLE duplicate_review_decisions (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    candidate_id INTEGER NOT NULL REFERENCES duplicate_review_candidates(id) ON DELETE CASCADE,
+    action       TEXT NOT NULL,
+    keep_book_id INTEGER,
+    book_ids     TEXT NOT NULL,
+    input_hash   TEXT NOT NULL,
+    note         TEXT,
+    actor_id     INTEGER REFERENCES users(id),
+    created_at   INTEGER NOT NULL DEFAULT (unixepoch())
+  )
+`);
+db.exec(`CREATE INDEX idx_drd_candidate_created ON duplicate_review_decisions(candidate_id, created_at DESC)`);
+
 // ─── import_jobs ────────────────────────────────────────────────────────────
 
 db.exec(`
@@ -377,6 +680,7 @@ db.exec(`
     total_items     INTEGER NOT NULL DEFAULT 0,
     processed_items INTEGER NOT NULL DEFAULT 0,
     added           INTEGER NOT NULL DEFAULT 0,
+    removed         INTEGER NOT NULL DEFAULT 0,
     updated         INTEGER NOT NULL DEFAULT 0,
     duplicates      INTEGER NOT NULL DEFAULT 0,
     errors          INTEGER NOT NULL DEFAULT 0,
@@ -385,6 +689,20 @@ db.exec(`
     completed_at    INTEGER,
     created_at      INTEGER NOT NULL DEFAULT (unixepoch()),
     current_stage   TEXT
+  )
+`);
+
+// ─── background_locks ─────────────────────────────────────────────────────
+// A single global lease protects SQLite-wide maintenance work such as bulk
+// imports, which temporarily drop read indexes.
+
+db.exec(`
+  CREATE TABLE background_locks (
+    resource     TEXT PRIMARY KEY,
+    owner        TEXT NOT NULL,
+    acquired_at  INTEGER NOT NULL,
+    heartbeat_at INTEGER NOT NULL,
+    expires_at   INTEGER NOT NULL
   )
 `);
 
@@ -416,6 +734,15 @@ db.exec(`
     inp_filename     TEXT NOT NULL,
     content_hash     TEXT NOT NULL,
     book_count       INTEGER DEFAULT 0,
+    entry_path       TEXT,
+    entry_crc32      INTEGER,
+    compressed_size  INTEGER,
+    uncompressed_size INTEGER,
+    pipeline_version INTEGER NOT NULL DEFAULT 0,
+    structure_hash   TEXT,
+    status           TEXT NOT NULL DEFAULT 'completed',
+    error_count      INTEGER NOT NULL DEFAULT 0,
+    last_job_id      INTEGER,
     last_imported_at TEXT,
     UNIQUE(source_id, inp_filename),
     FOREIGN KEY (source_id) REFERENCES sources(id) ON DELETE CASCADE
@@ -558,8 +885,6 @@ db.exec(`
     title,
     author_text,
     series_text,
-    content='books',
-    content_rowid='id',
     tokenize='unicode61 remove_diacritics 2'
   )
 `);
@@ -573,6 +898,15 @@ console.log('Creating indexes...');
 // sources
 db.exec(`CREATE INDEX idx_sources_type ON sources(type)`);
 db.exec(`CREATE INDEX idx_sources_status ON sources(status)`);
+db.exec(`CREATE INDEX idx_background_locks_expires ON background_locks(expires_at)`);
+db.exec(`
+  CREATE UNIQUE INDEX idx_admin_jobs_one_active_inpx_export ON admin_jobs(kind)
+  WHERE kind = 'inpx_export' AND status IN ('pending', 'running', 'cancelling')
+`);
+db.exec(`
+  CREATE UNIQUE INDEX idx_admin_jobs_one_active_duplicate_review_auto ON admin_jobs(kind)
+  WHERE kind = 'duplicate_review_auto_apply' AND status IN ('pending', 'running', 'cancelling')
+`);
 
 // book_library_memberships
 db.exec(`CREATE INDEX idx_blm_library ON book_library_memberships(library_id, book_id)`);
@@ -588,29 +922,17 @@ db.exec(`CREATE INDEX idx_books_publisher_id ON books(publisher_id)`);
 db.exec(`CREATE INDEX idx_books_primary_source ON books(primary_source_id)`);
 
 // books — query
-db.exec(`CREATE INDEX idx_books_active ON books(id) WHERE deleted_at IS NULL`);
 db.exec(`CREATE INDEX idx_books_isbn ON books(isbn) WHERE isbn IS NOT NULL`);
+db.exec(`CREATE INDEX idx_books_active_isbn ON books(isbn, id) WHERE deleted_at IS NULL AND isbn IS NOT NULL`);
+db.exec(`CREATE INDEX idx_books_active_isbn_key ON books(isbn_key, id) WHERE deleted_at IS NULL AND isbn_key IS NOT NULL`);
 db.exec(`CREATE INDEX idx_books_data_quality ON books(data_quality)`);
-db.exec(`CREATE INDEX idx_books_list_by_date ON books(date_added DESC, id) WHERE deleted_at IS NULL`);
-db.exec(`CREATE INDEX idx_books_list_by_title ON books(title, id) WHERE deleted_at IS NULL`);
-db.exec(`CREATE INDEX idx_books_list_by_year ON books(year DESC, id) WHERE deleted_at IS NULL`);
-db.exec(`CREATE INDEX idx_books_active_updated  ON books(updated_at) WHERE deleted_at IS NULL`);
-db.exec(`CREATE INDEX idx_books_active_dateadded ON books(date_added) WHERE deleted_at IS NULL`);
-db.exec(`CREATE INDEX idx_books_active_title  ON books(title) WHERE deleted_at IS NULL`);
-db.exec(`CREATE INDEX idx_books_active_author ON books(author, title) WHERE deleted_at IS NULL`);
-// Composite library+sort indexes for filtered listing (covering)
-db.exec(`CREATE INDEX idx_books_lib_year      ON books(library_id, year DESC, id)              WHERE deleted_at IS NULL`);
-db.exec(`CREATE INDEX idx_books_lib_dateadded ON books(library_id, date_added DESC, id)        WHERE deleted_at IS NULL`);
-db.exec(`CREATE INDEX idx_books_lib_title     ON books(library_id, title, id)                  WHERE deleted_at IS NULL`);
-db.exec(`CREATE INDEX idx_books_lib_author    ON books(library_id, author, title, id)          WHERE deleted_at IS NULL`);
-db.exec(`CREATE INDEX idx_books_lib_titlesort ON books(library_id, title_sort, id)             WHERE deleted_at IS NULL`);
-db.exec(`CREATE INDEX idx_books_lib_authorsort ON books(library_id, author_sort, title_sort, id) WHERE deleted_at IS NULL`);
-db.exec(`CREATE INDEX idx_books_lib_created   ON books(library_id, created_at ASC, id)         WHERE deleted_at IS NULL`);
-db.exec(`CREATE INDEX idx_books_lib_active    ON books(library_id) WHERE deleted_at IS NULL`);
+for (const index of BOOK_LIST_INDEXES) db.exec(index.createSql);
 
 // book_files
 db.exec(`CREATE INDEX idx_bf_book ON book_files(book_id)`);
 db.exec(`CREATE INDEX idx_bf_md5 ON book_files(md5) WHERE md5 IS NOT NULL`);
+db.exec(`CREATE INDEX idx_bf_md5_book ON book_files(lower(md5), book_id) WHERE md5 IS NOT NULL`);
+db.exec(`CREATE INDEX idx_bf_book_display ON book_files(book_id, is_primary DESC, id ASC)`);
 db.exec(`CREATE INDEX idx_bf_source ON book_files(source_id)`);
 db.exec(`CREATE INDEX idx_bf_path ON book_files(file_path)`);
 
@@ -618,6 +940,10 @@ db.exec(`CREATE INDEX idx_bf_path ON book_files(file_path)`);
 db.exec(`CREATE INDEX idx_bsf_flib_id ON book_source_flib(flib_id)`);
 db.exec(`CREATE INDEX idx_bsl_libgen_id ON book_source_libgen(libgen_id)`);
 db.exec(`CREATE INDEX idx_bsl_md5 ON book_source_libgen(libgen_md5) WHERE libgen_md5 IS NOT NULL`);
+db.exec(`CREATE INDEX idx_bsi_identity_lookup ON book_source_inpx(source_id, IFNULL(folder, ''), lib_id)`);
+db.exec(`CREATE INDEX idx_bsir_book ON book_source_inpx_records(book_id)`);
+db.exec(`CREATE INDEX idx_bsir_source_lib ON book_source_inpx_records(source_id, lib_id)`);
+db.exec(`CREATE INDEX idx_bsir_identity_lookup ON book_source_inpx_records(source_id, folder, lib_id)`);
 db.exec(`CREATE INDEX idx_bsc_cover_found ON book_source_catalog(book_id, cover_found)`);
 
 // enum_genres hierarchy
@@ -840,6 +1166,8 @@ db.transaction(() => {
     }
   }
 })();
+
+seedBuiltinPeriodicals(db);
 
 // ─── Genre hierarchy seed ────────────────────────────────────────────────────
 // Pre-seeds parent genre groups and maps all known FB2 codes.

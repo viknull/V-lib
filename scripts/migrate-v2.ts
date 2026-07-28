@@ -112,6 +112,7 @@ if (!tableExists('book_source_inpx')) {
       filename   TEXT,
       inside_no  INTEGER,
       rate       INTEGER,
+      record_hash TEXT,
       PRIMARY KEY (book_id, source_id)
     )
   `);
@@ -161,9 +162,10 @@ if (!tableExists('book_source_catalog')) {
       catalog_id   INTEGER NOT NULL,
       match_score  REAL,
       match_method TEXT,
-      PRIMARY KEY (book_id, source_id)
+      PRIMARY KEY (source_id, catalog_id)
     )
   `);
+  db.exec(`CREATE INDEX idx_bsc_book ON book_source_catalog(book_id)`);
 }
 
 // ─── 4. Create import_jobs table ────────────────────────────────────────────
@@ -209,6 +211,10 @@ const newBookColumns = [
   { name: 'data_quality', sql: 'ALTER TABLE books ADD COLUMN data_quality INTEGER DEFAULT 0' },
   { name: 'primary_source_id', sql: 'ALTER TABLE books ADD COLUMN primary_source_id INTEGER REFERENCES sources(id)' },
   { name: 'rating_count', sql: 'ALTER TABLE books ADD COLUMN rating_count INTEGER' },
+  { name: 'rating_source_id', sql: 'ALTER TABLE books ADD COLUMN rating_source_id INTEGER REFERENCES sources(id)' },
+  { name: 'rating_is_manual', sql: 'ALTER TABLE books ADD COLUMN rating_is_manual INTEGER NOT NULL DEFAULT 0' },
+  { name: 'rating_origin', sql: 'ALTER TABLE books ADD COLUMN rating_origin TEXT' },
+  { name: 'rating_source_key', sql: 'ALTER TABLE books ADD COLUMN rating_source_key TEXT' },
   { name: 'publisher_id', sql: 'ALTER TABLE books ADD COLUMN publisher_id INTEGER REFERENCES enum_publishers(id)' },
   { name: 'pages', sql: 'ALTER TABLE books ADD COLUMN pages INTEGER' },
 ];
@@ -472,6 +478,15 @@ if (tableExists('inpx_inp_cache')) {
           inp_filename     TEXT NOT NULL,
           content_hash     TEXT NOT NULL,
           book_count       INTEGER DEFAULT 0,
+          entry_path       TEXT,
+          entry_crc32      INTEGER,
+          compressed_size  INTEGER,
+          uncompressed_size INTEGER,
+          pipeline_version INTEGER NOT NULL DEFAULT 0,
+          structure_hash   TEXT,
+          status           TEXT NOT NULL DEFAULT 'completed',
+          error_count      INTEGER NOT NULL DEFAULT 0,
+          last_job_id      INTEGER,
           last_imported_at TEXT,
           UNIQUE(source_id, inp_filename),
           FOREIGN KEY (source_id) REFERENCES sources(id) ON DELETE CASCADE
@@ -578,8 +593,12 @@ const OLD_COLUMNS = new Set([
           tags             TEXT,
           date_added       INTEGER,
           cover_path       TEXT,
-          rating           INTEGER DEFAULT 0,
+          rating           REAL,
           rating_count     INTEGER,
+          rating_source_id INTEGER REFERENCES sources(id),
+          rating_is_manual INTEGER NOT NULL DEFAULT 0,
+          rating_origin    TEXT,
+          rating_source_key TEXT,
           age_restriction  INTEGER DEFAULT 0,
           series_id        INTEGER REFERENCES enum_series(id),
           series_index     INTEGER,

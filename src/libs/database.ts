@@ -1,6 +1,7 @@
 import Database from 'better-sqlite3';
 import { join } from 'path';
 import { registerDbFunctions, runMigrations } from './migrations';
+import { checkpointDatabase, optimizeDatabase } from './databaseMaintenance';
 
 /** Replace ё→е / Ё→Е so FTS and search treat them identically */
 export function normalizeYo(s: string): string {
@@ -25,7 +26,12 @@ function tableExists(database: any, tableName: string): boolean {
 
 function shouldRunStartupCleanup(): boolean {
   if (startupCleanupDone) return false;
-  if (process.env.IMPORT_WORKER_DATA || process.env.INPX_EXPORT_WORKER_DATA) return false;
+  if (
+    process.env.IMPORT_WORKER_DATA
+    || process.env.INPX_EXPORT_WORKER_DATA
+    || process.env.SCAN_WORKER_DATA
+    || process.env.DUPLICATE_REVIEW_WORKER_DATA
+  ) return false;
 
   const lifecycle = process.env.npm_lifecycle_event;
   return lifecycle === 'dev' ||
@@ -110,17 +116,23 @@ export function getDb(): Database {
     db.pragma('cache_size = -64000');
     db.pragma('temp_store = MEMORY');
     db.pragma('mmap_size = 268435456');
+    db.pragma('journal_size_limit = 67108864');
     db.pragma('foreign_keys = ON');
 
     registerDbFunctions(db);
     runMigrations(db);
     stopStaleJobsFromPreviousProcess(db);
+    // SQLite 3.46+ bounds any ANALYZE work performed by optimize, making this
+    // suitable for a long-lived connection even on million-book catalogs.
+    optimizeDatabase(db, { allTables: true });
   }
   return db;
 }
 
 export function closeDb(): void {
   if (db) {
+    try { optimizeDatabase(db); } catch { /* best effort */ }
+    try { checkpointDatabase(db, 'PASSIVE'); } catch { /* best effort */ }
     db.close();
     db = null;
   }
