@@ -3,204 +3,192 @@
 import { useEffect, useRef } from 'react';
 import RawImage from '@/components/RawImage';
 
-// ─── Native variant ───────────────────────────────────────────────────────────
-// Uses browser's built-in loading="lazy". Zero JS overhead, HTTP cache works
-// out of the box, no blob URLs. Fade-in via onLoad.
-
-function NativeLazyCover({ bookId, alt, className = '' }: LazyCoverProps) {
-  const imgRef = useRef<HTMLImageElement>(null);
-
-  useEffect(() => {
-    const img = imgRef.current;
-    if (!img) return;
-
-    if (img.complete && img.naturalWidth > 0) {
-      img.classList.replace('opacity-0', 'opacity-100');
-    } else if (img.complete) {
-      img.style.display = 'none';
-    }
-  }, [bookId]);
-
-  return (
-    <RawImage
-      ref={imgRef}
-      src={`/api/covers/${bookId}`}
-      alt={alt}
-      loading="lazy"
-      onLoad={(e) => e.currentTarget.classList.replace('opacity-0', 'opacity-100')}
-      onError={(e) => { e.currentTarget.style.display = 'none'; }}
-      className={`opacity-0 transition-opacity duration-300 ${className}`}
-    />
-  );
-}
-
-// ─── Custom variant ───────────────────────────────────────────────────────────
-// Throttled queue (MAX_CONCURRENT), IntersectionObserver with rootMargin,
-// debounce on scroll, img.decode() for jank-free reveal.
-// Use when you need precise control over load order / concurrency.
-
-// requestIdleCallback polyfill (Safari)
-const rIC =
-  typeof window !== 'undefined' && typeof requestIdleCallback !== 'undefined'
-    ? requestIdleCallback
-    : (cb: () => void) => setTimeout(cb, 1) as unknown as number;
-
-const cIC =
-  typeof window !== 'undefined' && typeof cancelIdleCallback !== 'undefined'
-    ? cancelIdleCallback
-    : (id: number) => clearTimeout(id);
-
-const MAX_CONCURRENT = 4;
-let active = 0;
-
-interface QueueItem {
-  isCancelled: () => boolean;
-  start: () => void;
-}
-
-const queue: QueueItem[] = [];
-
-function release() {
-  active--;
-  drain();
-}
-
-function drain() {
-  while (active < MAX_CONCURRENT && queue.length > 0) {
-    const item = queue.shift()!;
-    if (item.isCancelled()) continue;
-    active++;
-    item.start();
-  }
-}
-
-type Callbacks = { onEnter: () => void; onLeave: () => void };
-const cbMap = new Map<Element, Callbacks>();
-let observer: IntersectionObserver | null = null;
-
-function getObserver() {
-  if (!observer) {
-    observer = new IntersectionObserver(
-      (entries) => {
-        for (const entry of entries) {
-          cbMap.get(entry.target)?.[entry.isIntersecting ? 'onEnter' : 'onLeave']();
-        }
-      },
-      { rootMargin: '200px' }
-    );
-  }
-  return observer;
-}
-
-function observe(el: Element, cbs: Callbacks) {
-  cbMap.set(el, cbs);
-  getObserver().observe(el);
-}
-
-function unobserve(el: Element) {
-  cbMap.delete(el);
-  getObserver().unobserve(el);
-}
-
-const DEBOUNCE_MS = 120;
-
-function CustomLazyCover({ bookId, alt, className = '' }: LazyCoverProps) {
-  const imgRef = useRef<HTMLImageElement>(null);
-
-  useEffect(() => {
-    const img = imgRef.current!;
-    if (!img) return;
-
-    const url = `/api/covers/${bookId}`;
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    let idleHandle: number | null = null;
-    let cancelled = false;
-    let loaded = false;
-    let isActive = false;
-
-    function show() {
-      idleHandle = rIC(() => {
-        if (!cancelled) img.classList.replace('opacity-0', 'opacity-100');
-      }) as number;
-    }
-
-    function startLoad() {
-      queue.push({
-        isCancelled: () => cancelled,
-        start() {
-          isActive = true;
-
-          img.onload = () => {
-            img.onload = null;
-            img.onerror = null;
-            isActive = false;
-            loaded = true;
-            img.decode().then(show).catch(() => { img.style.display = 'none'; });
-            release();
-          };
-
-          img.onerror = () => {
-            img.onload = null;
-            img.onerror = null;
-            isActive = false;
-            loaded = true;
-            img.style.display = 'none';
-            release();
-          };
-
-          img.src = url;
-        },
-      });
-      drain();
-    }
-
-    function cancelPending() {
-      cancelled = true;
-      if (timer) { clearTimeout(timer); timer = null; }
-      if (idleHandle != null) { cIC(idleHandle); idleHandle = null; }
-      if (isActive) {
-        img.onload = null;
-        img.onerror = null;
-        img.src = '';
-        isActive = false;
-        release();
-      }
-    }
-
-    observe(img, {
-      onEnter() {
-        if (loaded) return;
-        cancelled = false;
-        timer = setTimeout(startLoad, DEBOUNCE_MS);
-      },
-      onLeave: cancelPending,
-    });
-
-    return () => {
-      cancelPending();
-      unobserve(img!);
-    };
-  }, [bookId]);
-
-  return (
-    <RawImage
-      ref={imgRef}
-      alt={alt}
-      className={`opacity-0 transition-opacity duration-300 ${className}`}
-    />
-  );
-}
-
-// ─── Public API ───────────────────────────────────────────────────────────────
+export type CoverLoadingStrategy = 'priority' | 'eager' | 'queued';
 
 interface LazyCoverProps {
   bookId: number;
   alt: string;
   className?: string;
-  /** Use custom queue-based loader instead of native loading="lazy". Default: false. */
-  customLoader?: boolean;
+  coverVersion?: number;
+  loadingStrategy?: CoverLoadingStrategy;
+  sizes?: string;
 }
 
-export default function LazyCover({ customLoader = false, ...props }: LazyCoverProps) {
-  return customLoader ? <CustomLazyCover {...props} /> : <NativeLazyCover {...props} />;
+const MAX_CONCURRENT = 4;
+/**
+ * Match the actual catalog grid instead of approximating it with 20vw.
+ *
+ * The main area has 1rem horizontal padding, 0.5rem column gaps and, from
+ * the lg breakpoint, a fixed 18rem sidebar.  The previous 20vw declaration
+ * therefore advertised a ~216px image for a 143px card at a 1080px desktop
+ * viewport and made the browser select the 320px candidate.
+ */
+const DEFAULT_SIZES = [
+  '(max-width: 767px) calc(33.333vw - 16px)',
+  '(max-width: 1023px) calc(20vw - 13px)',
+  '(max-width: 1279px) calc(20vw - 70px)',
+  'calc(14.286vw - 53px)',
+].join(', ');
+let activeLoads = 0;
+
+interface QueueItem {
+  cancelled: boolean;
+  start: () => void;
+}
+
+const queue: QueueItem[] = [];
+
+function releaseQueueSlot(): void {
+  activeLoads = Math.max(0, activeLoads - 1);
+  drainQueue();
+}
+
+function drainQueue(): void {
+  while (activeLoads < MAX_CONCURRENT && queue.length > 0) {
+    const item = queue.shift()!;
+    if (item.cancelled) continue;
+    activeLoads++;
+    item.start();
+  }
+}
+
+function buildCoverUrl(bookId: number, variant: 'card' | 'card-2x', version?: number): string {
+  const params = new URLSearchParams({ variant });
+  if (version != null) params.set('v', String(version));
+  return `/api/covers/${bookId}?${params}`;
+}
+
+function coverUrls(bookId: number, version?: number): { src: string; srcSet: string } {
+  const oneX = buildCoverUrl(bookId, 'card', version);
+  const twoX = buildCoverUrl(bookId, 'card-2x', version);
+  return { src: oneX, srcSet: `${oneX} 160w, ${twoX} 320w` };
+}
+
+/**
+ * Eager covers are fully renderable in server HTML. In particular, the LCP
+ * image must not depend on React hydration to remove an opacity class.
+ */
+function EagerCover({
+  bookId,
+  alt,
+  className = '',
+  coverVersion,
+  loadingStrategy,
+  sizes = DEFAULT_SIZES,
+}: LazyCoverProps & { loadingStrategy: 'priority' | 'eager' }) {
+  const urls = coverUrls(bookId, coverVersion);
+  const priority = loadingStrategy === 'priority';
+
+  return (
+    <RawImage
+      src={urls.src}
+      srcSet={urls.srcSet}
+      sizes={sizes}
+      alt={alt}
+      loading="eager"
+      fetchPriority={priority ? 'high' : 'auto'}
+      decoding={priority ? 'sync' : 'async'}
+      onError={(event) => { event.currentTarget.style.display = 'none'; }}
+      className={className}
+    />
+  );
+}
+
+/** Load below-the-fold covers through a small global queue. */
+function QueuedCover({
+  bookId,
+  alt,
+  className = '',
+  coverVersion,
+  sizes = DEFAULT_SIZES,
+}: LazyCoverProps) {
+  const imageRef = useRef<HTMLImageElement>(null);
+
+  useEffect(() => {
+    const image = imageRef.current;
+    if (!image) return;
+
+    const urls = coverUrls(bookId, coverVersion);
+    let loaded = false;
+    let scheduled: QueueItem | null = null;
+    let ownsQueueSlot = false;
+    let disposed = false;
+
+    const finish = (visible: boolean) => {
+      if (ownsQueueSlot) {
+        ownsQueueSlot = false;
+        releaseQueueSlot();
+      }
+      loaded = true;
+      scheduled = null;
+      if (disposed) return;
+      if (visible) image.classList.replace('opacity-0', 'opacity-100');
+      else image.style.display = 'none';
+    };
+
+    const schedule = () => {
+      if (loaded || scheduled) return;
+      const item: QueueItem = {
+        cancelled: false,
+        start: () => {
+          if (disposed || item.cancelled) {
+            releaseQueueSlot();
+            return;
+          }
+          ownsQueueSlot = true;
+          image.onload = () => {
+            image.onload = null;
+            image.onerror = null;
+            void image.decode().then(
+              () => finish(true),
+              () => finish(image.naturalWidth > 0),
+            );
+          };
+          image.onerror = () => {
+            image.onload = null;
+            image.onerror = null;
+            finish(false);
+          };
+          image.srcset = urls.srcSet;
+          image.sizes = sizes;
+          image.src = urls.src;
+        },
+      };
+      scheduled = item;
+      queue.push(item);
+      drainQueue();
+    };
+
+    const observer = new IntersectionObserver((entries) => {
+      if (entries.some((entry) => entry.isIntersecting)) schedule();
+    }, { rootMargin: '300px 0px' });
+    observer.observe(image);
+
+    return () => {
+      disposed = true;
+      observer.disconnect();
+      if (scheduled && !ownsQueueSlot) scheduled.cancelled = true;
+      image.onload = null;
+      image.onerror = null;
+      if (ownsQueueSlot) {
+        ownsQueueSlot = false;
+        releaseQueueSlot();
+      }
+    };
+  }, [bookId, coverVersion, sizes]);
+
+  return (
+    <RawImage
+      ref={imageRef}
+      alt={alt}
+      decoding="async"
+      className={`opacity-0 transition-opacity duration-150 ${className}`}
+    />
+  );
+}
+
+export default function LazyCover({ loadingStrategy = 'eager', ...props }: LazyCoverProps) {
+  return loadingStrategy === 'queued'
+    ? <QueuedCover {...props} loadingStrategy={loadingStrategy} />
+    : <EagerCover {...props} loadingStrategy={loadingStrategy} />;
 }

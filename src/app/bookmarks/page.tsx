@@ -240,7 +240,7 @@ export default function BookmarksPage() {
               <div className="card-body p-4 flex-row gap-4">
                 {/* Обложка с прогрессом */}
                 <div
-                  className="relative w-28 h-40 flex-shrink-0 rounded overflow-hidden cursor-pointer"
+                  className="relative w-28 h-40 shrink-0 rounded overflow-hidden cursor-pointer"
                   onClick={() => handleBookClick(book.id!)}
                 >
                   <div className="w-full h-full">
@@ -314,7 +314,7 @@ export default function BookmarksPage() {
                 </div>
 
                 {/* Кнопки справа */}
-                <div className="flex-shrink-0 flex flex-col gap-1 items-center">
+                <div className="shrink-0 flex flex-col gap-1 items-center">
                   <BookmarkButton bookId={book.id!} size="sm" />
                 </div>
               </div>

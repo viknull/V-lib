@@ -5,6 +5,7 @@ import { MdDelete, MdBook, MdStar, MdAdd, MdAccessTime, MdCheckCircle, MdPauseCi
 import BookCoverPlaceholder from '@/components/BookCoverPlaceholder';
 import LazyCover from '@/components/LazyCover';
 import { useState } from 'react';
+import { formatBookRating } from '@/utils/rating';
 
 interface BookCardExtendedProps {
   book: Book;
@@ -94,13 +95,13 @@ export default function BookCardExtended({ book, onClick, onDelete, showProgress
   return (
     <div className="book-row bg-base-100 rounded-lg shadow-sm hover:shadow-xl transition-all border border-base-200 hover:border-primary/30 overflow-hidden">
       {/* Обложка */}
-      <div className="book-cover-wrapper flex-shrink-0">
+      <div className="book-cover-wrapper shrink-0">
         <div className="book-cover relative aspect-[3/4] w-32 md:w-40 bg-base-200 overflow-hidden" onClick={onClick}>
           <div className="w-full h-full">
             <BookCoverPlaceholder title={book.title} author={book.authors?.join(', ') || book.author} />
           </div>
           {book.coverPath && (
-            <LazyCover bookId={book.id!} alt={book.title} className="absolute inset-0 w-full h-full object-cover fade-box" />
+            <LazyCover bookId={book.id!} coverVersion={book.updatedAt} alt={book.title} className="absolute inset-0 w-full h-full object-cover fade-box" />
           )}
 
           {/* Формат */}
@@ -132,12 +133,12 @@ export default function BookCardExtended({ book, onClick, onDelete, showProgress
             {book.title}
           </h3>
           
-          <div className="flex items-center gap-1 flex-shrink-0">
+          <div className="flex items-center gap-1 shrink-0">
             {/* Кнопка библиотеки */}
             <div className="dropdown dropdown-left">
               <button
                 tabIndex={0}
-                className={`btn btn-sm ${libraryStatus === 'disliked' ? 'btn-error' : 'btn-default'} gap-1`}
+                className={`btn btn-sm ${libraryStatus === 'disliked' ? 'btn-error' : ''} gap-1`}
                 onClick={() => setShowDropdown(!showDropdown)}
                 onBlur={() => setTimeout(() => setShowDropdown(false), 200)}
               >
@@ -261,7 +262,7 @@ export default function BookCardExtended({ book, onClick, onDelete, showProgress
           {book.rating && (
             <span className="flex items-center gap-1 text-warning">
               <MdStar size={12} fill="currentColor" />
-              {book.rating}/5
+              {formatBookRating(book.rating)}/5
             </span>
           )}
         </div>

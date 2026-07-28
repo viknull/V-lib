@@ -2,6 +2,7 @@ import { getDb } from '@/libs/database';
 import { bookFileService } from '@/services/bookFileService';
 import { bookService } from '@/services/bookService';
 import { metadataService } from '@/services/metadataService';
+import { cleanBookTitle, normalizeBookMetadata } from '@/services/metadata/metadataNormalizer';
 import {
   getDataDir,
   hashBuffer,
@@ -95,7 +96,7 @@ export const bookUploadService = {
 
     const rootPath = `libraries/${library.slug}`;
     const catRelPath = this.getCategoryRelPath(libraryId, categoryId);
-    const targetDir = join(getDataDir(), rootPath, catRelPath);
+    const targetDir = join(/*turbopackIgnore: true*/ getDataDir(), rootPath, catRelPath);
     await mkdir(targetDir, { recursive: true });
 
     const safeFilename = safeUploadedFilename(file.name, ext);
@@ -129,12 +130,13 @@ export const bookUploadService = {
 
     console.log(`\n[UPLOAD] Extracting metadata: ${file.name} (${format})`);
     const metadata = await metadataService.extract(file, format);
+    const normalized = normalizeBookMetadata(metadata);
+    const title = normalized.title
+      || cleanBookTitle(file.name.replace(/\.[^/.]+$/, ''))
+      || file.name;
+    const authors = normalized.authors;
 
-    if (!metadata.coverImageBlobUrl) {
-      metadata.coverImageBlobUrl = metadataService.createPlaceholderCover(metadata.title);
-    }
-
-    const coversDir = join(getDataDir(), 'covers');
+    const coversDir = join(/*turbopackIgnore: true*/ getDataDir(), 'covers');
     await mkdir(coversDir, { recursive: true });
     const coverName = metadata.coverFileName || `${hash}.jpg`;
     const coverPath = join(coversDir, coverName);
@@ -149,10 +151,11 @@ export const bookUploadService = {
     const { genres, tags } = metadataService.processSubjects(metadata.subjects || []);
 
     const book = bookService.create({
-      title: metadata.title,
-      author: metadata.author,
-      language: metadata.language,
-      description: metadata.description,
+      title,
+      author: authors[0],
+      authors,
+      language: normalized.language,
+      description: normalized.description,
       subjects: metadata.subjects,
       genres: metadata.genres?.length ? metadata.genres : genres,
       tags: metadata.tags?.length ? metadata.tags : tags,

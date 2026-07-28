@@ -17,6 +17,12 @@ export interface BookCoverSourceRow {
   libgen_md5: string | null;
 }
 
+export interface BookCoverIdentity {
+  cover_path: string | null;
+  updated_at: number;
+  primary_source_id: number | null;
+}
+
 const TYPE_PRIORITY_SQL = `CASE s.type
   WHEN 'filesystem' THEN 0
   WHEN 'inpx'       THEN 1
@@ -26,11 +32,17 @@ const TYPE_PRIORITY_SQL = `CASE s.type
   ELSE 9 END`;
 
 export const coverSourceService = {
-  getBookCoverPath(bookId: number): string | null {
+  getBookCoverIdentity(bookId: number): BookCoverIdentity | null {
     const db = getDb();
-    const row = db.prepare(`SELECT cover_path FROM books WHERE id = ?`).get(bookId) as
-      { cover_path: string | null } | undefined;
-    return row?.cover_path ?? null;
+    return db.prepare(`
+      SELECT cover_path, updated_at, primary_source_id
+      FROM books
+      WHERE id = ? AND deleted_at IS NULL
+    `).get(bookId) as BookCoverIdentity | undefined ?? null;
+  },
+
+  getBookCoverPath(bookId: number): string | null {
+    return this.getBookCoverIdentity(bookId)?.cover_path ?? null;
   },
 
   getBookSources(bookId: number): BookCoverSourceRow[] {
@@ -58,18 +70,20 @@ export const coverSourceService = {
       LEFT JOIN book_source_flib bsf       ON bsf.book_id  = b.id AND bsf.source_id  = s.id
       LEFT JOIN book_source_libgen bsl     ON bsl.book_id  = b.id AND bsl.source_id  = s.id
       WHERE b.id = ?
-      GROUP BY s.id
+      GROUP BY s.id, bsc.catalog_id
       ORDER BY is_primary DESC, ${TYPE_PRIORITY_SQL}
     `).all(bookId) as BookCoverSourceRow[];
   },
 
-  updateCatalogCoverFound(bookId: number, sourceId: number, found: boolean): void {
+  updateCatalogCoverFound(bookId: number, sourceId: number, catalogId: number, found: boolean): void {
     try {
       getDb().prepare(
-        `UPDATE book_source_catalog SET cover_found = ? WHERE book_id = ? AND source_id = ?`
-      ).run(found ? 1 : 0, bookId, sourceId);
+        `UPDATE book_source_catalog
+         SET cover_found = ?
+         WHERE book_id = ? AND source_id = ? AND catalog_id = ?`
+      ).run(found ? 1 : 0, bookId, sourceId, catalogId);
     } catch (err) {
-      console.error(`${TAG} updateCoverFound(${bookId}, ${sourceId}, ${found}) error:`, err);
+      console.error(`${TAG} updateCoverFound(${bookId}, ${sourceId}, ${catalogId}, ${found}) error:`, err);
     }
   },
 };

@@ -15,6 +15,7 @@ interface LibraryFiltersState {
   authorCount: number;
   seriesCount: number;
   tagCount: number;
+  metadataLibraryId: number | null;
   filterVersion: number; // инкрементируется при изменении фильтров — триггер для loadBooks
   setSelectedGenres: (v: string[]) => void;
   setSelectedAuthors: (v: string[]) => void;
@@ -22,7 +23,7 @@ interface LibraryFiltersState {
   setSelectedTags: (v: string[]) => void;
   setAllFilters: (genres: string[], authors: string[], series: string[], tags: string[]) => void;
   hydrateFilters: (genres: string[], authors: string[], series: string[], tags: string[]) => void;
-  setFiltersMeta: (genres: string[], genreGroups: GenreGroup[], authorCount: number, seriesCount: number, tagCount: number) => void;
+  setFiltersMeta: (genres: string[], genreGroups: GenreGroup[], authorCount: number, seriesCount: number, tagCount: number, libraryId?: number) => void;
   clearAll: () => void;
   resetFilters: () => void;
 }
@@ -37,6 +38,7 @@ export const useLibraryFiltersStore = create<LibraryFiltersState>((set) => ({
   authorCount: 0,
   seriesCount: 0,
   tagCount: 0,
+  metadataLibraryId: null,
   filterVersion: 0,
   setSelectedGenres: (v) => set((s) => ({ selectedGenres: v, filterVersion: s.filterVersion + 1 })),
   setSelectedAuthors: (v) => set((s) => ({ selectedAuthors: v, filterVersion: s.filterVersion + 1 })),
@@ -46,8 +48,8 @@ export const useLibraryFiltersStore = create<LibraryFiltersState>((set) => ({
     set((s) => ({ selectedGenres: genres, selectedAuthors: authors, selectedSeries: series, selectedTags: tags, filterVersion: s.filterVersion + 1 })),
   hydrateFilters: (genres, authors, series, tags) =>
     set({ selectedGenres: genres, selectedAuthors: authors, selectedSeries: series, selectedTags: tags }),
-  setFiltersMeta: (genres, genreGroups, authorCount, seriesCount, tagCount) =>
-    set({ availableGenres: genres, genreGroups, authorCount, seriesCount, tagCount }),
+  setFiltersMeta: (genres, genreGroups, authorCount, seriesCount, tagCount, libraryId) =>
+    set({ availableGenres: genres, genreGroups, authorCount, seriesCount, tagCount, metadataLibraryId: libraryId ?? null }),
   clearAll: () =>
     set((s) => ({ selectedGenres: [], selectedAuthors: [], selectedSeries: [], selectedTags: [], filterVersion: s.filterVersion + 1 })),
   // Сбрасывает фильтры без инкремента filterVersion — для переключения библиотеки,

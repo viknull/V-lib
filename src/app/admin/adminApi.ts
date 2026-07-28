@@ -65,14 +65,25 @@ export async function stopSourceImport(sourceId: number): Promise<void> {
   }
 }
 
-export async function startSourceImport(sourceId: number, force: boolean): Promise<{
+export interface SourceImportOptions {
+  /** Reprocess the source rather than using its incremental checkpoint. */
+  force?: boolean;
+  /** Maximum number of matching books; omitted means no limit. */
+  limit?: number;
+  /** ISO language codes, for example `ru` and `en`. */
+  languages?: string[];
+  /** Uppercase file extensions, for example `EPUB` and `PDF`. */
+  formats?: string[];
+}
+
+export async function startSourceImport(sourceId: number, options: SourceImportOptions = {}): Promise<{
   job: ImportJob;
   conflict: boolean;
 }> {
   const response = await fetch(`/api/sources/${sourceId}/import`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ force }),
+    body: JSON.stringify(options),
   });
   const data = await readJson(response);
   if (response.status === 409) {

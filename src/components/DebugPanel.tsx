@@ -185,7 +185,7 @@ function Row({
 }) {
   return (
     <div className="flex gap-2 items-start">
-      <span className="text-base-content/50 min-w-[110px] flex-shrink-0">{label}:</span>
+      <span className="text-base-content/50 min-w-[110px] shrink-0">{label}:</span>
       <span
         className={[
           'break-all',

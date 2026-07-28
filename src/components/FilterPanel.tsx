@@ -310,7 +310,7 @@ export default function FilterPanel({
   };
 
   return (
-    <div className="bg-base-100 rounded-lg shadow-md border border-base-200 h-full flex flex-col">
+    <div className="flex flex-col rounded-lg border border-base-200 bg-base-100 shadow-md">
       {/* Заголовок */}
       <div className="flex items-center justify-between p-3 border-b border-base-200 shrink-0">
         <div className="flex items-center gap-2">
@@ -345,13 +345,13 @@ export default function FilterPanel({
       </div>
 
       {/* Тело панели */}
-      <div className="flex flex-col flex-1 overflow-hidden p-3 gap-2">
+      <div className="flex flex-col gap-2 p-3">
         {/* Поиск */}
         {activeTab === 'genres' && (
           <input
             type="search"
             placeholder="Поиск жанров..."
-            className="input input-bordered input-sm w-full shrink-0"
+            className="input input-sm w-full shrink-0"
             value={genreSearchQuery}
             onChange={(e) => setGenreSearchQuery(e.target.value)}
           />
@@ -360,7 +360,7 @@ export default function FilterPanel({
           <input
             type="search"
             placeholder="Введите для поиска..."
-            className="input input-bordered input-sm w-full shrink-0"
+            className="input input-sm w-full shrink-0"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
           />
@@ -372,32 +372,32 @@ export default function FilterPanel({
             {selectedGenres.map(genre => (
               <span key={genre} className="badge badge-primary badge-sm gap-1 max-w-[140px]">
                 <span className="truncate">{genre}</span>
-                <button onClick={() => toggleGenre(genre)} className="hover:text-error flex-shrink-0">×</button>
+                <button onClick={() => toggleGenre(genre)} className="hover:text-error shrink-0">×</button>
               </span>
             ))}
             {selectedAuthors.map(author => (
               <span key={author} className="badge badge-secondary badge-sm gap-1 max-w-[140px]">
                 <span className="truncate">{author}</span>
-                <button onClick={() => toggleAuthor(author)} className="hover:text-error flex-shrink-0">×</button>
+                <button onClick={() => toggleAuthor(author)} className="hover:text-error shrink-0">×</button>
               </span>
             ))}
             {selectedSeries.map(series => (
               <span key={series} className="badge badge-accent badge-sm gap-1 max-w-[140px]">
                 <span className="truncate">{series}</span>
-                <button onClick={() => toggleSeries(series)} className="hover:text-error flex-shrink-0">×</button>
+                <button onClick={() => toggleSeries(series)} className="hover:text-error shrink-0">×</button>
               </span>
             ))}
             {selectedTags.map(tag => (
               <span key={tag} className="badge badge-ghost badge-sm gap-1 max-w-[140px]">
                 <span className="truncate">#{tag}</span>
-                <button onClick={() => toggleTag(tag)} className="hover:text-error flex-shrink-0">×</button>
+                <button onClick={() => toggleTag(tag)} className="hover:text-error shrink-0">×</button>
               </span>
             ))}
           </div>
         )}
 
         {/* Контент табов */}
-        <div className="flex-1 overflow-y-auto">
+        <div>
           {/* Жанры */}
           {activeTab === 'genres' && (
             genreSearchQuery.trim() ? renderGenreSearchResults() : renderGenreTree()

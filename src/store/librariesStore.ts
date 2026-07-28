@@ -6,8 +6,12 @@ interface LibrariesState {
   libraries: Library[];
   loading: boolean;
   loaded: boolean;
+  pendingSlug: string | null;
+  hydrateLibraries: (libraries: Library[]) => void;
   fetchLibraries: () => Promise<Library[]>;
   getBySlug: (slug: string) => Library | undefined;
+  beginNavigation: (slug: string) => void;
+  finishNavigation: (slug?: string) => void;
   invalidate: () => void;
 }
 
@@ -15,6 +19,11 @@ export const useLibrariesStore = create<LibrariesState>((set, get) => ({
   libraries: [],
   loading: false,
   loaded: false,
+  pendingSlug: null,
+
+  hydrateLibraries: (libraries) => {
+    set({ libraries, loaded: true, loading: false });
+  },
 
   fetchLibraries: async () => {
     const state = get();
@@ -42,6 +51,17 @@ export const useLibrariesStore = create<LibrariesState>((set, get) => ({
 
   getBySlug: (slug: string) => {
     return get().libraries.find((l) => l.slug === slug);
+  },
+
+  beginNavigation: (slug) => {
+    set({ pendingSlug: slug });
+  },
+
+  finishNavigation: (slug) => {
+    set((state) => {
+      if (slug && state.pendingSlug !== slug) return state;
+      return { pendingSlug: null };
+    });
   },
 
   invalidate: () => {

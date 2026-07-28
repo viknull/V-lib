@@ -10,19 +10,38 @@ export const POST = withAdmin(async (req) => {
     body = await req.json();
   } catch {}
 
+  const outputDir = String(body.outputDir || '').trim();
+  const batchSize = Number(body.batchSize ?? 1000);
+  const sourceLib = String(body.sourceLib || 'book-lib').trim() || 'book-lib';
+  const libraryId = body.libraryId == null ? undefined : Number(body.libraryId);
+  const snapshotMode = body.snapshotMode ?? 'watermark';
+
+  if (!outputDir || outputDir.length > 1_024) {
+    throw new ApiError('outputDir is required and must be at most 1024 characters', 400);
+  }
+  if (!Number.isSafeInteger(batchSize) || batchSize < 1 || batchSize > 5_000) {
+    throw new ApiError('batchSize must be an integer from 1 to 5000', 400);
+  }
+  if (libraryId != null && (!Number.isSafeInteger(libraryId) || libraryId < 1)) {
+    throw new ApiError('libraryId must be a positive integer', 400);
+  }
+  if (sourceLib.length > 128 || /[\r\n\u0000-\u0004]/.test(sourceLib)) {
+    throw new ApiError('sourceLib contains unsupported characters', 400);
+  }
+  if (snapshotMode !== 'watermark' && snapshotMode !== 'database') {
+    throw new ApiError('snapshotMode must be either watermark or database', 400);
+  }
+
   const payload: InpxExportJobPayload = {
-    outputDir: String(body.outputDir || '').trim(),
-    libraryId: body.libraryId ? Number(body.libraryId) : undefined,
-    batchSize: Math.max(1, Number(body.batchSize) || 1000),
-    sourceLib: String(body.sourceLib || 'book-lib').trim() || 'book-lib',
+    outputDir,
+    libraryId,
+    snapshotMode,
+    batchSize,
+    sourceLib,
     includeFiles: body.includeFiles !== false,
     includeCovers: body.includeCovers !== false,
     includeAnnotations: body.includeAnnotations !== false,
   };
-
-  if (!payload.outputDir) {
-    throw new ApiError('outputDir is required', 400);
-  }
 
   const running = adminJobService.findLatestRunning('inpx_export');
   if (running) {

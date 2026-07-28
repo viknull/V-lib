@@ -59,7 +59,7 @@ export const POST = withAuth<BookRouteParams>(async (request, context) => {
       // Save file to disk
       const sanitized = file.name.replace(/[<>:"/\\|?*]/g, '_');
       const filename = `${Date.now()}_${sanitized}`;
-      const dir = join(getDataDir(), 'materials', String(bookId));
+      const dir = join(/*turbopackIgnore: true*/ getDataDir(), 'materials', String(bookId));
       await mkdir(dir, { recursive: true });
       const filePath = join(dir, filename);
       const buffer = Buffer.from(await file.arrayBuffer());

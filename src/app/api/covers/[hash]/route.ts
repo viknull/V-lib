@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { readRouteParams, withApi } from '@/libs/apiResponse';
-import { resolveBookCover } from '@/services/bookCoverDeliveryService';
+import { parseCoverVariant, resolveBookCover } from '@/services/bookCoverDeliveryService';
 
 type Params = { hash: string };
 
@@ -10,7 +10,10 @@ export const GET = withApi<Params>(async (request, context) => {
     hash,
     src: request.nextUrl.searchParams.get('src'),
     sid: request.nextUrl.searchParams.get('sid'),
-    acceptsJxl: request.headers.get('Accept')?.includes('image/jxl') ?? false,
+    variant: parseCoverVariant(request.nextUrl.searchParams.get('variant')),
+    version: request.nextUrl.searchParams.get('v'),
+    acceptsJxl: request.headers.get('accept')?.includes('image/jxl') ?? false,
+    acceptsWebp: request.headers.get('accept')?.includes('image/webp') ?? false,
   });
 
   if (!payload) {
@@ -21,6 +24,9 @@ export const GET = withApi<Params>(async (request, context) => {
     headers: {
       'Content-Type': payload.mimeType,
       'Cache-Control': payload.cacheControl,
+      'Content-Length': String(payload.data.length),
+      ...(payload.serverTiming ? { 'Server-Timing': payload.serverTiming } : {}),
+      ...(payload.cacheStatus ? { 'X-Cover-Cache': payload.cacheStatus } : {}),
       ...(payload.varyAccept ? { Vary: 'Accept' } : {}),
     },
   });

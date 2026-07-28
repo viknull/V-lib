@@ -3,7 +3,6 @@ import { ApiError, readRouteParams, withAdmin } from '@/libs/apiResponse';
 import { importService } from '@/services/importService';
 import { inpxSourceCompatService } from '@/services/inpxSourceCompatService';
 import { libraryService } from '@/services/libraryService';
-import { sourceService } from '@/services/sourceService';
 
 type Params = { slug: string; sourceId: string };
 
@@ -23,29 +22,23 @@ export const POST = withAdmin<Params>(async (req, context) => {
     throw new ApiError('Source not found', 404);
   }
 
-  // Check for running job
-  const running = sourceService
-    .getJobsBySource(source.id, 5)
-    .find((job) => job.status === 'pending' || job.status === 'running' || job.status === 'cancelling');
-
-  if (running) {
-    return NextResponse.json(
-      { error: 'Import already running', jobId: running.id, job: running },
-      { status: 409 }
-    );
-  }
-
   // Parse force flag
   const body = await req.json().catch(() => ({}));
   const force = body.force === true;
 
-  const job = sourceService.createJob(source.id);
-
-  // Run import asynchronously
-  importService.runImport(source.id, {
-    jobId: job.id,
+  const started = importService.startImport(source.id, {
     incremental: !force,
-  }).catch(() => { /* errors are captured in import_jobs */ });
+  });
 
-  return NextResponse.json({ jobId: job.id, status: job.status, job }, { status: 202 });
+  if (started.conflict) {
+    return NextResponse.json(
+      { error: 'Another catalog write job is already running', jobId: started.job.id, job: started.job },
+      { status: 409 },
+    );
+  }
+
+  return NextResponse.json(
+    { jobId: started.job.id, status: started.job.status, job: started.job },
+    { status: 202 },
+  );
 }, { logLabel: 'Library INPX import API error' });

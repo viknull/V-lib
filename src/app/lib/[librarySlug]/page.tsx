@@ -3,11 +3,12 @@ import { redirect } from 'next/navigation';
 import { verifyToken } from '@/libs/auth';
 import { bookService } from '@/services/bookService';
 import { libraryService } from '@/services/libraryService';
+import { isBookListSort } from '@/services/books/bookListSort';
 import LibraryPageClient from './LibraryPageClient';
 
 export const dynamic = 'force-dynamic';
 
-const LIMIT = 100;
+const LIMIT = 42;
 const VIEW_MODE_COOKIE = 'book-lib-library-view-mode';
 
 interface PageProps {
@@ -39,28 +40,27 @@ export default async function LibrarySlugPage({ params, searchParams }: PageProp
   const library = libraryService.findBySlug(librarySlug);
   if (!library) redirect('/library');
   const page = Math.max(1, parseInt(stringParam(query.page) ?? '1', 10));
-  const sortBy = stringParam(query.sort) ?? 'year';
+  const sortParam = stringParam(query.sort);
+  const sortBy = sortParam && isBookListSort(sortParam) ? sortParam : 'year';
   const searchQuery = stringParam(query.q) ?? '';
   const selectedGenres = arrayParam(query.genres);
   const selectedAuthors = arrayParam(query.authors);
   const selectedSeries = arrayParam(query.series);
   const selectedTags = arrayParam(query.tags);
 
-  const [filtersMeta, booksResult] = await Promise.all([
-    Promise.resolve(bookService.getFiltersMeta(library.id)),
-    Promise.resolve(bookService.findAll({
-      q: searchQuery,
-      page,
-      limit: LIMIT,
-      sortBy: sortBy as any,
-      libraryId: library.id,
-      genres: selectedGenres,
-      authors: selectedAuthors,
-      series: selectedSeries,
-      tags: selectedTags,
-      userId: auth.userId,
-    })),
-  ]);
+  const booksResult = bookService.findCatalog({
+    q: searchQuery,
+    page,
+    limit: LIMIT,
+    sortBy,
+    libraryId: library.id,
+    genres: selectedGenres,
+    authors: selectedAuthors,
+    series: selectedSeries,
+    tags: selectedTags,
+    userId: auth.userId,
+    includeDescription: initialViewMode === 'list',
+  });
 
   return (
     <LibraryPageClient
@@ -69,6 +69,8 @@ export default async function LibrarySlugPage({ params, searchParams }: PageProp
       library={library}
       initialBooks={booksResult.books}
       initialTotal={booksResult.total}
+      initialNextCursor={booksResult.nextCursor}
+      initialPreviousCursor={booksResult.previousCursor}
       initialPage={page}
       initialSortBy={sortBy}
       initialViewMode={initialViewMode}
@@ -79,7 +81,6 @@ export default async function LibrarySlugPage({ params, searchParams }: PageProp
         series: selectedSeries,
         tags: selectedTags,
       }}
-      initialFiltersMeta={filtersMeta}
     />
   );
 }

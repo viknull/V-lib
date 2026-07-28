@@ -16,15 +16,18 @@ export async function serveStaticAsset(
   contentType: string,
   options: StaticAssetOptions = {},
 ): Promise<Response> {
-  const root = resolve(options.root ?? process.cwd());
-  const filePath = resolve(root, relativePath);
+  const root = resolve(/*turbopackIgnore: true*/ options.root ?? process.cwd());
+  // Routes pass a small allow-listed set of package assets. The runtime root
+  // check below prevents traversal; tracing relativePath as a build-time glob
+  // would make Turbopack include the whole project in every PDF.js route.
+  const filePath = resolve(/*turbopackIgnore: true*/ root, relativePath);
 
   if (!isInsideRoot(filePath, root)) {
     return new NextResponse(null, { status: 404 });
   }
 
   try {
-    const data = await readFile(filePath);
+    const data = await readFile(/*turbopackIgnore: true*/ filePath);
     return new NextResponse(data, {
       headers: { 'Content-Type': contentType },
     });

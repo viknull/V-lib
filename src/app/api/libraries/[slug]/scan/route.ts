@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server';
 import { ApiError, readRouteParams, withAdmin } from '@/libs/apiResponse';
 import { validateRootPath, resolveLibraryPath } from '@/utils/fileUtils';
-import { runScan } from '@/services/scanService';
+import { startFilesystemScanWorker } from '@/services/filesystemScanService';
 import { inpxScanCompatService } from '@/services/inpxScanCompatService';
 import { libraryService } from '@/services/libraryService';
 import { scanJobService } from '@/services/scanJobService';
@@ -72,11 +72,18 @@ export const POST = withAdmin<Params>(async (req, context) => {
   // Create job
   const job = scanJobService.createRunning(library.id);
 
-  // Start scan asynchronously (fire-and-forget)
-  runScan(job.id, library.id, rootAbsPath, coversPath).catch((err) => {
-    console.error(`[SCAN] Job ${job.id} crashed:`, err);
-    scanJobService.markFailed(job.id, err);
+  const start = startFilesystemScanWorker({
+    jobId: job.id,
+    libraryId: library.id,
+    rootAbsPath,
+    coversPath,
   });
+  if (!start.started) {
+    return NextResponse.json(
+      { error: 'Another catalog write job is already running', jobId: job.id, holder: start.holderOwner },
+      { status: 409 },
+    );
+  }
 
   return NextResponse.json({ jobId: job.id, status: job.status }, { status: 202 });
 }, { logLabel: 'Library scan API error' });

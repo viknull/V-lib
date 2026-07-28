@@ -1,4 +1,5 @@
 import type { Book } from '@/types';
+import type { BookListItem } from '@/services/books/bookListDto';
 
 export interface LibraryFiltersMetaResponse {
   genres: string[];
@@ -18,11 +19,17 @@ export interface LibraryBooksQuery {
   authors: string[];
   series: string[];
   tags: string[];
+  cursor?: string;
+  includeDescription: boolean;
 }
 
 export interface LibraryBooksResponse {
-  books: Book[];
+  books: BookListItem[];
   total: number;
+  nextCursor?: string;
+  previousCursor?: string;
+  hasNext: boolean;
+  hasPrevious: boolean;
 }
 
 export async function fetchLibraryFilters(
@@ -44,12 +51,14 @@ export async function fetchLibraryBooks(
     limit: String(query.limit),
     sortBy: query.sortBy,
     libraryId: String(query.libraryId),
+    includeDescription: query.includeDescription ? '1' : '0',
   });
 
   query.genres.forEach((genre) => params.append('genres', genre));
   query.authors.forEach((author) => params.append('authors', author));
   query.series.forEach((series) => params.append('series', series));
   query.tags.forEach((tag) => params.append('tags', tag));
+  if (query.cursor) params.set('cursor', query.cursor);
 
   const response = await fetch(`/api/books?${params}`, { signal });
   if (!response.ok) throw new Error('Failed to load books');

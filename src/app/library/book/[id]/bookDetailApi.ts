@@ -1,4 +1,4 @@
-import type { Book, BookSection } from '@/types';
+import type { Book, BookRatingDetails, BookReviewPage, BookSection } from '@/types';
 import { resolveBookMeta, resolveBookSections, resolveReadingProgress } from '@/offline/bookAssetResolver';
 
 export interface CoverVariant {
@@ -61,4 +61,29 @@ export async function updateBook(bookId: number, updates: Partial<Book>): Promis
 
   const data = await response.json();
   return data.book;
+}
+
+export async function fetchBookReviews(
+  bookId: number,
+  offset = 0,
+  limit = 20,
+): Promise<BookReviewPage> {
+  const params = new URLSearchParams({
+    offset: String(offset),
+    limit: String(limit),
+  });
+  const response = await fetch(`/api/books/${bookId}/reviews?${params}`);
+  if (!response.ok) {
+    throw new Error('Reviews request failed');
+  }
+
+  return response.json() as Promise<BookReviewPage>;
+}
+
+export async function fetchBookRatingDetails(bookId: number): Promise<BookRatingDetails> {
+  const response = await fetch(`/api/books/${bookId}/rating`);
+  if (!response.ok) {
+    throw new Error('Rating details request failed');
+  }
+  return response.json() as Promise<BookRatingDetails>;
 }

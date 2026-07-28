@@ -262,20 +262,20 @@ export default function MaterialsManager({ bookId, sections = [], readOnly = fal
         {isEditing && editState ? (
           <div className="space-y-2">
             <input
-              className="input input-bordered input-sm w-full"
+              className="input input-sm w-full"
               value={editState.title}
               onChange={(e) => setEditState({ ...editState, title: e.target.value })}
               placeholder="Название"
             />
             <input
-              className="input input-bordered input-sm w-full"
+              className="input input-sm w-full"
               value={editState.description}
               onChange={(e) => setEditState({ ...editState, description: e.target.value })}
               placeholder="Описание"
             />
             {m.type === 'link' && (
               <input
-                className="input input-bordered input-sm w-full"
+                className="input input-sm w-full"
                 value={editState.url}
                 onChange={(e) => setEditState({ ...editState, url: e.target.value })}
                 placeholder="URL"
@@ -296,7 +296,7 @@ export default function MaterialsManager({ bookId, sections = [], readOnly = fal
             {editState.attachmentMode === 'section' && (
               <input
                 type="number" min="0"
-                className="input input-bordered input-sm w-32"
+                className="input input-sm w-32"
                 value={editState.sectionIndex}
                 onChange={(e) => setEditState({ ...editState, sectionIndex: e.target.value })}
                 placeholder="Номер главы"
@@ -316,7 +316,7 @@ export default function MaterialsManager({ bookId, sections = [], readOnly = fal
             {editState.attachmentMode === 'page' && (
               <input
                 type="number" min="1"
-                className="input input-bordered input-sm w-32"
+                className="input input-sm w-32"
                 value={editState.pageNumber}
                 onChange={(e) => setEditState({ ...editState, pageNumber: e.target.value })}
                 placeholder="Страница"
@@ -477,11 +477,11 @@ export default function MaterialsManager({ bookId, sections = [], readOnly = fal
               {/* Файл или URL */}
               {newType !== 'link' ? (
                 <div>
-                  <label className="label"><span className="label-text text-xs">Файл</span></label>
+                  <label className="label"><span className="text-xs">Файл</span></label>
                   <input
                     ref={fileInputRef}
                     type="file"
-                    className="file-input file-input-bordered file-input-sm w-full"
+                    className="file-input file-input-sm w-full"
                     onChange={(e) => {
                       const f = e.target.files?.[0] ?? null;
                       setNewFile(f);
@@ -491,10 +491,10 @@ export default function MaterialsManager({ bookId, sections = [], readOnly = fal
                 </div>
               ) : (
                 <div>
-                  <label className="label"><span className="label-text text-xs">URL</span></label>
+                  <label className="label"><span className="text-xs">URL</span></label>
                   <input
                     type="url"
-                    className="input input-bordered input-sm w-full"
+                    className="input input-sm w-full"
                     value={newUrl}
                     onChange={(e) => setNewUrl(e.target.value)}
                     placeholder="https://..."
@@ -504,9 +504,9 @@ export default function MaterialsManager({ bookId, sections = [], readOnly = fal
 
               {/* Название */}
               <div>
-                <label className="label"><span className="label-text text-xs">Название *</span></label>
+                <label className="label"><span className="text-xs">Название *</span></label>
                 <input
-                  className="input input-bordered input-sm w-full"
+                  className="input input-sm w-full"
                   value={newTitle}
                   onChange={(e) => setNewTitle(e.target.value)}
                   placeholder="Название материала"
@@ -515,9 +515,9 @@ export default function MaterialsManager({ bookId, sections = [], readOnly = fal
 
               {/* Описание */}
               <div>
-                <label className="label"><span className="label-text text-xs">Описание</span></label>
+                <label className="label"><span className="text-xs">Описание</span></label>
                 <input
-                  className="input input-bordered input-sm w-full"
+                  className="input input-sm w-full"
                   value={newDescription}
                   onChange={(e) => setNewDescription(e.target.value)}
                   placeholder="Опционально"
@@ -526,7 +526,7 @@ export default function MaterialsManager({ bookId, sections = [], readOnly = fal
 
               {/* Привязка */}
               <div>
-                <label className="label"><span className="label-text text-xs">Привязка</span></label>
+                <label className="label"><span className="text-xs">Привязка</span></label>
                 <div className="flex flex-wrap gap-1 mb-2">
                   {(['none', 'section', 'progress', 'page'] as const).map((mode) => (
                     <button
@@ -542,7 +542,7 @@ export default function MaterialsManager({ bookId, sections = [], readOnly = fal
                 {newAttachMode === 'section' && (
                   <input
                     type="number" min="0"
-                    className="input input-bordered input-sm w-32"
+                    className="input input-sm w-32"
                     value={newSectionIndex}
                     onChange={(e) => setNewSectionIndex(e.target.value)}
                     placeholder="Номер главы"
@@ -564,7 +564,7 @@ export default function MaterialsManager({ bookId, sections = [], readOnly = fal
                 {newAttachMode === 'page' && (
                   <input
                     type="number" min="1"
-                    className="input input-bordered input-sm w-32"
+                    className="input input-sm w-32"
                     value={newPageNumber}
                     onChange={(e) => setNewPageNumber(e.target.value)}
                     placeholder="Страница"

@@ -24,17 +24,13 @@ export default function LibraryHeader({
       </div>
       
       <div className="flex-none gap-2">
-        <div className="form-control">
-          <div className="input-group">
-            <input
-              type="text"
-              placeholder="Search books..."
-              className="input input-bordered w-24 md:w-auto"
-              value={searchQuery}
-              onChange={(e) => onSearchChange(e.target.value)}
-            />
-          </div>
-        </div>
+        <input
+          type="text"
+          placeholder="Search books..."
+          className="input w-24 md:w-auto"
+          value={searchQuery}
+          onChange={(e) => onSearchChange(e.target.value)}
+        />
 
         <label className="btn btn-primary btn-square" title="Upload book">
           {uploading ? (

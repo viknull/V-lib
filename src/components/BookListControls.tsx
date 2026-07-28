@@ -81,7 +81,7 @@ export default function BookListControls({
       {leading}
 
       {/* Search */}
-      <label className="input input-bordered flex items-center gap-2 flex-1 min-w-[200px]">
+      <label className="input flex items-center gap-2 flex-1 min-w-[200px]">
         <MdSearch size={16} className="text-base-content/40 shrink-0" />
         <input
           type="search"

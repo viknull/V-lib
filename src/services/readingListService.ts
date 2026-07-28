@@ -1,5 +1,9 @@
 import { getDb } from '@/libs/database';
-import { bookService, RELATION_SUBQUERIES } from '@/services/bookService';
+import { bookService } from '@/services/bookService';
+import { hydrateBookListRows } from '@/services/books/bookListRowHydrator';
+import { LIST_BOOK_COLUMNS } from '@/services/books/bookRowMapper';
+import { createSqlContainsPattern } from '@/services/books/bookSearch';
+import { getBookListOrder } from '@/services/books/bookListSort';
 import type { Book, ReadingListStatus } from '@/types';
 
 export interface ReadingListProgress {
@@ -32,19 +36,42 @@ const VALID_STATUSES: ReadonlySet<ReadingListStatus> = new Set([
   'not_interested',
 ]);
 
-const ORDER_BY: Record<string, string> = {
-  updated: 'rl.updated_at DESC',
-  updated_asc: 'rl.updated_at ASC',
-  added: 'rl.created_at DESC',
-  added_asc: 'rl.created_at ASC',
-  title: 'b.title_sort ASC',
-  title_desc: 'b.title_sort DESC',
-  year: 'b.year DESC',
-  year_asc: 'CASE WHEN b.year IS NULL THEN 1 ELSE 0 END, b.year ASC',
+interface ReadingListOrder {
+  forward: string;
+  reverse: string;
+}
+
+const READING_LIST_ORDERS: Record<string, ReadingListOrder> = {
+  updated: {
+    forward: 'rl.updated_at DESC, b.id DESC',
+    reverse: 'rl.updated_at ASC, b.id ASC',
+  },
+  updated_asc: {
+    forward: 'rl.updated_at ASC, b.id ASC',
+    reverse: 'rl.updated_at DESC, b.id DESC',
+  },
+  added: {
+    forward: 'rl.created_at DESC, b.id DESC',
+    reverse: 'rl.created_at ASC, b.id ASC',
+  },
+  added_asc: {
+    forward: 'rl.created_at ASC, b.id ASC',
+    reverse: 'rl.created_at DESC, b.id DESC',
+  },
 };
+
+const BOOK_SORTS = new Set(['title', 'title_desc', 'year', 'year_asc']);
 
 function isReadingListStatus(value: unknown): value is ReadingListStatus {
   return typeof value === 'string' && VALID_STATUSES.has(value as ReadingListStatus);
+}
+
+function getReadingListOrder(sortBy: string | undefined): ReadingListOrder {
+  if (sortBy && BOOK_SORTS.has(sortBy)) {
+    const order = getBookListOrder(sortBy);
+    return { forward: order.forward('b'), reverse: order.reverse('b') };
+  }
+  return READING_LIST_ORDERS[sortBy ?? 'updated'] ?? READING_LIST_ORDERS.updated;
 }
 
 function mapReadingListBook(row: any): ReadingListBook {
@@ -80,27 +107,33 @@ export const readingListService = {
 
   list(query: ReadingListQuery): { books: ReadingListBook[]; total: number } {
     const db = getDb();
-    const page = Math.max(1, query.page ?? 1);
-    const limit = Math.min(200, Math.max(1, query.limit ?? 50));
+    const page = Number.isFinite(query.page) ? Math.max(1, Math.floor(query.page!)) : 1;
+    const limit = Number.isFinite(query.limit) ? Math.min(200, Math.max(1, Math.floor(query.limit!))) : 50;
     const offset = (page - 1) * limit;
 
-    const conditions: string[] = ['rl.user_id = ?'];
+    const conditionParts: string[] = [];
     const args: unknown[] = [query.userId];
+    conditionParts.push('{readingList}.user_id = ?');
 
     if (query.status) {
-      conditions.push('rl.status = ?');
+      conditionParts.push('{readingList}.status = ?');
       args.push(query.status);
     }
 
     const q = query.q?.trim();
     if (q) {
-      conditions.push('(b.title LIKE ? OR b.author LIKE ?)');
-      const like = `%${q}%`;
+      conditionParts.push('({book}.title LIKE ? ESCAPE \'!\' OR {book}.author LIKE ? ESCAPE \'!\')');
+      const like = createSqlContainsPattern(q);
       args.push(like, like);
     }
 
-    const where = conditions.join(' AND ');
-    const order = ORDER_BY[query.sortBy ?? 'updated'] ?? ORDER_BY.updated;
+    const whereFor = (readingListAlias: string, bookAlias: string) => conditionParts
+      .map((condition) => condition
+        .replaceAll('{readingList}', readingListAlias)
+        .replaceAll('{book}', bookAlias))
+      .join(' AND ');
+    const where = whereFor('rl', 'b');
+    const order = getReadingListOrder(query.sortBy);
 
     const countRow = db.prepare(`
       SELECT COUNT(*) AS cnt
@@ -109,9 +142,24 @@ export const readingListService = {
       WHERE ${where}
     `).get(...args) as { cnt: number };
 
+    if (offset >= countRow.cnt) return { books: [], total: countRow.cnt };
+
+    const useReversePagination = offset > countRow.cnt / 2;
+    const selectionLimit = useReversePagination
+      ? Math.min(limit, countRow.cnt - offset)
+      : limit;
+    const selectionOffset = useReversePagination
+      ? Math.max(0, countRow.cnt - offset - limit)
+      : offset;
+    const innerOrder = (useReversePagination ? order.reverse : order.forward)
+      .replaceAll('rl.', 'rl2.')
+      .replaceAll('b.', 'b2.');
+
     const rows = db.prepare(`
-      SELECT b.* ${RELATION_SUBQUERIES}
-        , rl.status AS _reading_list_status,
+      SELECT ${LIST_BOOK_COLUMNS}
+        , el.code AS _language_code,
+          ep.name AS _publisher_name,
+          rl.status AS _reading_list_status,
           rl.created_at AS rl_created_at,
           rl.updated_at AS rl_updated_at,
           rp.fraction AS rp_fraction,
@@ -120,11 +168,21 @@ export const readingListService = {
           rp.is_completed AS rp_is_completed
       FROM user_reading_list rl
       JOIN books b ON b.id = rl.book_id AND b.deleted_at IS NULL
+      LEFT JOIN enum_languages el ON el.id = b.language_id
+      LEFT JOIN enum_publishers ep ON ep.id = b.publisher_id
       LEFT JOIN reading_progress rp ON rp.user_id = rl.user_id AND rp.book_id = rl.book_id
-      WHERE ${where}
-      ORDER BY ${order}
-      LIMIT ? OFFSET ?
-    `).all(...args, limit, offset) as any[];
+      WHERE rl.user_id = ?
+        AND b.id IN (
+          SELECT b2.id
+          FROM user_reading_list rl2
+          JOIN books b2 ON b2.id = rl2.book_id AND b2.deleted_at IS NULL
+          WHERE ${whereFor('rl2', 'b2')}
+          ORDER BY ${innerOrder}
+          LIMIT ? OFFSET ?
+        )
+      ORDER BY ${order.forward}
+    `).all(query.userId, ...args, selectionLimit, selectionOffset) as any[];
+    hydrateBookListRows(db, rows);
 
     return { books: rows.map(mapReadingListBook), total: countRow.cnt };
   },

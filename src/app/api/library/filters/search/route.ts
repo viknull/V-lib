@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { bookService } from '@/services/bookService';
-import { ApiError, withAuth } from '@/libs/apiResponse';
+import { ApiError, parsePositiveInt, withAuth } from '@/libs/apiResponse';
 
 const FILTER_TYPES = ['authors', 'series', 'tags'] as const;
 type FilterType = typeof FILTER_TYPES[number];
@@ -13,12 +13,16 @@ export const GET = withAuth((request) => {
   const { searchParams } = new URL(request.url);
   const type = searchParams.get('type');
   const q = searchParams.get('q')?.trim() || '';
-  const libraryId = searchParams.get('libraryId') ? Number(searchParams.get('libraryId')) : undefined;
+  const libraryIdParam = searchParams.get('libraryId');
+  const libraryId = parsePositiveInt(libraryIdParam);
 
   if (!isFilterType(type)) {
     throw new ApiError('type must be authors, series, or tags', 400);
   }
+  if (libraryIdParam && !libraryId) {
+    throw new ApiError('Invalid libraryId', 400);
+  }
 
-  const items = bookService.searchFilters(type, q, libraryId);
+  const items = bookService.searchFilters(type, q, libraryId ?? undefined);
   return NextResponse.json({ items });
 }, { logLabel: 'Filter search API error' });

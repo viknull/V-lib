@@ -15,6 +15,7 @@ import {
   MdFileDownload,
   MdChevronLeft,
   MdChevronRight,
+  MdAccountCircle,
 } from 'react-icons/md';
 import EditBookModal from '@/components/EditBookModal';
 import BookCoverPlaceholder from '@/components/BookCoverPlaceholder';
@@ -24,8 +25,11 @@ import { useLibrariesStore } from '@/store/librariesStore';
 import { useReadingListStore } from '@/store/readingListStore';
 import TopBar from '@/components/TopBar';
 import RawImage from '@/components/RawImage';
+import BookReviewsPanel from '@/components/BookReviewsPanel';
+import BookRatingDetailsModal from '@/components/BookRatingDetailsModal';
 import { usePageTitle } from '@/hooks/usePageTitle';
 import { useCurrentUser } from '@/hooks/useCurrentUser';
+import { formatBookRating, formatRatingCount } from '@/utils/rating';
 import { deleteBook, fetchBookDetailBootstrap, updateBook } from './bookDetailApi';
 
 const FORMAT_BADGE: Record<string, string> = {
@@ -41,7 +45,39 @@ const FORMAT_BADGE: Record<string, string> = {
   MD: 'badge-ghost',
 };
 
-type Tab = 'annotation' | 'contents' | 'materials' | 'statistics';
+type Tab = 'annotation' | 'contents' | 'materials' | 'statistics' | 'reviews';
+
+type NavigationHistoryEntry = {
+  index: number;
+  url: string | null;
+};
+
+type NavigationHistory = {
+  canGoBack?: boolean;
+  currentEntry?: NavigationHistoryEntry | null;
+  entries?: () => NavigationHistoryEntry[];
+};
+
+function canNavigateBack(): boolean {
+  const navigation = (window as Window & { navigation?: NavigationHistory }).navigation;
+  if (typeof navigation?.canGoBack === 'boolean') {
+    if (!navigation.canGoBack) return false;
+
+    const currentEntry = navigation.currentEntry;
+    const previousEntry = navigation.entries?.().find(
+      (entry) => entry.index === (currentEntry?.index ?? 0) - 1,
+    );
+    if (!previousEntry?.url) return false;
+
+    const previousUrl = new URL(previousEntry.url);
+    const currentUrl = new URL(window.location.href);
+    const isSamePage = previousUrl.pathname === currentUrl.pathname
+      && previousUrl.search === currentUrl.search;
+    return previousUrl.origin === currentUrl.origin && !isSamePage;
+  }
+
+  return window.history.length > 1;
+}
 
 export default function BookDetailPage() {
   const params = useParams();
@@ -57,6 +93,7 @@ export default function BookDetailPage() {
   const [coverZoom, setCoverZoom] = useState(1);
   const [coverVariants, setCoverVariants] = useState<{ url: string; label: string }[]>([]);
   const [coverIndex, setCoverIndex] = useState(0);
+  const [ratingDetailsOpen, setRatingDetailsOpen] = useState(false);
 
   const bookId = params.id as string;
   const librarySlug = params.librarySlug as string | undefined;
@@ -71,6 +108,16 @@ export default function BookDetailPage() {
     if (librarySlug) return librarySlug;
     const lib = book?.libraryId ? libraries.find(l => l.id === book.libraryId) : null;
     return lib?.slug ?? null;
+  };
+
+  const handleBack = () => {
+    if (canNavigateBack()) {
+      router.back();
+      return;
+    }
+
+    const slug = getLibrarySlug();
+    router.replace(slug ? `/lib/${slug}` : '/library');
   };
 
   const getFilterUrl = (type: 'author' | 'genre' | 'tag' | 'series', value: string) => {
@@ -165,7 +212,7 @@ export default function BookDetailPage() {
     return (
       <div className="text-center py-20">
         <p className="text-base-content/60 mb-4">Книга не найдена</p>
-        <button className="btn btn-primary" onClick={() => router.back()}>
+        <button className="btn btn-primary" onClick={handleBack}>
           Назад
         </button>
       </div>
@@ -179,13 +226,27 @@ export default function BookDetailPage() {
       : null;
 
   const linearSections = sections.filter((s) => s.isLinear);
+  const currentLibrarySlug = getLibrarySlug();
+  const getReaderUrl = (options: { format?: string; section?: number } = {}) => {
+    const query = new URLSearchParams();
+    if (options.format) query.set('format', options.format);
+    if (options.section != null) query.set('section', String(options.section));
+    if (currentLibrarySlug) query.set('library', currentLibrarySlug);
+
+    const search = query.toString();
+    return `/reader/${book.id}${search ? `?${search}` : ''}`;
+  };
+  const displayedAuthors = book.authorLinks?.length
+    ? book.authorLinks
+    : (book.authors?.length ? book.authors : [book.author].filter(Boolean) as string[])
+        .map((name, position) => ({ id: null, name, position }));
 
   return (
     <div className="min-h-screen bg-base-200/50">
       <TopBar>
         <button
           className="btn btn-ghost btn-sm gap-1 text-base-content/60 hover:text-base-content"
-          onClick={() => router.back()}
+          onClick={handleBack}
         >
           <MdArrowBack size={18} />
           Назад
@@ -242,12 +303,12 @@ export default function BookDetailPage() {
           {book.formats && book.formats.length > 1 ? (
             <div className="flex gap-1 w-full">
               <a
-                href={`/reader/${book.id}`}
+                href={getReaderUrl()}
                 className="btn btn-success flex-1 text-base font-semibold text-white"
                 onClick={(e) => {
                   if (e.ctrlKey || e.metaKey || e.shiftKey || e.button === 1) return;
                   e.preventDefault();
-                  router.push(`/reader/${book.id}`);
+                  router.push(getReaderUrl());
                 }}
               >
                 <MdMenuBook size={20} />
@@ -267,12 +328,12 @@ export default function BookDetailPage() {
                   {book.formats.map((fmt) => (
                     <li key={fmt}>
                       <a
-                        href={`/reader/${book.id}?format=${fmt.toLowerCase()}`}
+                        href={getReaderUrl({ format: fmt.toLowerCase() })}
                         className="flex items-center gap-2 text-sm"
                         onClick={(e) => {
                           if (e.ctrlKey || e.metaKey || e.shiftKey || e.button === 1) return;
                           e.preventDefault();
-                          router.push(`/reader/${book.id}?format=${fmt.toLowerCase()}`);
+                          router.push(getReaderUrl({ format: fmt.toLowerCase() }));
                         }}
                       >
                         <span className={`badge badge-xs ${FORMAT_BADGE[fmt.toUpperCase()] ?? 'badge-ghost'}`} />
@@ -288,12 +349,12 @@ export default function BookDetailPage() {
             </div>
           ) : (
             <a
-              href={`/reader/${book.id}`}
+              href={getReaderUrl()}
               className="btn btn-success w-full text-base font-semibold text-white"
               onClick={(e) => {
                 if (e.ctrlKey || e.metaKey || e.shiftKey || e.button === 1) return;
                 e.preventDefault();
-                router.push(`/reader/${book.id}`);
+                router.push(getReaderUrl());
               }}
             >
               <MdMenuBook size={20} />
@@ -305,7 +366,7 @@ export default function BookDetailPage() {
           {book.formats && book.formats.length > 1 ? (
             <div className="flex gap-1 w-full">
               <a
-                href={`/api/books/${book.id}/file`}
+                href={`/api/books/${book.id}/file?download=1`}
                 download
                 className="btn btn-outline flex-1"
               >
@@ -326,7 +387,7 @@ export default function BookDetailPage() {
                   {book.formats.map((fmt) => (
                     <li key={fmt}>
                       <a
-                        href={`/api/books/${book.id}/file?format=${fmt.toLowerCase()}`}
+                        href={`/api/books/${book.id}/file?format=${encodeURIComponent(fmt.toLowerCase())}&download=1`}
                         download
                         className="flex items-center gap-2 text-sm"
                       >
@@ -343,7 +404,7 @@ export default function BookDetailPage() {
             </div>
           ) : (
             <a
-              href={`/api/books/${book.id}/file`}
+              href={`/api/books/${book.id}/file?download=1`}
               download
               className="btn btn-outline w-full"
             >
@@ -376,10 +437,15 @@ export default function BookDetailPage() {
           {(book.rating != null || (book.ageRestriction != null && book.ageRestriction > 0)) && (
             <div className="flex items-center justify-around text-sm text-base-content/50 pt-3 border-t border-base-200">
               {book.rating != null && (
-                <span className="flex items-center gap-1 text-warning">
+                <button
+                  type="button"
+                  className="flex items-center gap-1 rounded text-warning underline-offset-4 hover:underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-info"
+                  onClick={() => setRatingDetailsOpen(true)}
+                  title="Показать расчёт рейтинга"
+                >
                   <MdStar size={16} />
-                  {book.rating}/5
-                </span>
+                  {formatBookRating(book.rating)}/5
+                </button>
               )}
               {book.ageRestriction != null && book.ageRestriction > 0 && (
                 <span className="badge badge-outline badge-sm text-error border-error">
@@ -424,17 +490,29 @@ export default function BookDetailPage() {
           })()}
 
           {/* Автор */}
-          {(book.authors?.length || book.author) && (
-            <div className="flex flex-wrap gap-x-2 gap-y-0.5">
-              {(book.authors && book.authors.length > 1 ? book.authors : [book.author].filter(Boolean)).map((a, i) => (
-                <a
-                  key={i}
-                  href={getFilterUrl('author', a!)}
-                  className="text-info text-base hover:underline hover:text-info/80 transition-colors text-left"
-                  onClick={(e) => filterBy('author', a!, e)}
-                >
-                  {a}{i < (book.authors?.length ?? 1) - 1 ? ',' : ''}
-                </a>
+          {displayedAuthors.length > 0 && (
+            <div className="flex flex-wrap gap-x-3 gap-y-1">
+              {displayedAuthors.map((author, index) => (
+                <span key={`${author.id ?? 'name'}-${author.name}`} className="inline-flex items-center gap-1">
+                  <a
+                    href={getFilterUrl('author', author.name)}
+                    className="text-info text-base hover:underline hover:text-info/80 transition-colors text-left"
+                    onClick={(event) => filterBy('author', author.name, event)}
+                    title="Отфильтровать книги по автору"
+                  >
+                    {author.name}{index < displayedAuthors.length - 1 ? ',' : ''}
+                  </a>
+                  {author.id != null && currentLibrarySlug && (
+                    <a
+                      href={`/lib/${currentLibrarySlug}/author/${author.id}`}
+                      className="btn btn-ghost btn-circle btn-xs text-base-content/40 hover:text-info"
+                      title={`Открыть страницу автора ${author.name}`}
+                      aria-label={`Открыть страницу автора ${author.name}`}
+                    >
+                      <MdAccountCircle size={18} />
+                    </a>
+                  )}
+                </span>
               ))}
             </div>
           )}
@@ -512,12 +590,13 @@ export default function BookDetailPage() {
           <div className="border-t border-base-200 pt-4">
             {/* Табы */}
             <div className="flex border-b border-base-200 mb-4 overflow-x-auto">
-              {(['annotation', 'contents', 'materials', 'statistics'] as Tab[]).map((tab) => {
+              {(['annotation', 'contents', 'materials', 'statistics', 'reviews'] as Tab[]).map((tab) => {
                 const labels: Record<Tab, string> = {
                   annotation: 'Аннотация',
                   contents: 'Оглавление',
                   materials: 'Материалы',
                   statistics: 'Статистика',
+                  reviews: 'Отзывы',
                 };
                 return (
                   <button
@@ -556,13 +635,13 @@ export default function BookDetailPage() {
                     {linearSections.map((section) => (
                       <a
                         key={section.id}
-                        href={`/reader/${book.id}?section=${section.index}`}
+                        href={getReaderUrl({ section: section.index })}
                         className="block py-2.5 border-b border-base-200 hover:text-info hover:bg-info/10 -mx-2 px-2 rounded transition-colors"
                         style={{ paddingLeft: `${(section.level ?? 0) * 16 + 8}px` }}
                         onClick={(e) => {
                           if (e.ctrlKey || e.metaKey || e.shiftKey || e.button === 1) return;
                           e.preventDefault();
-                          router.push(`/reader/${book.id}?section=${section.index}`);
+                          router.push(getReaderUrl({ section: section.index }));
                         }}
                       >
                         <span className="text-sm">{section.title}</span>
@@ -582,11 +661,18 @@ export default function BookDetailPage() {
             {activeTab === 'statistics' && (
               <div className="grid grid-cols-2 sm:grid-cols-3 gap-4">
                 {book.rating != null && (
-                  <div className="card bg-base-100 shadow-sm p-4 text-center">
+                  <button
+                    type="button"
+                    className="card bg-base-100 shadow-sm p-4 text-center transition-colors hover:bg-warning/10 focus-visible:outline focus-visible:outline-2 focus-visible:outline-warning"
+                    onClick={() => setRatingDetailsOpen(true)}
+                    title="Показать расчёт рейтинга"
+                  >
                     <MdStar size={24} className="mx-auto text-warning mb-1" />
-                    <div className="text-2xl font-bold">{book.rating}/5</div>
-                    <div className="text-xs text-base-content/50">Рейтинг</div>
-                  </div>
+                    <div className="text-2xl font-bold">{formatBookRating(book.rating)}/5</div>
+                    <div className="text-xs text-base-content/50">
+                      {formatRatingCount(book.ratingCount) ?? 'Рейтинг'}
+                    </div>
+                  </button>
                 )}
                 {book.pages != null && (
                   <div className="card bg-base-100 shadow-sm p-4 text-center">
@@ -608,6 +694,11 @@ export default function BookDetailPage() {
                 )}
               </div>
             )}
+
+            {/* Контент таба: Отзывы */}
+            {book.id != null && (
+              <BookReviewsPanel key={book.id} bookId={book.id} active={activeTab === 'reviews'} />
+            )}
           </div>
         </div>
       </div>
@@ -620,6 +711,15 @@ export default function BookDetailPage() {
         sections={sections}
         libraryId={libraries.find(l => l.slug === getLibrarySlug())?.id}
       />
+
+      {book.id != null && (
+        <BookRatingDetailsModal
+          key={`rating-${book.id}`}
+          bookId={book.id}
+          isOpen={ratingDetailsOpen}
+          onClose={() => setRatingDetailsOpen(false)}
+        />
+      )}
 
       {/* Лайтбокс обложки */}
       {coverOpen && (() => {

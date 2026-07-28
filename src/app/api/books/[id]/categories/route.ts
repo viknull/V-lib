@@ -1,6 +1,10 @@
 import { NextResponse } from 'next/server';
 import { ApiError, readRouteParams, withAuth } from '@/libs/apiResponse';
 import { bookService } from '@/services/bookService';
+import {
+  BookMutationValidationError,
+  parseBookCategoryMutation,
+} from '@/services/books/bookMutationInput';
 
 type Params = { id: string };
 
@@ -21,12 +25,30 @@ export const PUT = withAuth<Params>(async (req, context) => {
   if (!book) throw new ApiError('Book not found', 404);
   const bookId = book.id!;
 
-  const { categoryIds } = await req.json() as { categoryIds: number[] };
-  if (!Array.isArray(categoryIds)) {
-    throw new ApiError('categoryIds must be an array', 400);
+  let body: unknown;
+  try {
+    body = await req.json();
+  } catch {
+    throw new ApiError('Invalid JSON body', 400);
+  }
+  let categoryIds: number[];
+  try {
+    categoryIds = parseBookCategoryMutation(body);
+  } catch (error) {
+    if (error instanceof BookMutationValidationError) {
+      throw new ApiError(error.message, 400, error.detail);
+    }
+    throw error;
   }
 
-  bookService.replaceBookCategories(bookId, categoryIds);
+  try {
+    bookService.replaceBookCategories(bookId, categoryIds);
+  } catch (error) {
+    if (error instanceof BookMutationValidationError) {
+      throw new ApiError(error.message, 400, error.detail);
+    }
+    throw error;
+  }
 
   return NextResponse.json({ ok: true, categoryIds });
 }, { logLabel: 'Update book categories API error' });

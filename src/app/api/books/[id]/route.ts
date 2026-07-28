@@ -4,6 +4,10 @@ import { ApiError, readRouteParams, withAuth } from '@/libs/apiResponse';
 import { materialService } from '@/services/materialService';
 import { unlink } from 'fs/promises';
 import { join } from 'path';
+import {
+  BookMutationValidationError,
+  parseBookEditorMutation,
+} from '@/services/books/bookMutationInput';
 
 type Params = { id: string };
 
@@ -25,16 +29,33 @@ export const PATCH = withAuth<Params>(async (request, context) => {
   }
   const bookId = existing.id!;
 
-  const body = await request.json();
-  const { categoryIds, ...updates } = body;
-
-  const updated = bookService.update(bookId, updates);
-  if (!updated) {
-    throw new ApiError('Book not found', 404);
+  let body: unknown;
+  try {
+    body = await request.json();
+  } catch {
+    throw new ApiError('Invalid JSON body', 400);
+  }
+  let mutation: ReturnType<typeof parseBookEditorMutation>;
+  try {
+    mutation = parseBookEditorMutation(body);
+  } catch (error) {
+    if (error instanceof BookMutationValidationError) {
+      throw new ApiError(error.message, 400, error.detail);
+    }
+    throw error;
   }
 
-  if (Array.isArray(categoryIds)) {
-    bookService.replaceBookCategories(bookId, categoryIds as number[]);
+  let updated: ReturnType<typeof bookService.updateFromEditor>;
+  try {
+    updated = bookService.updateFromEditor(bookId, mutation);
+  } catch (error) {
+    if (error instanceof BookMutationValidationError) {
+      throw new ApiError(error.message, 400, error.detail);
+    }
+    throw error;
+  }
+  if (!updated) {
+    throw new ApiError('Book not found', 404);
   }
 
   return NextResponse.json({ book: updated });

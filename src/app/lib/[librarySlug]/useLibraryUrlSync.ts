@@ -1,5 +1,6 @@
 import { useEffect } from 'react';
 import { useRouter } from 'next/navigation';
+import { useLibrariesStore } from '@/store/librariesStore';
 
 interface UseLibraryUrlSyncParams {
   enabled: boolean;
@@ -25,10 +26,14 @@ export function useLibraryUrlSync({
   tags,
 }: UseLibraryUrlSyncParams): void {
   const router = useRouter();
+  const pendingLibrarySlug = useLibrariesStore((state) => state.pendingSlug);
   const filtersKey = JSON.stringify([genres, authors, series, tags]);
 
   useEffect(() => {
     if (!enabled) return;
+    // The previous catalog stays mounted while the next RSC payload loads.
+    // Its URL-sync effect must not replace and cancel the pending navigation.
+    if (pendingLibrarySlug && pendingLibrarySlug !== librarySlug) return;
 
     const params = new URLSearchParams();
     if (query) params.set('q', query);
@@ -47,5 +52,5 @@ export function useLibraryUrlSync({
       router.replace(newUrl, { scroll: false });
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [enabled, query, page, sortBy, filtersKey, librarySlug]);
+  }, [enabled, query, page, sortBy, filtersKey, librarySlug, pendingLibrarySlug]);
 }

@@ -1,21 +1,43 @@
-import { readFile, access } from 'fs/promises';
-import { existsSync as fsExistsSync } from 'fs';
-import { join } from 'path';
+import { isAbsolute, join } from 'node:path';
+import sharp from 'sharp';
 import type { CatalogDbSourceConfig, InpxSourceConfig } from '@/types/library';
-import { cacheSet, withDedup } from '@/libs/coverCache';
-import { jxlToJpeg } from '@/libs/jxlConvert';
+import { cacheGet, cacheSet, withDedup } from '@/libs/coverCache';
+import {
+  readCoverDerivative,
+  writeCoverDerivative,
+  type CoverDerivativeFormat,
+} from '@/libs/coverDerivativeCache';
+import { jxlToImageVariant } from '@/libs/jxlConvert';
 import { readCover } from '@/services/catalogDbCoverService';
-import { coverSourceService } from '@/services/coverSourceService';
+import {
+  coverSourceService,
+  type BookCoverIdentity,
+  type BookCoverSourceRow,
+} from '@/services/coverSourceService';
 import { readCoverFromArchive } from '@/services/inpxCoverService';
+import { runtimeChildPath, runtimeReadFile } from '@/libs/runtimeFileAccess';
 
 const TAG = '[covers]';
-const SOURCE_EXTENSIONS = ['jpg', 'jpeg', 'png', 'webp'];
+const DEBUG = process.env.DEBUG_COVERS === '1';
+const SOURCE_EXTENSIONS = ['jpg', 'jpeg', 'png', 'webp'] as const;
+
+export const COVER_VARIANTS = {
+  original: { width: undefined, quality: 85 },
+  card: { width: 160, quality: 76 },
+  'card-2x': { width: 320, quality: 80 },
+  detail: { width: 800, quality: 82 },
+} as const;
+
+export type CoverVariant = keyof typeof COVER_VARIANTS;
 
 export interface BookCoverRequest {
   hash: string;
   src: string | null;
   sid: string | null;
   acceptsJxl: boolean;
+  acceptsWebp?: boolean;
+  variant?: CoverVariant;
+  version?: string | null;
 }
 
 export interface BookCoverPayload {
@@ -23,258 +45,398 @@ export interface BookCoverPayload {
   mimeType: string;
   cacheControl: string;
   varyAccept?: boolean;
+  serverTiming?: string;
+  cacheStatus?: 'memory' | 'disk' | 'generated' | 'source';
+}
+
+interface SourceCover {
+  data: Buffer;
+  kind: 'jxl' | 'image';
+  sourceKey: string;
+}
+
+class CoverTiming {
+  private readonly startedAt = performance.now();
+  private readonly phases = new Map<string, number>();
+
+  add(name: string, startedAt: number): void {
+    this.phases.set(name, (this.phases.get(name) ?? 0) + performance.now() - startedAt);
+  }
+
+  header(): string {
+    this.phases.set('total', performance.now() - this.startedAt);
+    return Array.from(this.phases, ([name, duration]) => `${name};dur=${duration.toFixed(1)}`).join(', ');
+  }
+}
+
+function debug(message: string): void {
+  if (DEBUG) console.log(`${TAG} ${message}`);
+}
+
+export function parseCoverVariant(value: string | null | undefined): CoverVariant {
+  return value && Object.prototype.hasOwnProperty.call(COVER_VARIANTS, value)
+    ? value as CoverVariant
+    : 'original';
 }
 
 export async function resolveBookCover(request: BookCoverRequest): Promise<BookCoverPayload | null> {
-  const t0 = performance.now();
-  const ms = () => `${(performance.now() - t0).toFixed(0)}ms`;
-  const { hash, src, sid, acceptsJxl } = request;
-
-  if (src === 'disk') {
-    const coverFileName = hash.endsWith('.jpg') ? hash : `${hash}.jpg`;
-    const coverPath = join(process.cwd(), 'data', 'covers', coverFileName);
-    try {
-      const content = await readFile(coverPath);
-      return createImagePayload(content, hash, ms, true);
-    } catch {
-      return null;
-    }
-  }
-
-  const bookId = parseInt(hash, 10);
-  if (isNaN(bookId)) return null;
-
-  if (src === 'inpx') {
-    const sources = coverSourceService.getBookSources(bookId);
-    const inpxSrc = sources.find(source => source.source_type === 'inpx');
-    if (!inpxSrc?.inpx_folder || !inpxSrc?.inpx_filename) return null;
-
-    const config = JSON.parse(inpxSrc.config) as InpxSourceConfig;
-    if (!config.archives_path) return null;
-
-    const coversPath = config.covers_path ?? join(config.archives_path, 'covers');
-    const jxlBuffer = await readCoverFromArchive(coversPath, inpxSrc.inpx_folder, inpxSrc.inpx_filename);
-    if (!jxlBuffer) return null;
-
-    return createJxlPayload(acceptsJxl, jxlBuffer, hash, ms);
-  }
-
-  if (src === 'catalog') {
-    if (!sid) return null;
-    const sourceId = parseInt(sid, 10);
-    if (isNaN(sourceId)) return null;
-
-    const sources = coverSourceService.getBookSources(bookId);
-    const catSrc = sources.find(source => source.source_type === 'catalog_db' && source.source_id === sourceId);
-    if (!catSrc?.cat_catalog_id) return null;
-
-    const config = JSON.parse(catSrc.config) as CatalogDbSourceConfig;
-    const coversPath = config.covers_path ?? join(process.cwd(), 'data', 'catalog-covers');
-    const coverBuffer = await withDedup(`${hash}-s${sourceId}`, () =>
-      readCover(coversPath, catSrc.cat_catalog_id!, catSrc.cat_cover_filename ?? undefined)
-    );
-    if (!coverBuffer) {
-      if (catSrc.cat_cover_found !== 0) coverSourceService.updateCatalogCoverFound(bookId, sourceId, false);
-      return null;
-    }
-
-    if (catSrc.cat_cover_found !== 1) coverSourceService.updateCatalogCoverFound(bookId, sourceId, true);
-    return createImagePayload(coverBuffer, hash, ms, false);
-  }
-
-  const payload = await resolveCoverFromSources(acceptsJxl, bookId, hash, ms);
-  if (payload) return payload;
-
-  console.log(`${TAG} [${hash}] no cover found in any source - ${ms()}`);
-  return null;
+  const timing = new CoverTiming();
+  const payload = await resolveBookCoverInternal({
+    ...request,
+    variant: request.variant ?? 'original',
+    acceptsWebp: request.acceptsWebp ?? false,
+  }, timing);
+  if (payload) payload.serverTiming = timing.header();
+  return payload;
 }
 
-/**
- * Перебрать все источники книги и найти первую доступную обложку.
- * Порядок: primary_source_id первым, затем filesystem -> inpx -> catalog_db -> flib -> libgen.
- */
-async function resolveCoverFromSources(
-  acceptsJxl: boolean,
-  bookId: number,
-  hash: string,
-  ms: () => string,
+async function resolveBookCoverInternal(
+  request: Required<Pick<BookCoverRequest, 'hash' | 'acceptsJxl' | 'acceptsWebp' | 'variant'>>
+    & Pick<BookCoverRequest, 'src' | 'sid' | 'version'>,
+  timing: CoverTiming,
 ): Promise<BookCoverPayload | null> {
-  // Сначала проверяем books.cover_path (прямой путь, установленный при импорте)
-  const coverPath = coverSourceService.getBookCoverPath(bookId);
-  if (coverPath) {
-    const resolvedPath = coverPath.startsWith('/') || /^[A-Za-z]:/.test(coverPath)
-      ? coverPath
-      : join(process.cwd(), coverPath);
-    try {
-      await access(resolvedPath);
-      const content = await readFile(resolvedPath);
-      console.log(`${TAG} [${hash}] cover_path -> ${resolvedPath} - ${ms()}`);
-      return createImagePayload(content, hash, ms, true);
-    } catch { /* not accessible, fall through */ }
+  if (request.src === 'disk') return resolveDiskCover(request, timing);
+
+  const bookId = Number.parseInt(request.hash, 10);
+  if (!Number.isFinite(bookId)) return null;
+
+  const dbStartedAt = performance.now();
+  const identity = coverSourceService.getBookCoverIdentity(bookId);
+  timing.add('db', dbStartedAt);
+  if (!identity) return null;
+
+  const versioned = request.version === String(identity.updated_at);
+  const outputFormat = chooseDerivativeFormat(request.variant, request.acceptsWebp);
+  const derivativeKey = createDerivativeKey(bookId, identity, request, outputFormat);
+
+  // Derived variants are checked before source discovery and network archive I/O.
+  // Original JXL is excluded because capable clients should receive the raw source.
+  if (request.variant !== 'original' || !request.acceptsJxl) {
+    const cached = await readCachedDerivative(derivativeKey, outputFormat, timing);
+    if (cached) return derivativePayload(cached.data, outputFormat, versioned, cached.status);
   }
 
-  const sources = coverSourceService.getBookSources(bookId);
-  if (!sources.length) {
-    console.log(`${TAG} [${hash}] no sources for book - ${ms()}`);
+  const source = await resolveRequestedSource(bookId, identity, request.src, request.sid, timing);
+  if (!source) {
+    debug(`[${bookId}] no cover found`);
     return null;
   }
 
-  for (const source of sources) {
-    const config = JSON.parse(source.config);
+  return createPayloadFromSource(source, derivativeKey, outputFormat, request, versioned, timing);
+}
 
-    switch (source.source_type) {
-      case 'filesystem': {
-        if (!source.fs_cover_filename || !config.covers_path) break;
-        const candidatePath = join(config.covers_path, source.fs_cover_filename);
-        if (fsExistsSync(candidatePath)) {
-          try {
-            const content = await readFile(candidatePath);
-            console.log(`${TAG} [${hash}] filesystem: source=${source.source_id} -> ${candidatePath} - ${ms()}`);
-            return createImagePayload(content, hash, ms, true);
-          } catch { /* unreadable */ }
-        }
-        break;
-      }
-
-      case 'inpx': {
-        const { inpx_folder: folder, inpx_filename: filename } = source;
-        if (!folder || !filename) break;
-        const inpxConfig = config as InpxSourceConfig;
-        if (!inpxConfig.archives_path) break;
-        const coversPath = inpxConfig.covers_path ?? join(inpxConfig.archives_path, 'covers');
-        console.log(`${TAG} [${hash}] inpx: source=${source.source_id} folder="${folder}" file="${filename}" - ${ms()}`);
-        const jxlBuffer = await withDedup(hash, () => readCoverFromArchive(coversPath, folder, filename));
-        if (jxlBuffer) {
-          cacheSet(hash, jxlBuffer);
-          console.log(`${TAG} [${hash}] inpx: loaded ${jxlBuffer.length}b - ${ms()}`);
-          return createJxlPayload(acceptsJxl, jxlBuffer, hash, ms);
-        }
-        break;
-      }
-
-      case 'catalog_db': {
-        const { cat_catalog_id: catalogId, cat_cover_found: coverFound, cat_cover_filename: coverFilename } = source;
-        if (!catalogId) break;
-        if (coverFound === 0) break;
-        const catConfig = config as CatalogDbSourceConfig;
-        const coversPath = catConfig.covers_path ?? join(process.cwd(), 'data', 'catalog-covers');
-        console.log(`${TAG} [${hash}] catalog_db: source=${source.source_id} catalogId=${catalogId} - ${ms()}`);
-        const coverBuffer = await withDedup(hash, () => readCover(coversPath, catalogId, coverFilename ?? undefined));
-        if (coverBuffer) {
-          if (coverFound !== 1) coverSourceService.updateCatalogCoverFound(bookId, source.source_id, true);
-          cacheSet(hash, coverBuffer);
-          console.log(`${TAG} [${hash}] catalog_db: loaded ${coverBuffer.length}b - ${ms()}`);
-          return createImagePayload(coverBuffer, hash, ms, false);
-        }
-        if (coverFound !== 0) coverSourceService.updateCatalogCoverFound(bookId, source.source_id, false);
-        break;
-      }
-
-      case 'flib': {
-        if (!source.flib_id || !config.covers_path) break;
-        const payload = await resolveNamedSourceCover(
-          config.covers_path,
-          String(source.flib_id),
-          hash,
-          `flib: source=${source.source_id} flib_id=${source.flib_id}`,
-          ms,
-        );
-        if (payload) return payload;
-        break;
-      }
-
-      case 'libgen': {
-        if (!source.libgen_md5 || !config.covers_path) break;
-        const payload = await resolveNamedSourceCover(
-          config.covers_path,
-          source.libgen_md5,
-          hash,
-          `libgen: source=${source.source_id} md5=${source.libgen_md5}`,
-          ms,
-        );
-        if (payload) return payload;
-        break;
-      }
+async function resolveDiskCover(
+  request: Required<Pick<BookCoverRequest, 'hash' | 'acceptsJxl' | 'acceptsWebp' | 'variant'>>
+    & Pick<BookCoverRequest, 'src' | 'sid' | 'version'>,
+  timing: CoverTiming,
+): Promise<BookCoverPayload | null> {
+  const filename = request.hash.endsWith('.jpg') ? request.hash : `${request.hash}.jpg`;
+  const sourceKey = `raw:disk:${filename}`;
+  const source = await readCachedSource(sourceKey, async () => {
+    try {
+      const coversRoot = join(process.cwd(), 'data', 'covers');
+      return await runtimeReadFile(runtimeChildPath(coversRoot, filename));
+    } catch {
+      return null;
     }
+  }, timing);
+  if (!source) return null;
+
+  const format = chooseDerivativeFormat(request.variant, request.acceptsWebp);
+  const derivativeKey = `cover:disk:${filename}:${request.variant}:${format}`;
+  if (request.variant !== 'original') {
+    const cached = await readCachedDerivative(derivativeKey, format, timing);
+    if (cached) return derivativePayload(cached.data, format, true, cached.status);
+  }
+  return createPayloadFromSource(
+    { data: source, kind: detectImageKind(source), sourceKey },
+    derivativeKey,
+    format,
+    request,
+    true,
+    timing,
+  );
+}
+
+function createDerivativeKey(
+  bookId: number,
+  identity: BookCoverIdentity,
+  request: Pick<BookCoverRequest, 'src' | 'sid' | 'variant'>,
+  format: CoverDerivativeFormat,
+): string {
+  const scope = request.src ? `${request.src}:${request.sid ?? ''}` : 'auto';
+  return `cover:${bookId}:u${identity.updated_at}:p${identity.primary_source_id ?? 0}:${scope}:${request.variant}:${format}`;
+}
+
+async function readCachedDerivative(
+  key: string,
+  format: CoverDerivativeFormat,
+  timing: CoverTiming,
+): Promise<{ data: Buffer; status: 'memory' | 'disk' } | null> {
+  const memory = cacheGet(key);
+  if (memory) return { data: memory, status: 'memory' };
+
+  const startedAt = performance.now();
+  const disk = await readCoverDerivative(key, format);
+  timing.add('cache', startedAt);
+  if (!disk) return null;
+  cacheSet(key, disk);
+  return { data: disk, status: 'disk' };
+}
+
+async function resolveRequestedSource(
+  bookId: number,
+  identity: BookCoverIdentity,
+  requestedSource: string | null,
+  requestedSourceId: string | null,
+  timing: CoverTiming,
+): Promise<SourceCover | null> {
+  if (!requestedSource && identity.cover_path) {
+    const resolvedPath = isAbsolute(identity.cover_path)
+      ? identity.cover_path
+      : runtimeChildPath(process.cwd(), identity.cover_path);
+    const key = `raw:path:${resolvedPath}`;
+    const data = await readCachedSource(key, async () => {
+      try { return await runtimeReadFile(resolvedPath); } catch { return null; }
+    }, timing);
+    if (data) return { data, kind: detectImageKind(data), sourceKey: key };
   }
 
+  const dbStartedAt = performance.now();
+  const sources = coverSourceService.getBookSources(bookId);
+  timing.add('db', dbStartedAt);
+
+  const sourceId = requestedSourceId ? Number.parseInt(requestedSourceId, 10) : null;
+  const requestedType = requestedSource === 'catalog' ? 'catalog_db' : requestedSource;
+  const candidates = requestedType
+    ? sources.filter((source) => source.source_type === requestedType
+      && (requestedType !== 'catalog_db' || sourceId === source.source_id))
+    : sources;
+
+  for (const source of candidates) {
+    const resolved = await readSourceCover(bookId, source, timing);
+    if (resolved) return resolved;
+  }
   return null;
 }
 
-async function resolveNamedSourceCover(
+async function readSourceCover(
+  bookId: number,
+  source: BookCoverSourceRow,
+  timing: CoverTiming,
+): Promise<SourceCover | null> {
+  let config: Record<string, any>;
+  try {
+    config = JSON.parse(source.config) as Record<string, any>;
+  } catch {
+    return null;
+  }
+
+  switch (source.source_type) {
+    case 'filesystem': {
+      if (!source.fs_cover_filename || !config.covers_path) return null;
+      const path = runtimeChildPath(config.covers_path, source.fs_cover_filename);
+      const key = `raw:filesystem:${source.source_id}:${source.fs_cover_filename}`;
+      const data = await readCachedSource(key, async () => {
+        try { return await runtimeReadFile(path); } catch { return null; }
+      }, timing);
+      return data ? { data, kind: detectImageKind(data), sourceKey: key } : null;
+    }
+
+    case 'inpx': {
+      const folder = source.inpx_folder;
+      const filename = source.inpx_filename;
+      const inpxConfig = config as unknown as InpxSourceConfig;
+      if (!folder || !filename || !inpxConfig.archives_path) return null;
+      const coversPath = inpxConfig.covers_path ?? join(inpxConfig.archives_path, 'covers');
+      const key = `raw:inpx:${source.source_id}:${folder}:${filename}`;
+      const data = await readCachedSource(key, () => readCoverFromArchive(coversPath, folder, filename), timing, 'archive');
+      return data ? { data, kind: 'jxl', sourceKey: key } : null;
+    }
+
+    case 'catalog_db': {
+      if (!source.cat_catalog_id || source.cat_cover_found === 0) return null;
+      const catalogConfig = config as unknown as CatalogDbSourceConfig;
+      const coversPath = catalogConfig.covers_path ?? join(process.cwd(), 'data', 'catalog-covers');
+      const key = `raw:catalog:${source.source_id}:${source.cat_catalog_id}:${source.cat_cover_filename ?? ''}`;
+      const data = await readCachedSource(key, () => readCover(
+        coversPath,
+        source.cat_catalog_id!,
+        source.cat_cover_filename ?? undefined,
+      ), timing, 'archive');
+      if (!data) {
+        if (source.cat_cover_found !== 0) {
+          coverSourceService.updateCatalogCoverFound(bookId, source.source_id, source.cat_catalog_id!, false);
+        }
+        return null;
+      }
+      if (source.cat_cover_found !== 1) {
+        coverSourceService.updateCatalogCoverFound(bookId, source.source_id, source.cat_catalog_id!, true);
+      }
+      return { data, kind: detectImageKind(data), sourceKey: key };
+    }
+
+    case 'flib':
+      return source.flib_id && config.covers_path
+        ? readNamedSource(config.covers_path, String(source.flib_id), `flib:${source.source_id}`, timing)
+        : null;
+
+    case 'libgen':
+      return source.libgen_md5 && config.covers_path
+        ? readNamedSource(config.covers_path, source.libgen_md5, `libgen:${source.source_id}`, timing)
+        : null;
+
+    default:
+      return null;
+  }
+}
+
+async function readNamedSource(
   coversPath: string,
   name: string,
-  hash: string,
-  logContext: string,
-  ms: () => string,
-): Promise<BookCoverPayload | null> {
-  for (const ext of SOURCE_EXTENSIONS) {
-    const coverPath = join(coversPath, `${name}.${ext}`);
-    if (fsExistsSync(coverPath)) {
-      try {
-        const content = await readFile(coverPath);
-        console.log(`${TAG} [${hash}] ${logContext} - ${ms()}`);
-        return createImagePayload(content, hash, ms, true);
-      } catch { /* unreadable */ }
-    }
+  prefix: string,
+  timing: CoverTiming,
+): Promise<SourceCover | null> {
+  for (const extension of SOURCE_EXTENSIONS) {
+    const key = `raw:${prefix}:${name}.${extension}`;
+    const data = await readCachedSource(key, async () => {
+      try { return await runtimeReadFile(runtimeChildPath(coversPath, `${name}.${extension}`)); } catch { return null; }
+    }, timing);
+    if (data) return { data, kind: detectImageKind(data), sourceKey: key };
   }
-
   return null;
 }
 
-function createImagePayload(
-  data: Buffer,
-  hash: string,
-  ms: () => string,
-  immutable: boolean,
-): BookCoverPayload {
-  const mimeType = detectMimeType(data);
-  const cacheControl = immutable
-    ? 'public, max-age=31536000, immutable'
-    : 'public, max-age=86400, stale-while-revalidate=604800';
-  console.log(`${TAG} [${hash}] serving ${mimeType} ${data.length}b - ${ms()}`);
-  return { data, mimeType, cacheControl };
+async function readCachedSource(
+  key: string,
+  loader: () => Promise<Buffer | null>,
+  timing: CoverTiming,
+  phase = 'source',
+): Promise<Buffer | null> {
+  const cached = cacheGet(key);
+  if (cached) return cached;
+
+  const startedAt = performance.now();
+  const data = await withDedup(key, loader);
+  timing.add(phase, startedAt);
+  if (data) cacheSet(key, data);
+  return data;
 }
 
-async function createJxlPayload(
-  acceptsJxl: boolean,
-  jxlBuffer: Buffer,
-  hash: string,
-  ms: () => string,
+async function createPayloadFromSource(
+  source: SourceCover,
+  derivativeKey: string,
+  format: CoverDerivativeFormat,
+  request: Required<Pick<BookCoverRequest, 'acceptsJxl' | 'variant'>>,
+  versioned: boolean,
+  timing: CoverTiming,
 ): Promise<BookCoverPayload> {
-  const cacheControl = 'public, max-age=86400, stale-while-revalidate=604800';
-
-  if (acceptsJxl) {
-    console.log(`${TAG} [${hash}] serving raw JXL ${jxlBuffer.length}b - ${ms()}`);
+  if (request.variant === 'original' && source.kind === 'image') {
     return {
-      data: jxlBuffer,
-      mimeType: 'image/jxl',
-      cacheControl,
-      varyAccept: true,
+      data: source.data,
+      mimeType: detectMimeType(source.data),
+      cacheControl: cacheControl(versioned),
+      cacheStatus: 'source',
     };
   }
 
-  const jpegBuffer = await jxlToJpeg(jxlBuffer);
-  if (!jpegBuffer) {
-    console.warn(`${TAG} [${hash}] JXL->JPEG failed, serving raw JXL ${jxlBuffer.length}b - ${ms()}`);
+  if (request.variant === 'original' && source.kind === 'jxl' && request.acceptsJxl) {
     return {
-      data: jxlBuffer,
+      data: source.data,
       mimeType: 'image/jxl',
-      cacheControl,
+      cacheControl: cacheControl(versioned),
       varyAccept: true,
+      cacheStatus: 'source',
     };
   }
 
-  console.log(`${TAG} [${hash}] serving JPEG ${jpegBuffer.length}b (JXL was ${jxlBuffer.length}b) - ${ms()}`);
+  const generated = await withDedup(derivativeKey, async () => {
+    const disk = await readCoverDerivative(derivativeKey, format);
+    if (disk) return disk;
+
+    const variant = COVER_VARIANTS[request.variant];
+    const transformStartedAt = performance.now();
+    const value = source.kind === 'jxl'
+      ? await jxlToImageVariant(source.data, {
+          width: variant.width,
+          quality: variant.quality,
+          format,
+        })
+      : await transformImage(source.data, variant.width, variant.quality, format);
+    timing.add('transform', transformStartedAt);
+    if (value) await writeCoverDerivative(derivativeKey, format, value);
+    return value;
+  });
+
+  if (!generated) {
+    return {
+      data: source.data,
+      mimeType: source.kind === 'jxl' ? 'image/jxl' : detectMimeType(source.data),
+      cacheControl: cacheControl(versioned),
+      varyAccept: source.kind === 'jxl',
+      cacheStatus: 'source',
+    };
+  }
+
+  cacheSet(derivativeKey, generated);
+  return derivativePayload(generated, format, versioned, 'generated');
+}
+
+async function transformImage(
+  source: Buffer,
+  width: number | undefined,
+  quality: number,
+  format: CoverDerivativeFormat,
+): Promise<Buffer | null> {
+  try {
+    let pipeline = sharp(source).rotate();
+    if (width) pipeline = pipeline.resize({ width, withoutEnlargement: true, fit: 'inside' });
+    return format === 'webp'
+      ? await pipeline.webp({ quality, effort: 4 }).toBuffer()
+      : await pipeline.jpeg({ quality, mozjpeg: true }).toBuffer();
+  } catch (error) {
+    console.warn(`${TAG} image transform failed:`, (error as Error).message);
+    return null;
+  }
+}
+
+function chooseDerivativeFormat(variant: CoverVariant, acceptsWebp: boolean): CoverDerivativeFormat {
+  return variant !== 'original' && acceptsWebp ? 'webp' : 'jpeg';
+}
+
+function derivativePayload(
+  data: Buffer,
+  format: CoverDerivativeFormat,
+  versioned: boolean,
+  status: BookCoverPayload['cacheStatus'],
+): BookCoverPayload {
   return {
-    data: jpegBuffer,
-    mimeType: 'image/jpeg',
-    cacheControl,
+    data,
+    mimeType: format === 'webp' ? 'image/webp' : 'image/jpeg',
+    cacheControl: cacheControl(versioned),
     varyAccept: true,
+    cacheStatus: status,
   };
 }
 
+function cacheControl(versioned: boolean): string {
+  return versioned
+    ? 'public, max-age=31536000, immutable'
+    : 'public, max-age=86400, stale-while-revalidate=604800';
+}
+
+function detectImageKind(data: Buffer): SourceCover['kind'] {
+  return isJxl(data) ? 'jxl' : 'image';
+}
+
+function isJxl(data: Buffer): boolean {
+  return (data.length >= 2 && data[0] === 0xff && data[1] === 0x0a)
+    || (data.length >= 12
+      && data.subarray(0, 12).equals(Buffer.from([0, 0, 0, 12, 0x4a, 0x58, 0x4c, 0x20, 0x0d, 0x0a, 0x87, 0x0a])));
+}
+
 function detectMimeType(data: Buffer): string {
+  if (isJxl(data)) return 'image/jxl';
   if (data.length < 4) return 'image/jpeg';
   if (data[0] === 0xff && data[1] === 0xd8) return 'image/jpeg';
   if (data[0] === 0x89 && data[1] === 0x50 && data[2] === 0x4e && data[3] === 0x47) return 'image/png';

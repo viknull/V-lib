@@ -285,12 +285,12 @@ export default function EditBookModal({ book, isOpen, onClose, onSave, sections 
           {activeTab === 'main' && (
             <>
               {/* Библиотека */}
-              <div className="form-control">
+              <div className="flex flex-col gap-1.5">
                 <label className="label">
-                  <span className="label-text font-medium">Библиотека *</span>
+                  <span className="text-sm font-medium">Библиотека *</span>
                 </label>
                 <select
-                  className="select select-bordered"
+                  className="select"
                   value={selectedLibraryId}
                   onChange={(e) => handleLibraryChange(Number(e.target.value))}
                 >
@@ -302,31 +302,31 @@ export default function EditBookModal({ book, isOpen, onClose, onSave, sections 
                 </select>
               </div>
 
-              <div className="form-control">
-                <label className="label"><span className="label-text font-medium">Название *</span></label>
+              <div className="flex flex-col gap-1.5">
+                <label className="label"><span className="text-sm font-medium">Название *</span></label>
                 <input
                   type="text"
-                  className="input input-bordered"
+                  className="input"
                   value={formData.title ?? ''}
                   onChange={(e) => handleChange('title', e.target.value)}
                   placeholder="Название книги"
                 />
               </div>
 
-              <div className="form-control">
-                <label className="label"><span className="label-text font-medium">Автор</span></label>
+              <div className="flex flex-col gap-1.5">
+                <label className="label"><span className="text-sm font-medium">Автор</span></label>
                 <input
                   type="text"
-                  className="input input-bordered"
+                  className="input"
                   value={formData.author ?? ''}
                   onChange={(e) => handleChange('author', e.target.value)}
                   placeholder="Автор книги"
                 />
               </div>
 
-              <div className="form-control">
+              <div className="flex flex-col gap-1.5">
                 <label className="label">
-                  <span className="label-text font-medium">Серии</span>
+                  <span className="text-sm font-medium">Серии</span>
                   <button
                     type="button"
                     className="btn btn-ghost btn-xs"
@@ -340,7 +340,7 @@ export default function EditBookModal({ book, isOpen, onClose, onSave, sections 
                     <div key={i} className="grid grid-cols-[1fr_100px_auto] gap-2 items-center">
                       <input
                         type="text"
-                        className="input input-bordered input-sm"
+                        className="input input-sm"
                         value={s.name}
                         onChange={(e) => {
                           const list = [...(formData.seriesList || [])];
@@ -351,7 +351,7 @@ export default function EditBookModal({ book, isOpen, onClose, onSave, sections 
                       />
                       <input
                         type="number"
-                        className="input input-bordered input-sm"
+                        className="input input-sm"
                         value={s.index ?? ''}
                         onChange={(e) => {
                           const list = [...(formData.seriesList || [])];
@@ -379,10 +379,10 @@ export default function EditBookModal({ book, isOpen, onClose, onSave, sections 
                 </div>
               </div>
 
-              <div className="form-control">
-                <label className="label"><span className="label-text font-medium">Язык</span></label>
+              <div className="flex flex-col gap-1.5">
+                <label className="label"><span className="text-sm font-medium">Язык</span></label>
                 <select
-                  className="select select-bordered"
+                  className="select"
                   value={formData.language || 'ru'}
                   onChange={(e) => handleChange('language', e.target.value)}
                 >
@@ -400,10 +400,10 @@ export default function EditBookModal({ book, isOpen, onClose, onSave, sections 
                 </select>
               </div>
 
-              <div className="form-control">
-                <label className="label"><span className="label-text font-medium">Описание</span></label>
+              <div className="flex flex-col gap-1.5">
+                <label className="label"><span className="text-sm font-medium">Описание</span></label>
                 <textarea
-                  className="textarea textarea-bordered h-32"
+                  className="textarea h-32"
                   value={formData.description ?? ''}
                   onChange={(e) => handleChange('description', e.target.value)}
                   placeholder="Аннотация книги..."
@@ -498,12 +498,12 @@ export default function EditBookModal({ book, isOpen, onClose, onSave, sections 
           {/* ── Дополнительно ───────────────────────────────── */}
           {activeTab === 'advanced' && (
             <div className="space-y-4">
-              <div className="form-control">
-                <label className="label"><span className="label-text font-medium">Теги</span></label>
+              <div className="flex flex-col gap-1.5">
+                <label className="label"><span className="text-sm font-medium">Теги</span></label>
                 <div className="flex gap-2">
                   <input
                     type="text"
-                    className="input input-bordered flex-1"
+                    className="input flex-1"
                     value={newTag}
                     onChange={(e) => setNewTag(e.target.value)}
                     onKeyDown={(e) => e.key === 'Enter' && (e.preventDefault(), handleTagAdd())}
@@ -524,21 +524,21 @@ export default function EditBookModal({ book, isOpen, onClose, onSave, sections 
               </div>
 
               <div className="grid grid-cols-2 gap-4">
-                <div className="form-control">
-                  <label className="label"><span className="label-text font-medium">Издатель</span></label>
+                <div className="flex flex-col gap-1.5">
+                  <label className="label"><span className="text-sm font-medium">Издатель</span></label>
                   <input
                     type="text"
-                    className="input input-bordered"
+                    className="input"
                     value={formData.publisher || ''}
                     onChange={(e) => handleChange('publisher', e.target.value)}
                     placeholder="Издательство"
                   />
                 </div>
-                <div className="form-control">
-                  <label className="label"><span className="label-text font-medium">Год публикации</span></label>
+                <div className="flex flex-col gap-1.5">
+                  <label className="label"><span className="text-sm font-medium">Год публикации</span></label>
                   <input
                     type="number"
-                    className="input input-bordered"
+                    className="input"
                     value={formData.year || ''}
                     onChange={(e) => handleChange('year', e.target.value ? parseInt(e.target.value) : undefined)}
                   />
@@ -546,8 +546,8 @@ export default function EditBookModal({ book, isOpen, onClose, onSave, sections 
               </div>
 
               {formData.subjects && formData.subjects.length > 0 && (
-                <div className="form-control">
-                  <label className="label"><span className="label-text font-medium">Subjects (оригинал)</span></label>
+                <div className="flex flex-col gap-1.5">
+                  <label className="label"><span className="text-sm font-medium">Subjects (оригинал)</span></label>
                   <div className="text-xs text-base-content/70">{formData.subjects.join(', ')}</div>
                 </div>
               )}
@@ -591,6 +591,10 @@ export default function EditBookModal({ book, isOpen, onClose, onSave, sections 
                       <DetailRow label="Создана" value={formatTs(details.raw?.created_at)} />
                       <DetailRow label="Обновлена" value={formatTs(details.raw?.updated_at)} />
                       <DetailRow label="Добавлена" value={formatTs(details.raw?.date_added)} />
+                      <DetailRow label="Источник рейтинга" value={details.raw?.rating_origin || '—'} />
+                      {details.raw?.rating_source_key && (
+                        <DetailRow label="Ключ рейтинга" value={details.raw.rating_source_key} mono />
+                      )}
                       {details.raw?.deleted_at && (
                         <DetailRow label="Удалена" value={formatTs(details.raw.deleted_at)} />
                       )}
@@ -653,10 +657,12 @@ export default function EditBookModal({ book, isOpen, onClose, onSave, sections 
                   )}
 
                   {/* INPX ссылки */}
-                  {details.inpx?.length > 0 && (
+                  {(details.inpxRecords?.length > 0 || details.inpx?.length > 0) && (
                     <div>
-                      <h3 className="text-sm font-semibold mb-2 text-base-content/70">INPX</h3>
-                      {details.inpx.map((r: any, i: number) => (
+                      <h3 className="text-sm font-semibold mb-2 text-base-content/70">
+                        INPX ({(details.inpxRecords?.length || details.inpx?.length) ?? 0})
+                      </h3>
+                      {(details.inpxRecords?.length ? details.inpxRecords : details.inpx).map((r: any, i: number) => (
                         <div key={i} className="bg-base-200 rounded-lg p-3 grid grid-cols-2 gap-x-4 gap-y-1 text-sm">
                           <DetailRow label="Lib ID" value={r.lib_id} mono />
                           <DetailRow label="Папка" value={r.folder} mono />
@@ -665,6 +671,67 @@ export default function EditBookModal({ book, isOpen, onClose, onSave, sections 
                           {r.rate != null && <DetailRow label="Рейтинг" value={r.rate} />}
                         </div>
                       ))}
+                    </div>
+                  )}
+
+                  {details.externalRatings?.length > 0 && (
+                    <div>
+                      <h3 className="text-sm font-semibold mb-2 text-base-content/70">
+                        Дополнительные рейтинги ({details.externalRatings.length})
+                      </h3>
+                      {details.externalRatings.map((r: any, i: number) => (
+                        <div key={i} className="bg-base-200 rounded-lg p-3 grid grid-cols-2 gap-x-4 gap-y-1 text-sm">
+                          <DetailRow label="Рейтинг" value={r.rating} />
+                          <DetailRow label="Голосов" value={r.rating_count} />
+                          <DetailRow label="Сумма" value={r.rating_sum} />
+                          <DetailRow label="Файл" value={`${r.folder}/${r.filename}`} mono />
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {details.reviews?.length > 0 && (
+                    <div>
+                      <h3 className="text-sm font-semibold mb-2 text-base-content/70">
+                        Отзывы ({details.reviews.length}{details.reviews.length === 100 ? '+' : ''})
+                      </h3>
+                      <div className="space-y-2">
+                        {details.reviews.slice(0, 10).map((review: any) => (
+                          <div key={review.id} className="bg-base-200 rounded-lg p-3 text-sm">
+                            <div className="mb-1 text-xs text-base-content/50">
+                              {review.reviewer || 'Аноним'}{review.reviewed_at ? ` · ${review.reviewed_at}` : ''}
+                            </div>
+                            <p className="whitespace-pre-wrap break-words">{review.review_text}</p>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {details.compilations?.length > 0 && (
+                    <div>
+                      <h3 className="text-sm font-semibold mb-2 text-base-content/70">
+                        Сборники ({details.compilations.length})
+                      </h3>
+                      {details.compilations.map((item: any) => (
+                        <div key={item.id} className="bg-base-200 rounded-lg p-3 grid grid-cols-2 gap-x-4 gap-y-1 text-sm">
+                          <DetailRow label="Роль" value={item.relationship === 'output' ? 'Сборник' : 'Элемент'} />
+                          <DetailRow label="Файл" value={`${item.folder}/${item.filename}`} mono />
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {(details.authorProfiles?.length > 0 || details.authorAssets?.length > 0) && (
+                    <div>
+                      <h3 className="text-sm font-semibold mb-2 text-base-content/70">Дополнительные данные авторов</h3>
+                      <div className="bg-base-200 rounded-lg p-3 grid grid-cols-2 gap-x-4 gap-y-1 text-sm">
+                        <DetailRow label="Профилей" value={details.authorProfiles?.length || 0} />
+                        <DetailRow label="Изображений" value={details.authorAssets?.length || 0} />
+                        {details.authorProfiles?.[0]?.author_name && (
+                          <DetailRow label="Автор" value={details.authorProfiles[0].author_name} />
+                        )}
+                      </div>
                     </div>
                   )}
 

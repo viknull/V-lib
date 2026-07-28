@@ -26,20 +26,18 @@ export default function Header({ onMenuClick, searchQuery, onSearchChange }: Hea
 
       {/* Поиск */}
       <div className="flex-1 max-w-2xl">
-        <div className="form-control">
-          <div className="input-group relative">
-            <input
-              type="text"
-              placeholder="Поиск книг, авторов..."
-              className="input input-bordered w-full pl-10"
-              value={searchQuery}
-              onChange={(e) => onSearchChange(e.target.value)}
-            />
-            <MdSearch 
-              className="absolute left-3 top-1/2 -translate-y-1/2 text-base-content/50" 
-              size={20} 
-            />
-          </div>
+        <div className="relative">
+          <input
+            type="text"
+            placeholder="Поиск книг, авторов..."
+            className="input w-full pl-10"
+            value={searchQuery}
+            onChange={(e) => onSearchChange(e.target.value)}
+          />
+          <MdSearch
+            className="absolute left-3 top-1/2 -translate-y-1/2 text-base-content/50"
+            size={20}
+          />
         </div>
       </div>
 
@@ -49,7 +47,7 @@ export default function Header({ onMenuClick, searchQuery, onSearchChange }: Hea
           <MdNotifications size={24} />
         </button>
         
-        <div className="avatar placeholder">
+        <div className="avatar avatar-placeholder">
           <div className="bg-primary text-primary-content rounded-full w-10">
             <span className="text-lg font-bold">U</span>
           </div>

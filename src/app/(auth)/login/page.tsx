@@ -41,14 +41,14 @@ export default function LoginPage() {
           </h2>
           
           <form onSubmit={handleSubmit}>
-            <div className="form-control mb-4">
+            <div className="flex flex-col gap-1.5 mb-4">
               <label className="label">
-                <span className="label-text">Username</span>
+                <span className="text-sm">Username</span>
               </label>
               <input
                 type="text"
                 placeholder="Enter username"
-                className="input input-bordered"
+                className="input"
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
                 required
@@ -56,14 +56,14 @@ export default function LoginPage() {
               />
             </div>
 
-            <div className="form-control mb-6">
+            <div className="flex flex-col gap-1.5 mb-6">
               <label className="label">
-                <span className="label-text">Password</span>
+                <span className="text-sm">Password</span>
               </label>
               <input
                 type="password"
                 placeholder="Enter password"
-                className="input input-bordered"
+                className="input"
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 required

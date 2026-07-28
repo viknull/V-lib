@@ -1,11 +1,12 @@
 'use client';
 
-import { useEffect, useState, useCallback, useRef, DragEvent } from 'react';
+import { useEffect, useState, useCallback, useRef, type DragEvent, type FormEvent } from 'react';
 import { useRouter } from 'next/navigation';
-import { Book } from '@/types';
+import type { BookListItem } from '@/services/books/bookListDto';
 import type { Library } from '@/types/library';
 import BookCard from '@/components/BookCard';
 import { useLibraryFiltersStore } from '@/store/libraryFiltersStore';
+import { useLibrariesStore } from '@/store/librariesStore';
 import { MdAddCircle, MdFolder } from 'react-icons/md';
 import TopBar from '@/components/TopBar';
 import BookListControls from '@/components/BookListControls';
@@ -22,13 +23,15 @@ interface Toast {
   type: 'success' | 'error' | 'info';
 }
 let toastCounter = 0;
-const LIMIT = 100;
+const LIMIT = 42;
 
 interface LibraryPageClientProps {
   librarySlug: string;
   library: Library;
-  initialBooks: Book[];
+  initialBooks: BookListItem[];
   initialTotal: number;
+  initialNextCursor?: string;
+  initialPreviousCursor?: string;
   initialPage: number;
   initialSortBy: string;
   initialViewMode: 'grid' | 'list';
@@ -39,13 +42,6 @@ interface LibraryPageClientProps {
     series: string[];
     tags: string[];
   };
-  initialFiltersMeta: {
-    genres: string[];
-    genreGroups: { group: string; genres: string[] }[];
-    authorCount: number;
-    seriesCount: number;
-    tagCount: number;
-  };
 }
 
 export default function LibraryPageClient({
@@ -53,20 +49,25 @@ export default function LibraryPageClient({
   library,
   initialBooks,
   initialTotal,
+  initialNextCursor,
+  initialPreviousCursor,
   initialPage,
   initialSortBy,
   initialViewMode,
   initialSearchQuery,
   initialFilters,
-  initialFiltersMeta,
 }: LibraryPageClientProps) {
   const router = useRouter();
+  const pendingLibrarySlug = useLibrariesStore((state) => state.pendingSlug);
 
   const [dragOver, setDragOver] = useState(false);
   const [toasts, setToasts] = useState<Toast[]>([]);
   const [urlInitDone, setUrlInitDone] = useState(false);
 
   const [page, setPage] = useState(initialPage);
+  const [isPageJumpOpen, setIsPageJumpOpen] = useState(false);
+  const [pageJumpValue, setPageJumpValue] = useState(String(initialPage));
+  const [pageJumpError, setPageJumpError] = useState<string | null>(null);
   const { viewMode, setViewMode } = useLibraryViewMode(initialViewMode);
   const [sortBy, setSortBy] = useState<string>(initialSortBy);
   const [searchQuery, setSearchQuery] = useState(initialSearchQuery);
@@ -82,7 +83,6 @@ export default function LibraryPageClient({
     selectedSeries,
     selectedTags,
     filterVersion,
-    setFiltersMeta,
     hydrateFilters,
   } = useLibraryFiltersStore();
 
@@ -108,6 +108,10 @@ export default function LibraryPageClient({
   } = useLibraryBooksQuery({
     initialBooks,
     initialTotal,
+    initialPage,
+    initialNextCursor,
+    initialPreviousCursor,
+    initialIncludeDescription: initialViewMode === 'list',
     libraryId,
     urlReady: urlInitDone,
     page,
@@ -120,6 +124,7 @@ export default function LibraryPageClient({
     series: selectedSeries,
     tags: selectedTags,
     limit: LIMIT,
+    includeDescription: viewMode === 'list',
     showToast,
   });
   const { uploading, handleUpload } = useLibraryUpload({
@@ -141,13 +146,6 @@ export default function LibraryPageClient({
 
   useEffect(() => {
     hydrateFilters(initialFilters.genres, initialFilters.authors, initialFilters.series, initialFilters.tags);
-    setFiltersMeta(
-      initialFiltersMeta.genres || [],
-      initialFiltersMeta.genreGroups || [],
-      initialFiltersMeta.authorCount || 0,
-      initialFiltersMeta.seriesCount || 0,
-      initialFiltersMeta.tagCount || 0,
-    );
     setUrlInitDone(true);
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -160,12 +158,18 @@ export default function LibraryPageClient({
     fetchLibraryFilters(libraryId, controller.signal)
       .then(data => {
         if (!controller.signal.aborted) {
-          setFiltersMeta(data.genres || [], data.genreGroups || [], data.authorCount || 0, data.seriesCount || 0, data.tagCount || 0);
+          useLibraryFiltersStore.getState().setFiltersMeta(
+            data.genres || [],
+            data.genreGroups || [],
+            data.authorCount || 0,
+            data.seriesCount || 0,
+            data.tagCount || 0,
+            libraryId,
+          );
         }
       })
       .catch(() => {});
     return () => controller.abort();
-  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [libraryId, reloadKey]);
 
   // Сброс страницы при смене фильтров/сортировки (только после первой загрузки)
@@ -238,7 +242,24 @@ export default function LibraryPageClient({
   };
 
   const totalPages = Math.ceil(total / LIMIT);
+  const openPageJump = () => {
+    setPageJumpValue(String(page));
+    setPageJumpError(null);
+    setIsPageJumpOpen(true);
+  };
+  const handlePageJump = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const targetPage = Number(pageJumpValue);
+    if (!Number.isInteger(targetPage) || targetPage < 1 || targetPage > totalPages) {
+      setPageJumpError(`Укажите страницу от 1 до ${totalPages}`);
+      return;
+    }
+    setPage(targetPage);
+    setIsPageJumpOpen(false);
+  };
   const hasFilters = selectedGenres.length > 0 || selectedAuthors.length > 0 || selectedSeries.length > 0 || selectedTags.length > 0;
+  const isLibrarySwitchPending = pendingLibrarySlug != null && pendingLibrarySlug !== librarySlug;
+  const displaySkeleton = showSkeleton || isLibrarySwitchPending;
 
   if (!library) {
     return (
@@ -262,6 +283,7 @@ export default function LibraryPageClient({
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
+      aria-busy={displaySkeleton}
       className={`relative min-h-full transition-colors ${dragOver ? 'ring-4 ring-primary ring-inset bg-primary/5' : ''}`}
     >
       {dragOver && (
@@ -297,6 +319,7 @@ export default function LibraryPageClient({
           { base: 'year',      desc: 'year',      asc: 'year_asc',      label: 'Год выхода' },
           { base: 'title',     desc: 'title_desc', asc: 'title',        label: 'Название' },
           { base: 'author',    desc: 'author_desc', asc: 'author',      label: 'Автор' },
+          { base: 'rating',    desc: 'rating',      asc: 'rating_asc',  label: 'Рейтинг' },
           { base: 'dateAdded', desc: 'dateAdded', asc: 'dateAdded_asc', label: 'Дата добавления' },
         ]}
         viewMode={viewMode}
@@ -331,7 +354,7 @@ export default function LibraryPageClient({
       </p>
 
       {/* Книги */}
-      {showSkeleton ? (
+      {displaySkeleton ? (
         /* Skeleton при первой загрузке и при переключении страниц */
         viewMode === 'grid' ? (
           <div className="grid grid-cols-3 md:grid-cols-5 xl:grid-cols-7 gap-2">
@@ -366,24 +389,26 @@ export default function LibraryPageClient({
             <div>
               {viewMode === 'grid' && (
                 <div className="grid grid-cols-3 md:grid-cols-5 xl:grid-cols-7 gap-2">
-                  {books.map((book) => (
+                  {books.map((book, index) => (
                     <BookCard key={book.id} book={book} viewMode="grid"
                       href={`/lib/${librarySlug}/book/${book.id}`}
                       onClick={handleBookClick}
                       onDelete={handleDelete}
                       bookmarkStatus={book.readingListStatus ?? null}
+                      coverLoadingStrategy={index === 0 ? 'priority' : index < 7 ? 'eager' : 'queued'}
                     />
                   ))}
                 </div>
               )}
               {viewMode === 'list' && (
                 <div className="space-y-2">
-                  {books.map((book) => (
+                  {books.map((book, index) => (
                     <BookCard key={book.id} book={book} viewMode="list"
                       href={`/lib/${librarySlug}/book/${book.id}`}
                       onClick={handleBookClick}
                       onDelete={handleDelete}
                       bookmarkStatus={book.readingListStatus ?? null}
+                      coverLoadingStrategy={index === 0 ? 'priority' : index < 4 ? 'eager' : 'queued'}
                     />
                   ))}
                 </div>
@@ -408,9 +433,23 @@ export default function LibraryPageClient({
                   }
                   return pages.map((p, idx) =>
                     p === '...' ? (
-                      <button key={`dots-${idx}`} className="join-item btn btn-sm btn-disabled">…</button>
+                      <button
+                        key={`dots-${idx}`}
+                        type="button"
+                        className="join-item btn btn-sm"
+                        aria-label="Перейти к указанной странице"
+                        title="Перейти к странице"
+                        onClick={openPageJump}
+                      >
+                        …
+                      </button>
                     ) : (
-                      <button key={p} className={`join-item btn btn-sm ${p === page ? 'btn-active' : ''}`} onClick={() => setPage(p)}>
+                      <button
+                        key={p}
+                        className={`join-item btn btn-sm ${p === page ? 'btn-primary font-semibold' : ''}`}
+                        aria-current={p === page ? 'page' : undefined}
+                        onClick={() => setPage(p)}
+                      >
                         {p}
                       </button>
                     )
@@ -422,6 +461,44 @@ export default function LibraryPageClient({
             </div>
           )}
         </>
+      )}
+
+      {isPageJumpOpen && (
+        <div className="modal modal-open z-[70]" role="dialog" aria-modal="true" aria-labelledby="page-jump-title">
+          <button
+            type="button"
+            className="modal-backdrop cursor-default"
+            aria-label="Закрыть"
+            onClick={() => setIsPageJumpOpen(false)}
+          />
+          <form className="modal-box max-w-sm" onSubmit={handlePageJump}>
+            <h2 id="page-jump-title" className="text-lg font-bold">Перейти к странице</h2>
+            <p className="mt-2 text-sm text-base-content/60">Введите номер от 1 до {totalPages}.</p>
+            <label className="mt-4 flex flex-col gap-1.5">
+              <span className="text-sm font-medium">Номер страницы</span>
+              <input
+                autoFocus
+                type="number"
+                inputMode="numeric"
+                min={1}
+                max={totalPages}
+                step={1}
+                required
+                className="input w-full"
+                value={pageJumpValue}
+                onChange={(event) => {
+                  setPageJumpValue(event.target.value);
+                  setPageJumpError(null);
+                }}
+              />
+            </label>
+            {pageJumpError && <p className="mt-2 text-sm text-error" role="alert">{pageJumpError}</p>}
+            <div className="modal-action">
+              <button type="button" className="btn btn-ghost" onClick={() => setIsPageJumpOpen(false)}>Отмена</button>
+              <button type="submit" className="btn btn-primary">Перейти</button>
+            </div>
+          </form>
+        </div>
       )}
     </div>
   );

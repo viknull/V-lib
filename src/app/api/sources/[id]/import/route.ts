@@ -5,6 +5,16 @@ import { importService } from '@/services/importService';
 
 type Params = { id: string };
 
+function normalizeList(value: unknown, transform: (item: string) => string): string[] | undefined {
+  if (value == null) return undefined;
+  if (!Array.isArray(value)) throw new ApiError('Filter must be an array of strings', 400);
+  const result = [...new Set(value.map((item) => {
+    if (typeof item !== 'string') throw new ApiError('Filter must contain only strings', 400);
+    return transform(item.trim());
+  }).filter(Boolean))];
+  return result.length > 0 ? result : undefined;
+}
+
 /**
  * POST /api/sources/:id/import
  * Start import from this source.
@@ -16,32 +26,38 @@ export const POST = withAdmin<Params>(async (req, context) => {
   const source = sourceService.findById(sourceId);
   if (!source) throw new ApiError('Source not found', 404);
 
-  // Check if already importing
-  if (source.status === 'syncing') {
-    const jobs = sourceService.getJobsBySource(sourceId, 1);
-    const running = jobs.find(j => j.status === 'running');
-    if (running) {
-      return NextResponse.json(
-        { error: 'Import already running', job: running },
-        { status: 409 },
-      );
-    }
-  }
-
   let body: any = {};
   try { body = await req.json(); } catch { /* no body is fine */ }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    throw new ApiError('Request body must be an object', 400);
+  }
 
-  // Start import in background (don't await)
-  const job = sourceService.createJob(sourceId);
-  importService.runImport(sourceId, {
-    jobId: job.id,
+  const rawLimit = body.limit;
+  const limit = rawLimit == null || rawLimit === ''
+    ? undefined
+    : Number(rawLimit);
+  if (limit !== undefined && (!Number.isSafeInteger(limit) || limit <= 0 || limit > 10_000_000)) {
+    throw new ApiError('limit must be a positive integer no greater than 10000000', 400);
+  }
+  if (body.force != null && typeof body.force !== 'boolean') {
+    throw new ApiError('force must be a boolean', 400);
+  }
+
+  const started = importService.startImport(sourceId, {
     incremental: !body.force,
-    limit: body.limit,
-    languages: body.languages,
-    formats: body.formats,
-  }).catch(() => { /* errors are captured in job */ });
+    limit,
+    languages: normalizeList(body.languages, (item) => item.toLowerCase()),
+    formats: normalizeList(body.formats, (item) => item.toUpperCase()),
+  });
 
-  return NextResponse.json({ job }, { status: 202 });
+  if (started.conflict) {
+    return NextResponse.json(
+      { error: 'Another catalog write job is already running', job: started.job },
+      { status: 409 },
+    );
+  }
+
+  return NextResponse.json({ job: started.job }, { status: 202 });
 }, { logLabel: 'Source import API error' });
 
 /**

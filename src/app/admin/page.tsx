@@ -12,8 +12,10 @@ import {
   MdEdit, MdClose, MdSave, MdWarning,
   MdRefresh, MdStorage,
   MdPlayArrow, MdInfo, MdCloudDownload, MdStop,
+  MdTune,
 } from 'react-icons/md';
 import { useLibrariesStore } from '@/store/librariesStore';
+import { DuplicateReviewsTab } from '@/components/admin/DuplicateReviewsTab';
 import {
   createAdminCategory,
   createAdminLibrary,
@@ -33,6 +35,7 @@ import {
   updateAdminLibrary,
   updateAdminSource,
 } from './adminApi';
+import type { SourceImportOptions } from './adminApi';
 
 // ─── Утилиты ────────────────────────────────────────────────────────────────
 
@@ -84,6 +87,11 @@ const SOURCE_TYPE_ICONS: Record<SourceType, string> = {
   catalog_db: '💾',
   upload: '⬆️',
 };
+
+const IMPORT_FORMATS = [
+  'EPUB', 'FB2', 'FBZ', 'PDF', 'DJVU', 'MOBI', 'AZW', 'AZW3',
+  'CBZ', 'TXT', 'MD', 'DOC', 'DOCX', 'RTF', 'HTML',
+];
 
 // ─── Компонент дерева категорий ─────────────────────────────────────────────
 
@@ -177,16 +185,16 @@ function SourceConfigForm({
     case 'filesystem':
       return (
         <>
-          <div className="form-control">
-            <label className="label py-1"><span className="label-text text-sm">Корневая папка *</span></label>
-            <input type="text" className="input input-bordered input-sm font-mono"
+          <div className="flex flex-col gap-1.5">
+            <label className="label py-1"><span className="text-sm">Корневая папка *</span></label>
+            <input type="text" className="input input-sm font-mono"
               placeholder="/data/books/technical"
               value={config.root_path || ''}
               onChange={(e) => set('root_path', e.target.value)}/>
           </div>
-          <div className="form-control">
-            <label className="label py-1"><span className="label-text text-sm">Папка обложек</span></label>
-            <input type="text" className="input input-bordered input-sm font-mono"
+          <div className="flex flex-col gap-1.5">
+            <label className="label py-1"><span className="text-sm">Папка обложек</span></label>
+            <input type="text" className="input input-sm font-mono"
               placeholder="/data/covers"
               value={config.covers_path || ''}
               onChange={(e) => set('covers_path', e.target.value)}/>
@@ -195,7 +203,7 @@ function SourceConfigForm({
             <input type="checkbox" className="checkbox checkbox-sm"
               checked={config.recursive !== false}
               onChange={(e) => set('recursive', e.target.checked)}/>
-            <span className="label-text text-sm">Рекурсивный обход</span>
+            <span className="text-sm">Рекурсивный обход</span>
           </label>
         </>
       );
@@ -203,20 +211,55 @@ function SourceConfigForm({
     case 'inpx':
       return (
         <>
-          <div className="form-control">
-            <label className="label py-1"><span className="label-text text-sm">Путь к .inpx файлу *</span></label>
-            <input type="text" className="input input-bordered input-sm font-mono"
+          <div className="flex flex-col gap-1.5">
+            <label className="label py-1"><span className="text-sm">Путь к .inpx файлу *</span></label>
+            <input type="text" className="input input-sm font-mono"
               placeholder="/data/catalogs/flibusta.inpx"
               value={config.inpx_file || ''}
               onChange={(e) => set('inpx_file', e.target.value)}/>
           </div>
-          <div className="form-control">
-            <label className="label py-1"><span className="label-text text-sm">Путь к архивам книг *</span></label>
-            <input type="text" className="input input-bordered input-sm font-mono"
+          <div className="flex flex-col gap-1.5">
+            <label className="label py-1"><span className="text-sm">Путь к архивам книг *</span></label>
+            <input type="text" className="input input-sm font-mono"
               placeholder="/data/archives/flibusta"
               value={config.archives_path || ''}
               onChange={(e) => set('archives_path', e.target.value)}/>
           </div>
+          <details className="rounded-lg border border-base-300 p-3">
+            <summary className="cursor-pointer text-sm font-medium">Дополнительные данные INPX</summary>
+            <p className="mt-2 text-xs text-base-content/60">
+              Пустые пути определяются автоматически рядом с INPX, архивами книг или в папке etc.
+            </p>
+            <div className="mt-3 grid gap-3">
+              {[
+                ['annotations_path', 'Аннотации', '/data/flib/etc/annotations.7z'],
+                ['reviews_path', 'Отзывы и рейтинги', '/data/flib/etc/reviews'],
+                ['compilations_path', 'Сборники', '/data/flib/etc/compilations.7z'],
+                ['authors_path', 'Авторы', '/data/flib/etc/authors'],
+                ['author_pictures_path', 'Изображения авторов', '/data/flib/etc/authors/pictures'],
+              ].map(([key, label, placeholder]) => (
+                <div className="flex flex-col gap-1.5" key={key}>
+                  <label className="label py-1"><span className="text-sm">{label}</span></label>
+                  <input type="text" className="input input-sm font-mono"
+                    placeholder={placeholder}
+                    value={config[key] || ''}
+                    onChange={(e) => set(key, e.target.value)}/>
+                </div>
+              ))}
+              <label className="label cursor-pointer justify-start gap-2">
+                <input type="checkbox" className="checkbox checkbox-sm"
+                  checked={config.import_reviews !== false}
+                  onChange={(e) => set('import_reviews', e.target.checked)}/>
+                <span className="text-sm">Импортировать полные тексты отзывов</span>
+              </label>
+              <label className="label cursor-pointer justify-start gap-2">
+                <input type="checkbox" className="checkbox checkbox-sm"
+                  checked={config.import_author_pictures !== false}
+                  onChange={(e) => set('import_author_pictures', e.target.checked)}/>
+                <span className="text-sm">Индексировать изображения авторов без копирования</span>
+              </label>
+            </div>
+          </details>
         </>
       );
 
@@ -225,46 +268,46 @@ function SourceConfigForm({
       return (
         <>
           <div className="grid grid-cols-2 gap-3">
-            <div className="form-control">
-              <label className="label py-1"><span className="label-text text-sm">Хост *</span></label>
-              <input type="text" className="input input-bordered input-sm font-mono"
+            <div className="flex flex-col gap-1.5">
+              <label className="label py-1"><span className="text-sm">Хост *</span></label>
+              <input type="text" className="input input-sm font-mono"
                 placeholder="localhost"
                 value={config.host || ''}
                 onChange={(e) => set('host', e.target.value)}/>
             </div>
-            <div className="form-control">
-              <label className="label py-1"><span className="label-text text-sm">Порт</span></label>
-              <input type="number" className="input input-bordered input-sm w-full"
+            <div className="flex flex-col gap-1.5">
+              <label className="label py-1"><span className="text-sm">Порт</span></label>
+              <input type="number" className="input input-sm w-full"
                 placeholder="3306"
                 value={config.port || 3306}
                 onChange={(e) => set('port', Number(e.target.value))}/>
             </div>
           </div>
-          <div className="form-control">
-            <label className="label py-1"><span className="label-text text-sm">База данных *</span></label>
-            <input type="text" className="input input-bordered input-sm font-mono"
+          <div className="flex flex-col gap-1.5">
+            <label className="label py-1"><span className="text-sm">База данных *</span></label>
+            <input type="text" className="input input-sm font-mono"
               placeholder={type === 'flib' ? 'flibusta' : 'libgen'}
               value={config.database || ''}
               onChange={(e) => set('database', e.target.value)}/>
           </div>
           <div className="grid grid-cols-2 gap-3">
-            <div className="form-control">
-              <label className="label py-1"><span className="label-text text-sm">Пользователь *</span></label>
-              <input type="text" className="input input-bordered input-sm"
+            <div className="flex flex-col gap-1.5">
+              <label className="label py-1"><span className="text-sm">Пользователь *</span></label>
+              <input type="text" className="input input-sm"
                 placeholder="root"
                 value={config.user || ''}
                 onChange={(e) => set('user', e.target.value)}/>
             </div>
-            <div className="form-control">
-              <label className="label py-1"><span className="label-text text-sm">Пароль</span></label>
-              <input type="password" className="input input-bordered input-sm"
+            <div className="flex flex-col gap-1.5">
+              <label className="label py-1"><span className="text-sm">Пароль</span></label>
+              <input type="password" className="input input-sm"
                 value={config.password || ''}
                 onChange={(e) => set('password', e.target.value)}/>
             </div>
           </div>
-          <div className="form-control">
-            <label className="label py-1"><span className="label-text text-sm">Путь к файлам книг *</span></label>
-            <input type="text" className="input input-bordered input-sm font-mono"
+          <div className="flex flex-col gap-1.5">
+            <label className="label py-1"><span className="text-sm">Путь к файлам книг *</span></label>
+            <input type="text" className="input input-sm font-mono"
               placeholder="/data/books"
               value={config.books_path || ''}
               onChange={(e) => set('books_path', e.target.value)}/>
@@ -275,23 +318,23 @@ function SourceConfigForm({
     case 'catalog_db':
       return (
         <>
-          <div className="form-control">
-            <label className="label py-1"><span className="label-text text-sm">Путь к catalog.db *</span></label>
-            <input type="text" className="input input-bordered input-sm font-mono"
+          <div className="flex flex-col gap-1.5">
+            <label className="label py-1"><span className="text-sm">Путь к catalog.db *</span></label>
+            <input type="text" className="input input-sm font-mono"
               placeholder="/data/catalog.db"
               value={config.db_path || ''}
               onChange={(e) => set('db_path', e.target.value)}/>
           </div>
-          <div className="form-control">
-            <label className="label py-1"><span className="label-text text-sm">Путь к файлам книг *</span></label>
-            <input type="text" className="input input-bordered input-sm font-mono"
+          <div className="flex flex-col gap-1.5">
+            <label className="label py-1"><span className="text-sm">Путь к файлам книг *</span></label>
+            <input type="text" className="input input-sm font-mono"
               placeholder="/data/books"
               value={config.books_path || ''}
               onChange={(e) => set('books_path', e.target.value)}/>
           </div>
-          <div className="form-control">
-            <label className="label py-1"><span className="label-text text-sm">Путь к обложкам</span></label>
-            <input type="text" className="input input-bordered input-sm font-mono"
+          <div className="flex flex-col gap-1.5">
+            <label className="label py-1"><span className="text-sm">Путь к обложкам</span></label>
+            <input type="text" className="input input-sm font-mono"
               placeholder="/data/covers"
               value={config.covers_path || ''}
               onChange={(e) => set('covers_path', e.target.value)}/>
@@ -299,6 +342,156 @@ function SourceConfigForm({
         </>
       );
   }
+}
+
+// ─── Параметры запуска импорта ──────────────────────────────────────────────
+
+function parseFilterList(value: string): string[] | undefined {
+  const items = [...new Set(value
+    .split(/[\s,;]+/)
+    .map((item) => item.trim().toLowerCase())
+    .filter(Boolean))];
+  return items.length > 0 ? items : undefined;
+}
+
+function ImportOptionsDialog({
+  source,
+  importing,
+  onClose,
+  onStart,
+}: {
+  source: Source;
+  importing: boolean;
+  onClose: () => void;
+  onStart: (source: Source, options: SourceImportOptions) => void;
+}) {
+  const [force, setForce] = useState(false);
+  const [filtersEnabled, setFiltersEnabled] = useState(false);
+  const [languages, setLanguages] = useState('');
+  const [formats, setFormats] = useState<string[]>([]);
+  const [limit, setLimit] = useState('');
+
+  const toggleFormat = (format: string) => {
+    setFormats((current) => current.includes(format)
+      ? current.filter((item) => item !== format)
+      : [...current, format]);
+  };
+
+  const submit = (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const numericLimit = Number(limit);
+    onStart(source, {
+      force,
+      ...(filtersEnabled ? {
+        languages: parseFilterList(languages),
+        formats: formats.length > 0 ? formats : undefined,
+        limit: Number.isSafeInteger(numericLimit) && numericLimit > 0 ? numericLimit : undefined,
+      } : {}),
+    });
+    onClose();
+  };
+
+  return (
+    <div className="modal modal-open" role="dialog" aria-modal="true" aria-labelledby="import-options-title">
+      <div className="modal-box max-w-2xl">
+        <form onSubmit={submit} className="space-y-5">
+          <div className="flex items-start justify-between gap-4">
+            <div>
+              <h3 id="import-options-title" className="font-bold text-lg">Настройка импорта</h3>
+              <p className="text-sm text-base-content/60 mt-1">
+                {SOURCE_TYPE_ICONS[source.type]} {source.name} · {SOURCE_TYPE_LABELS[source.type]}
+              </p>
+            </div>
+            <button type="button" className="btn btn-ghost btn-sm btn-square" onClick={onClose} aria-label="Закрыть">
+              <MdClose size={18}/>
+            </button>
+          </div>
+
+          <label className="label cursor-pointer justify-start gap-3 rounded-lg bg-base-200 px-3 py-2">
+            <input
+              type="checkbox"
+              className="checkbox checkbox-sm"
+              checked={force}
+              onChange={(event) => setForce(event.target.checked)}
+            />
+            <span>
+              <span className="block text-sm font-medium">Полная обработка</span>
+              <span className="block text-xs text-base-content/60">Не использовать инкрементальную точку источника.</span>
+            </span>
+          </label>
+
+          <label className="label cursor-pointer justify-start gap-3 rounded-lg border border-base-300 px-3 py-2">
+            <input
+              type="checkbox"
+              className="checkbox checkbox-sm checkbox-primary"
+              checked={filtersEnabled}
+              onChange={(event) => setFiltersEnabled(event.target.checked)}
+            />
+            <span>
+              <span className="block text-sm font-medium">Включить фильтры импорта</span>
+              <span className="block text-xs text-base-content/60">Одинаковые параметры доступны для всех источников.</span>
+            </span>
+          </label>
+
+          {filtersEnabled && (
+            <fieldset className="space-y-4 rounded-lg border border-primary/30 bg-primary/5 p-4">
+              <legend className="px-1 text-sm font-medium">Фильтры</legend>
+              <div className="grid gap-4 sm:grid-cols-2">
+                <label className="form-control">
+                  <span className="label-text text-sm">Языки</span>
+                  <input
+                    className="input input-sm input-bordered mt-1"
+                    value={languages}
+                    onChange={(event) => setLanguages(event.target.value)}
+                    placeholder="ru, en, de"
+                  />
+                  <span className="label-text-alt mt-1">Коды через запятую; пустое поле — все языки.</span>
+                </label>
+                <label className="form-control">
+                  <span className="label-text text-sm">Максимум книг</span>
+                  <input
+                    type="number"
+                    min="1"
+                    step="1"
+                    className="input input-sm input-bordered mt-1"
+                    value={limit}
+                    onChange={(event) => setLimit(event.target.value)}
+                    placeholder="Без ограничения"
+                  />
+                  <span className="label-text-alt mt-1">Пустое поле — без ограничения.</span>
+                </label>
+              </div>
+              <div>
+                <span className="label-text text-sm">Форматы</span>
+                <div className="mt-2 flex flex-wrap gap-2">
+                  {IMPORT_FORMATS.map((format) => (
+                    <label key={format} className="label cursor-pointer gap-1.5 rounded-md border border-base-300 bg-base-100 px-2 py-1">
+                      <input
+                        type="checkbox"
+                        className="checkbox checkbox-xs"
+                        checked={formats.includes(format)}
+                        onChange={() => toggleFormat(format)}
+                      />
+                      <span className="font-mono text-xs">{format}</span>
+                    </label>
+                  ))}
+                </div>
+                <p className="mt-2 text-xs text-base-content/60">Не выбран ни один формат — импортируются все форматы, поддерживаемые источником.</p>
+              </div>
+            </fieldset>
+          )}
+
+          <div className="modal-action mt-2">
+            <button type="button" className="btn btn-ghost" onClick={onClose}>Отмена</button>
+            <button type="submit" className="btn btn-primary gap-1" disabled={importing}>
+              {importing ? <span className="loading loading-spinner loading-xs"/> : <MdPlayArrow size={17}/>} Запустить импорт
+            </button>
+          </div>
+        </form>
+      </div>
+      <button type="button" className="modal-backdrop" onClick={onClose} aria-label="Закрыть"/>
+    </div>
+  );
 }
 
 // ─── Import job progress component ──────────────────────────────────────────
@@ -341,12 +534,16 @@ function ImportSpeed({ job }: { job: ImportJob }) {
     return () => clearInterval(id);
   }, [job.status, job.startedAt, job.processedItems, job.totalItems]);
 
-  if (info.speed === 0) return null;
+  if (info.speed === 0) {
+    return job.totalItems > 0
+      ? <span className="text-base-content/50">ETA: расчёт…</span>
+      : null;
+  }
 
   return (
     <span className="text-base-content/50">
       {info.speed.toLocaleString()} кн/с
-      {info.eta && <span className="ml-1">~ {info.eta}</span>}
+      {info.eta && <span className="ml-1">ETA ~ {info.eta}</span>}
     </span>
   );
 }
@@ -367,6 +564,8 @@ function ImportJobProgress({ job, onStop }: { job: ImportJob; onStop?: () => voi
   const isCompleted = job.status === 'completed';
   const isFailed = job.status === 'failed';
   const isCancelled = job.status === 'cancelled';
+  const removed = Math.max(0, job.removed || 0);
+  const netAdded = Math.max(0, job.added - removed);
 
   return (
     <div className="bg-base-200 rounded-lg p-3 space-y-2">
@@ -405,13 +604,13 @@ function ImportJobProgress({ job, onStop }: { job: ImportJob; onStop?: () => voi
       {/* Running stats */}
       {isRunning && (
         <div className="flex items-center gap-3 text-xs flex-wrap">
-          <span className="font-mono">{job.processedItems.toLocaleString()}</span>
+          <span className="font-mono">Проверено: {job.processedItems.toLocaleString()}</span>
           {job.totalItems > 0 && (
             <span className="text-base-content/50">
-              / {job.totalItems.toLocaleString()} ({Math.round(job.processedItems / job.totalItems * 100)}%)
+              из {job.totalItems.toLocaleString()} ({Math.min(100, Math.round(job.processedItems / job.totalItems * 100))}%)
             </span>
           )}
-          {job.added > 0 && <span className="text-success">+{job.added.toLocaleString()} новых</span>}
+          {job.added > 0 && <span className="text-success">+{job.added.toLocaleString()} создано</span>}
           {job.duplicates > 0 && <span className="text-warning">{job.duplicates.toLocaleString()} дубл.</span>}
           {job.errors > 0 && <span className="text-error">{job.errors} ош.</span>}
           <span className="ml-auto"><ImportSpeed job={job}/></span>
@@ -422,7 +621,7 @@ function ImportJobProgress({ job, onStop }: { job: ImportJob; onStop?: () => voi
       {job.totalItems > 0 && isRunning && (
         <progress
           className="progress progress-primary w-full"
-          value={job.processedItems}
+          value={Math.min(job.processedItems, job.totalItems)}
           max={job.totalItems}
         />
       )}
@@ -431,8 +630,8 @@ function ImportJobProgress({ job, onStop }: { job: ImportJob; onStop?: () => voi
       {(isCompleted || isFailed || isCancelled) && (
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-sm pt-1">
           <div className="text-center">
-            <div className="font-semibold text-success">{job.added.toLocaleString()}</div>
-            <div className="text-xs text-base-content/50">добавлено</div>
+            <div className="font-semibold text-success">{netAdded.toLocaleString()}</div>
+            <div className="text-xs text-base-content/50">добавлено итог</div>
           </div>
           <div className="text-center">
             <div className="font-semibold text-info">{job.updated.toLocaleString()}</div>
@@ -446,6 +645,12 @@ function ImportJobProgress({ job, onStop }: { job: ImportJob; onStop?: () => voi
             <div className={`font-semibold ${job.errors > 0 ? 'text-error' : 'text-base-content/40'}`}>{job.errors.toLocaleString()}</div>
             <div className="text-xs text-base-content/50">ошибок</div>
           </div>
+        </div>
+      )}
+
+      {removed > 0 && (isCompleted || isFailed || isCancelled) && (
+        <div className="text-xs text-warning">
+          Создано {job.added.toLocaleString()}; очистка удалила {removed.toLocaleString()} карточек без доступного файла.
         </div>
       )}
 
@@ -482,6 +687,7 @@ function SourcesTab() {
 
   // Import
   const [importingId, setImportingId] = useState<number | null>(null);
+  const [importOptionsSource, setImportOptionsSource] = useState<Source | null>(null);
   const [activeJobs, setActiveJobs] = useState<Record<number, ImportJob>>({});
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
@@ -589,10 +795,10 @@ function SourcesTab() {
     } catch { /* best effort */ }
   };
 
-  const handleStartImport = async (source: Source, force = false) => {
+  const handleStartImport = async (source: Source, options: SourceImportOptions = {}) => {
     setImportingId(source.id);
     try {
-      const result = await startSourceImport(source.id, force);
+      const result = await startSourceImport(source.id, options);
       if (result.conflict) {
         setActiveJobs(prev => ({ ...prev, [source.id]: result.job }));
         startPolling(source.id);
@@ -678,10 +884,10 @@ function SourcesTab() {
           <div className="card-body">
             <h3 className="font-semibold text-base mb-3">Новый источник</h3>
             <div className="space-y-3">
-              <div className="form-control">
-                <label className="label py-1"><span className="label-text text-sm">Тип источника *</span></label>
+              <div className="flex flex-col gap-1.5">
+                <label className="label py-1"><span className="text-sm">Тип источника *</span></label>
                 <select
-                  className="select select-bordered select-sm"
+                  className="select select-sm"
                   value={formType}
                   onChange={(e) => { setFormType(e.target.value as SourceType); setFormConfig({}); }}
                 >
@@ -690,9 +896,9 @@ function SourcesTab() {
                   ))}
                 </select>
               </div>
-              <div className="form-control">
-                <label className="label py-1"><span className="label-text text-sm">Название *</span></label>
-                <input type="text" className="input input-bordered input-sm"
+              <div className="flex flex-col gap-1.5">
+                <label className="label py-1"><span className="text-sm">Название *</span></label>
+                <input type="text" className="input input-sm"
                   placeholder="Флибуста 2024"
                   value={formName}
                   onChange={(e) => setFormName(e.target.value)}/>
@@ -753,9 +959,9 @@ function SourcesTab() {
                 /* Edit form */
                 <div className="space-y-3">
                   <h3 className="font-semibold text-base">Редактировать источник</h3>
-                  <div className="form-control">
-                    <label className="label py-1"><span className="label-text text-sm">Название *</span></label>
-                    <input type="text" className="input input-bordered input-sm"
+                  <div className="flex flex-col gap-1.5">
+                    <label className="label py-1"><span className="text-sm">Название *</span></label>
+                    <input type="text" className="input input-sm"
                       value={formName}
                       onChange={(e) => setFormName(e.target.value)}/>
                   </div>
@@ -839,12 +1045,14 @@ function SourcesTab() {
                         className="btn btn-primary btn-sm gap-1"
                         disabled={isImporting || isDeleting}
                         onClick={() => handleStartImport(source)}
-                        title="Импортировать"
+                        title={source.type === 'inpx'
+                          ? 'Добавить только новые и изменённые данные INPX'
+                          : 'Импортировать'}
                       >
                         {isImporting
                           ? <span className="loading loading-spinner loading-xs"/>
                           : <MdPlayArrow size={16}/>}
-                        Импорт
+                        {source.type === 'inpx' ? 'Обновить' : 'Импорт'}
                       </button>
                       <div className="dropdown dropdown-end">
                         <label tabIndex={0} className="btn btn-ghost btn-sm btn-square">
@@ -852,8 +1060,15 @@ function SourcesTab() {
                         </label>
                         <ul tabIndex={0} className="dropdown-content z-[1] menu p-1 shadow-lg bg-base-100 rounded-box w-52">
                           <li>
-                            <button onClick={() => handleStartImport(source, true)} disabled={isImporting}>
-                              <MdRefresh size={16}/> Полный импорт
+                            <button onClick={() => handleStartImport(source, { force: true })} disabled={isImporting}>
+                              <MdRefresh size={16}/>
+                              {source.type === 'inpx' ? 'Полная обработка INPX' : 'Полный импорт'}
+                            </button>
+                          </li>
+                          <li>
+                            <button onClick={() => setImportOptionsSource(source)} disabled={isImporting}>
+                              <MdTune size={16}/>
+                              Настроить фильтры…
                             </button>
                           </li>
                           <li>
@@ -935,6 +1150,15 @@ function SourcesTab() {
           </div>
         </div>
       )}
+
+      {importOptionsSource && (
+        <ImportOptionsDialog
+          source={importOptionsSource}
+          importing={importingId === importOptionsSource.id}
+          onClose={() => setImportOptionsSource(null)}
+          onStart={handleStartImport}
+        />
+      )}
     </div>
   );
 }
@@ -996,7 +1220,9 @@ function SourceDetailPanel({ source }: { source: Source }) {
                 </span>
                 {job.status === 'completed' && (
                   <span>
-                    +{job.added} / ≈{job.duplicates} / err:{job.errors}
+                    +{Math.max(0, job.added - Math.max(0, job.removed || 0))}
+                    {job.removed > 0 && ` (создано ${job.added}, очистка −${job.removed})`}
+                    {' / '}≈{job.duplicates} / err:{job.errors}
                     {job.startedAt && job.completedAt && (
                       <span className="text-base-content/40 ml-1">
                         ({formatDuration(job.startedAt, job.completedAt)})
@@ -1132,6 +1358,7 @@ function ExportsTab({ libraries }: { libraries: Library[] }) {
   const [error, setError] = useState('');
   const [outputDir, setOutputDir] = useState('data/export/inpx');
   const [libraryId, setLibraryId] = useState<number | ''>('');
+  const [snapshotMode, setSnapshotMode] = useState<'watermark' | 'database'>('watermark');
   const [batchSize, setBatchSize] = useState(1000);
   const [sourceLib, setSourceLib] = useState('book-lib');
   const [includeFiles, setIncludeFiles] = useState(true);
@@ -1184,6 +1411,7 @@ function ExportsTab({ libraries }: { libraries: Library[] }) {
       const job = await startInpxExportJob({
         outputDir: outputDir.trim(),
         libraryId: libraryId || undefined,
+        snapshotMode,
         batchSize,
         sourceLib: sourceLib.trim(),
         includeFiles,
@@ -1232,11 +1460,11 @@ function ExportsTab({ libraries }: { libraries: Library[] }) {
 
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
             <div className="space-y-3">
-              <div className="form-control">
-                <label className="label py-1"><span className="label-text text-sm">Папка результата *</span></label>
+              <div className="flex flex-col gap-1.5">
+                <label className="label py-1"><span className="text-sm">Папка результата *</span></label>
                 <input
                   type="text"
-                  className="input input-bordered input-sm font-mono"
+                  className="input input-sm font-mono"
                   value={outputDir}
                   onChange={(e) => setOutputDir(e.target.value)}
                   placeholder="data/export/inpx"
@@ -1244,10 +1472,10 @@ function ExportsTab({ libraries }: { libraries: Library[] }) {
               </div>
 
               <div className="grid grid-cols-2 gap-3">
-                <div className="form-control">
-                  <label className="label py-1"><span className="label-text text-sm">Библиотека</span></label>
+                <div className="flex flex-col gap-1.5">
+                  <label className="label py-1"><span className="text-sm">Библиотека</span></label>
                   <select
-                    className="select select-bordered select-sm"
+                    className="select select-sm"
                     value={libraryId}
                     onChange={(e) => setLibraryId(e.target.value ? Number(e.target.value) : '')}
                   >
@@ -1259,11 +1487,11 @@ function ExportsTab({ libraries }: { libraries: Library[] }) {
                     ))}
                   </select>
                 </div>
-                <div className="form-control">
-                  <label className="label py-1"><span className="label-text text-sm">Batch size</span></label>
+                <div className="flex flex-col gap-1.5">
+                  <label className="label py-1"><span className="text-sm">Batch size</span></label>
                   <input
                     type="number"
-                    className="input input-bordered input-sm"
+                    className="input input-sm"
                     min={1}
                     value={batchSize}
                     onChange={(e) => setBatchSize(Math.max(1, Number(e.target.value) || 1))}
@@ -1271,11 +1499,11 @@ function ExportsTab({ libraries }: { libraries: Library[] }) {
                 </div>
               </div>
 
-              <div className="form-control">
-                <label className="label py-1"><span className="label-text text-sm">sourceLib</span></label>
+              <div className="flex flex-col gap-1.5">
+                <label className="label py-1"><span className="text-sm">sourceLib</span></label>
                 <input
                   type="text"
-                  className="input input-bordered input-sm font-mono"
+                  className="input input-sm font-mono"
                   value={sourceLib}
                   onChange={(e) => setSourceLib(e.target.value)}
                   placeholder="book-lib"
@@ -1285,16 +1513,31 @@ function ExportsTab({ libraries }: { libraries: Library[] }) {
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                 <label className="label cursor-pointer justify-start gap-2">
                   <input type="checkbox" className="checkbox checkbox-sm" checked={includeFiles} onChange={(e) => setIncludeFiles(e.target.checked)}/>
-                  <span className="label-text text-sm">Файлы</span>
+                  <span className="text-sm">Файлы</span>
                 </label>
                 <label className="label cursor-pointer justify-start gap-2">
                   <input type="checkbox" className="checkbox checkbox-sm" checked={includeCovers} onChange={(e) => setIncludeCovers(e.target.checked)}/>
-                  <span className="label-text text-sm">Обложки</span>
+                  <span className="text-sm">Обложки</span>
                 </label>
                 <label className="label cursor-pointer justify-start gap-2">
                   <input type="checkbox" className="checkbox checkbox-sm" checked={includeAnnotations} onChange={(e) => setIncludeAnnotations(e.target.checked)}/>
-                  <span className="label-text text-sm">Аннотации</span>
+                  <span className="text-sm">Аннотации</span>
                 </label>
+              </div>
+
+              <div className="flex flex-col gap-1.5">
+                <label className="label cursor-pointer justify-start gap-2 py-1">
+                  <input
+                    type="checkbox"
+                    className="checkbox checkbox-sm"
+                    checked={snapshotMode === 'database'}
+                    onChange={(e) => setSnapshotMode(e.target.checked ? 'database' : 'watermark')}
+                  />
+                  <span className="text-sm">Точный snapshot метаданных</span>
+                </label>
+                <p className="text-xs text-base-content/55 ml-7">
+                  Создаёт временную копию БД размером примерно с каталог; выключено — быстрый ID-водораздел.
+                </p>
               </div>
 
               {error && <p className="text-error text-sm">{error}</p>}
@@ -1357,7 +1600,7 @@ function ExportsTab({ libraries }: { libraries: Library[] }) {
                           <div className="text-xs text-base-content/60 mt-1 space-y-0.5">
                             <div>Папка: <code>{payload.outputDir}</code></div>
                             <div>Библиотека: {payload.libraryId ? libraries.find((lib) => lib.id === payload.libraryId)?.name || `#${payload.libraryId}` : 'все'}</div>
-                            <div>Опции: files={String(payload.includeFiles)}, covers={String(payload.includeCovers)}, annotations={String(payload.includeAnnotations)}, batch={payload.batchSize}</div>
+                            <div>Опции: files={String(payload.includeFiles)}, covers={String(payload.includeCovers)}, annotations={String(payload.includeAnnotations)}, snapshot={payload.snapshotMode ?? 'watermark'}, batch={payload.batchSize}</div>
                           </div>
                         )}
                       </div>
@@ -1387,7 +1630,7 @@ function ExportsTab({ libraries }: { libraries: Library[] }) {
 
 // ─── Главная страница ────────────────────────────────────────────────────────
 
-type Tab = 'libraries' | 'categories' | 'sources' | 'exports';
+type Tab = 'libraries' | 'categories' | 'sources' | 'duplicates' | 'exports';
 
 export default function AdminPage() {
   usePageTitle('Администрирование');
@@ -1562,11 +1805,12 @@ export default function AdminPage() {
         </div>
 
         {/* Tabs */}
-        <div className="tabs tabs-boxed bg-base-100 shadow p-1 w-fit">
+        <div className="tabs tabs-box bg-base-100 shadow p-1 w-fit">
           {([
             ['libraries', 'Библиотеки'],
             ['categories', 'Категории'],
             ['sources', 'Источники'],
+            ['duplicates', 'Дубликаты'],
             ['exports', 'Экспорт'],
           ] as [Tab, string][]).map(([id, label]) => (
             <button
@@ -1600,10 +1844,10 @@ export default function AdminPage() {
                       editingLibSlug === lib.slug ? (
                         <tr key={lib.id} className="bg-primary/5">
                           <td className="text-base-content/50">{lib.id}</td>
-                          <td><input type="text" className="input input-bordered input-xs w-16" value={libFormIcon} onChange={(e) => setLibFormIcon(e.target.value)} placeholder="📚"/></td>
-                          <td><input type="text" className="input input-bordered input-xs w-full" value={libFormName} onChange={(e) => setLibFormName(e.target.value)}/></td>
-                          <td><input type="text" className="input input-bordered input-xs font-mono w-full" value={libFormSlug} onChange={(e) => setLibFormSlug(e.target.value)}/></td>
-                          <td><input type="number" className="input input-bordered input-xs w-16" value={libFormSortOrder} onChange={(e) => setLibFormSortOrder(Number(e.target.value))}/></td>
+                          <td><input type="text" className="input input-xs w-16" value={libFormIcon} onChange={(e) => setLibFormIcon(e.target.value)} placeholder="📚"/></td>
+                          <td><input type="text" className="input input-xs w-full" value={libFormName} onChange={(e) => setLibFormName(e.target.value)}/></td>
+                          <td><input type="text" className="input input-xs font-mono w-full" value={libFormSlug} onChange={(e) => setLibFormSlug(e.target.value)}/></td>
+                          <td><input type="number" className="input input-xs w-16" value={libFormSortOrder} onChange={(e) => setLibFormSortOrder(Number(e.target.value))}/></td>
                           <td>
                             <div className="flex gap-1">
                               <button className="btn btn-success btn-xs" onClick={handleSaveLib} disabled={libSaving}>
@@ -1632,10 +1876,10 @@ export default function AdminPage() {
                     {addingLib && (
                       <tr className="bg-success/5">
                         <td className="text-base-content/30">—</td>
-                        <td><input type="text" className="input input-bordered input-xs w-16" value={libFormIcon} onChange={(e) => setLibFormIcon(e.target.value)} placeholder="📚"/></td>
-                        <td><input type="text" className="input input-bordered input-xs w-full" value={libFormName} onChange={(e) => { setLibFormName(e.target.value); setLibFormSlug(slugify(e.target.value)); }} placeholder="Название"/></td>
-                        <td><input type="text" className="input input-bordered input-xs font-mono w-full" value={libFormSlug} onChange={(e) => setLibFormSlug(e.target.value)} placeholder="slug"/></td>
-                        <td><input type="number" className="input input-bordered input-xs w-16" value={libFormSortOrder} onChange={(e) => setLibFormSortOrder(Number(e.target.value))}/></td>
+                        <td><input type="text" className="input input-xs w-16" value={libFormIcon} onChange={(e) => setLibFormIcon(e.target.value)} placeholder="📚"/></td>
+                        <td><input type="text" className="input input-xs w-full" value={libFormName} onChange={(e) => { setLibFormName(e.target.value); setLibFormSlug(slugify(e.target.value)); }} placeholder="Название"/></td>
+                        <td><input type="text" className="input input-xs font-mono w-full" value={libFormSlug} onChange={(e) => setLibFormSlug(e.target.value)} placeholder="slug"/></td>
+                        <td><input type="number" className="input input-xs w-16" value={libFormSortOrder} onChange={(e) => setLibFormSortOrder(Number(e.target.value))}/></td>
                         <td>
                           <div className="flex gap-1">
                             <button className="btn btn-success btn-xs" onClick={handleSaveLib} disabled={libSaving || !libFormName.trim()}>
@@ -1698,22 +1942,22 @@ export default function AdminPage() {
                     )}
                   </div>
                   <div className="space-y-3">
-                    <div className="form-control">
-                      <label className="label py-1"><span className="label-text">Название *</span></label>
-                      <input type="text" className="input input-bordered input-sm" placeholder="Например: Фантастика" value={catFormName}
+                    <div className="flex flex-col gap-1.5">
+                      <label className="label py-1"><span className="text-sm">Название *</span></label>
+                      <input type="text" className="input input-sm" placeholder="Например: Фантастика" value={catFormName}
                         onChange={(e) => {
                           setCatFormName(e.target.value);
                           if (!isEditingCat && (!catFormSlug || catFormSlug === slugify(catFormName.slice(0, -1))))
                             setCatFormSlug(slugify(e.target.value));
                         }}/>
                     </div>
-                    <div className="form-control">
-                      <label className="label py-1"><span className="label-text">Slug</span></label>
-                      <input type="text" className="input input-bordered input-sm font-mono" placeholder="fantastika" value={catFormSlug} onChange={(e) => setCatFormSlug(e.target.value)}/>
+                    <div className="flex flex-col gap-1.5">
+                      <label className="label py-1"><span className="text-sm">Slug</span></label>
+                      <input type="text" className="input input-sm font-mono" placeholder="fantastika" value={catFormSlug} onChange={(e) => setCatFormSlug(e.target.value)}/>
                     </div>
-                    <div className="form-control">
-                      <label className="label py-1"><span className="label-text">Родительская категория</span></label>
-                      <select className="select select-bordered select-sm" value={catFormParentId ?? ''}
+                    <div className="flex flex-col gap-1.5">
+                      <label className="label py-1"><span className="text-sm">Родительская категория</span></label>
+                      <select className="select select-sm" value={catFormParentId ?? ''}
                         onChange={(e) => setCatFormParentId(e.target.value ? Number(e.target.value) : null)}>
                         <option value="">— Корневая —</option>
                         {categories.filter((c) => c.id !== selectedCatId).map((cat) => (
@@ -1723,9 +1967,9 @@ export default function AdminPage() {
                         ))}
                       </select>
                     </div>
-                    <div className="form-control">
-                      <label className="label py-1"><span className="label-text">Порядок сортировки</span></label>
-                      <input type="number" className="input input-bordered input-sm w-24" value={catFormSortOrder} onChange={(e) => setCatFormSortOrder(Number(e.target.value))}/>
+                    <div className="flex flex-col gap-1.5">
+                      <label className="label py-1"><span className="text-sm">Порядок сортировки</span></label>
+                      <input type="number" className="input input-sm w-24" value={catFormSortOrder} onChange={(e) => setCatFormSortOrder(Number(e.target.value))}/>
                     </div>
                     {catError && <p className="text-error text-sm">{catError}</p>}
                     {isEditingCat ? (
@@ -1752,6 +1996,9 @@ export default function AdminPage() {
 
         {/* ── Вкладка: Источники ── */}
         {activeTab === 'sources' && <SourcesTab/>}
+
+        {/* ── Вкладка: Очередь конфликтов ── */}
+        {activeTab === 'duplicates' && <DuplicateReviewsTab/>}
 
         {/* ── Вкладка: Экспорт ── */}
         {activeTab === 'exports' && <ExportsTab libraries={libraries}/>}

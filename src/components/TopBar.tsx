@@ -33,7 +33,7 @@ export default function TopBar({ children }: TopBarProps) {
         <div
           tabIndex={0}
           role="button"
-          className="btn btn-ghost btn-circle avatar placeholder"
+          className="btn btn-ghost btn-circle avatar avatar-placeholder"
           title={username}
         >
           <div className="bg-primary text-primary-content rounded-full w-11">

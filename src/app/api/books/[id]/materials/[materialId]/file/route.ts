@@ -14,7 +14,7 @@ export const GET = withAuth<BookMaterialRouteParams>(async (request, context) =>
 
   // Path traversal guard
   const resolved = resolve(material.filePath);
-  const dataDir = resolve(getDataDir());
+  const dataDir = resolve(/*turbopackIgnore: true*/ getDataDir());
   const inDataDir = resolved.startsWith(dataDir + sep) || resolved.startsWith(dataDir + '/');
   if (!inDataDir) {
     console.error(`[material file] path "${material.filePath}" is outside dataDir`);

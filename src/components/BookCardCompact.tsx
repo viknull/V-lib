@@ -4,6 +4,7 @@ import { Book } from '@/types';
 import { MdDelete, MdStar } from 'react-icons/md';
 import BookCoverPlaceholder from '@/components/BookCoverPlaceholder';
 import LazyCover from '@/components/LazyCover';
+import { formatBookRating } from '@/utils/rating';
 
 interface BookCardCompactProps {
   book: Book;
@@ -52,7 +53,7 @@ export default function BookCardCompact({ book, onClick, onDelete, showProgress 
             <BookCoverPlaceholder title={book.title} author={book.authors?.join(', ') || book.author} />
           </div>
           {book.coverPath && (
-            <LazyCover bookId={book.id!} alt={book.title} className="absolute inset-0 w-full h-full object-cover transition-transform duration-300 group-hover:scale-105" />
+            <LazyCover bookId={book.id!} coverVersion={book.updatedAt} alt={book.title} className="absolute inset-0 w-full h-full object-cover transition-transform duration-300 group-hover:scale-105" />
           )}
         </div>
 
@@ -108,7 +109,7 @@ export default function BookCardCompact({ book, onClick, onDelete, showProgress 
         <div className="flex items-center justify-between gap-1">
           <div className="flex items-center gap-1 min-w-0">
             {book.year != null && (
-              <span className="text-[9px] text-base-content/50 flex-shrink-0">{book.year}</span>
+              <span className="text-[9px] text-base-content/50 shrink-0">{book.year}</span>
             )}
             {primaryGenre && (
               <span className="text-[9px] text-primary bg-primary/10 px-1 rounded truncate" title={primaryGenre}>
@@ -119,7 +120,7 @@ export default function BookCardCompact({ book, onClick, onDelete, showProgress 
           {book.rating && (
             <span className="text-[10px] text-warning flex items-center gap-0.5">
               <MdStar size={8} fill="currentColor" />
-              {book.rating}
+              {formatBookRating(book.rating)}
             </span>
           )}
         </div>

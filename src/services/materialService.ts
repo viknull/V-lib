@@ -156,7 +156,7 @@ export const materialService = {
 
     if (row.filePath) {
       // Path traversal guard
-      const dataDir = resolve(getDataDir());
+      const dataDir = resolve(/*turbopackIgnore: true*/ getDataDir());
       const resolved = resolve(row.filePath);
       if (resolved.startsWith(dataDir + sep) || resolved.startsWith(dataDir + '/')) {
         await unlink(row.filePath).catch(() => {});
@@ -169,7 +169,7 @@ export const materialService = {
     const db = getDb();
     db.prepare(`DELETE FROM book_materials WHERE book_id = ?`).run(bookId);
 
-    const dir = join(getDataDir(), 'materials', String(bookId));
+    const dir = join(/*turbopackIgnore: true*/ getDataDir(), 'materials', String(bookId));
     await rm(dir, { recursive: true, force: true }).catch(() => {});
   },
 

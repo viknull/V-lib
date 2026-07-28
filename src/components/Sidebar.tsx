@@ -2,7 +2,7 @@
 
 import clsx from 'clsx';
 import { usePathname } from 'next/navigation';
-import { useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import dynamic from 'next/dynamic';
 import { MdSettings, MdAdminPanelSettings, MdBookmarks, MdCloudDone, MdLibraryBooks } from 'react-icons/md';
 import { useLibraryFiltersStore } from '@/store/libraryFiltersStore';
@@ -11,6 +11,8 @@ import { useCurrentUser } from '@/hooks/useCurrentUser';
 import FilterPanel from '@/components/FilterPanel';
 import LibrarySwitcher from '@/components/LibrarySwitcher';
 import PwaInstallButton from '@/components/PwaInstallButton';
+import type { SidebarFilterSnapshot } from '@/types/libraryUi';
+import type { Library } from '@/types/library';
 
 const SettingsDialog = dynamic(() => import('@/components/reader/SettingsDialog'), {
   ssr: false,
@@ -19,9 +21,18 @@ const SettingsDialog = dynamic(() => import('@/components/reader/SettingsDialog'
 interface SidebarProps {
   isOpen: boolean;
   onClose: () => void;
+  libraryId?: number;
+  initialFilterMeta?: SidebarFilterSnapshot;
+  initialLibraries?: Library[];
 }
 
-export default function Sidebar({ isOpen, onClose }: SidebarProps) {
+export default function Sidebar({
+  isOpen,
+  onClose,
+  libraryId,
+  initialFilterMeta,
+  initialLibraries = [],
+}: SidebarProps) {
   const pathname = usePathname();
   const isLibraryRoute = pathname.startsWith('/library') || pathname.startsWith('/lib/');
   const isOfflineRoute = pathname === '/offline';
@@ -29,13 +40,37 @@ export default function Sidebar({ isOpen, onClose }: SidebarProps) {
   const { isAdmin, isReady: isUserReady } = useCurrentUser();
   const librarySlug = pathname.match(/^\/lib\/([^/]+)/)?.[1];
   const { libraries } = useLibrariesStore();
-  const currentLibrary = librarySlug ? libraries.find(l => l.slug === librarySlug) : undefined;
+  const knownLibraries = libraries.length > 0 ? libraries : initialLibraries;
+  const currentLibrary = librarySlug ? knownLibraries.find(l => l.slug === librarySlug) : undefined;
 
   const {
     selectedGenres, selectedAuthors, selectedSeries, selectedTags,
     setSelectedGenres, setSelectedAuthors, setSelectedSeries, setSelectedTags,
-    availableGenres, genreGroups, authorCount, seriesCount, tagCount,
+    setFiltersMeta,
+    availableGenres, genreGroups, authorCount, seriesCount, tagCount, metadataLibraryId,
   } = useLibraryFiltersStore();
+  const storeMetaReady = metadataLibraryId != null && metadataLibraryId === libraryId;
+  const initialGenres = useMemo(
+    () => initialFilterMeta?.genreGroups.flatMap((entry) => entry.genres) ?? [],
+    [initialFilterMeta],
+  );
+  const visibleGenres = storeMetaReady ? availableGenres : initialFilterMeta ? initialGenres : availableGenres;
+  const visibleGenreGroups = storeMetaReady ? genreGroups : initialFilterMeta?.genreGroups ?? genreGroups;
+  const visibleAuthorCount = storeMetaReady ? authorCount : initialFilterMeta?.authorCount ?? authorCount;
+  const visibleSeriesCount = storeMetaReady ? seriesCount : initialFilterMeta?.seriesCount ?? seriesCount;
+  const visibleTagCount = storeMetaReady ? tagCount : initialFilterMeta?.tagCount ?? tagCount;
+
+  useEffect(() => {
+    if (!initialFilterMeta || libraryId == null || metadataLibraryId === libraryId) return;
+    setFiltersMeta(
+      initialGenres,
+      initialFilterMeta.genreGroups,
+      initialFilterMeta.authorCount,
+      initialFilterMeta.seriesCount,
+      initialFilterMeta.tagCount,
+      libraryId,
+    );
+  }, [initialFilterMeta, initialGenres, libraryId, metadataLibraryId, setFiltersMeta]);
 
   const navItems = [
     { href: '/library', label: 'Каталог', icon: MdLibraryBooks },
@@ -54,13 +89,13 @@ export default function Sidebar({ isOpen, onClose }: SidebarProps) {
       )}
 
       {/* Боковая панель */}
-      <aside className={clsx(
+      <aside data-app-sidebar className={clsx(
         'fixed top-0 left-0 h-full bg-base-100 shadow-xl z-50 transition-transform duration-300 flex flex-col',
         'w-72',
         isOpen ? 'translate-x-0' : '-translate-x-72 lg:translate-x-0'
       )}>
         {/* Логотип */}
-        <div className="h-16 flex items-center px-6 border-b border-base-200 flex-shrink-0">
+        <div className="h-16 flex items-center px-6 border-b border-base-200 shrink-0">
           <a href="/library" className="text-xl font-bold text-primary">
             📚 BookLib
           </a>
@@ -71,7 +106,7 @@ export default function Sidebar({ isOpen, onClose }: SidebarProps) {
           {/* Переключатель библиотек */}
           {!isOfflineRoute && (
           <div className="pt-3">
-            <LibrarySwitcher />
+            <LibrarySwitcher initialLibraries={initialLibraries} />
           </div>
           )}
 
@@ -145,12 +180,12 @@ export default function Sidebar({ isOpen, onClose }: SidebarProps) {
                   onAuthorsChange={setSelectedAuthors}
                   onSeriesChange={setSelectedSeries}
                   onTagsChange={setSelectedTags}
-                  availableGenres={availableGenres}
-                  genreGroups={genreGroups}
-                  authorCount={authorCount}
-                  seriesCount={seriesCount}
-                  tagCount={tagCount}
-                  libraryId={currentLibrary?.id}
+                  availableGenres={visibleGenres}
+                  genreGroups={visibleGenreGroups}
+                  authorCount={visibleAuthorCount}
+                  seriesCount={visibleSeriesCount}
+                  tagCount={visibleTagCount}
+                  libraryId={libraryId ?? currentLibrary?.id}
                 />
               </div>
             </>
@@ -159,10 +194,12 @@ export default function Sidebar({ isOpen, onClose }: SidebarProps) {
 
       </aside>
 
-      <SettingsDialog
-        isOpen={isSettingsOpen}
-        onClose={() => setIsSettingsOpen(false)}
-      />
+      {isSettingsOpen && (
+        <SettingsDialog
+          isOpen
+          onClose={() => setIsSettingsOpen(false)}
+        />
+      )}
     </>
   );
 }
