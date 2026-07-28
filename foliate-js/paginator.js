@@ -1,5 +1,9 @@
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms))
 
+// A broken/blocked resource must not leave reader navigation pending forever.
+// The UI can then surface a useful error and let the user retry the book.
+const SECTION_LOAD_TIMEOUT = 15_000
+
 const debounce = (f, wait, immediate) => {
     let timeout
     return (...args) => {
@@ -212,7 +216,10 @@ class View {
     #observer = new ResizeObserver(() => this.expand())
     #element = document.createElement('div')
     #iframe = document.createElement('iframe')
-    #contentRange = document.createRange()
+    // The range belongs to the iframe document and therefore must be created
+    // after that document has loaded. A range created from the parent document
+    // can throw WrongDocumentError in Chromium when selecting iframe content.
+    #contentRange
     #overlayer
     #vertical = false
     #rtl = false
@@ -251,34 +258,62 @@ class View {
     }
     async load(src, afterLoad, beforeRender) {
         if (typeof src !== 'string') throw new Error(`${src} is not string`)
-        return new Promise(resolve => {
-            this.#iframe.addEventListener('load', () => {
-                const doc = this.document
-                afterLoad?.(doc)
+        return new Promise((resolve, reject) => {
+            let settled = false
+            const finish = callback => {
+                if (settled) return
+                settled = true
+                clearTimeout(timeout)
+                this.#iframe.removeEventListener('load', onLoad)
+                this.#iframe.removeEventListener('error', onError)
+                callback()
+            }
+            const fail = error => finish(() => reject(error instanceof Error
+                ? error : new Error(String(error))))
+            const onError = () => fail(new Error('Failed to load reader section'))
+            const onLoad = () => {
+                try {
+                    const doc = this.document
+                    if (!doc?.documentElement || !doc.body)
+                        throw new Error('Reader section has no document body')
+                    afterLoad?.(doc)
 
-                // it needs to be visible for Firefox to get computed style
-                this.#iframe.style.display = 'block'
-                const { vertical, rtl } = getDirection(doc)
-                const background = getBackground(doc)
-                this.#iframe.style.display = 'none'
+                    // it needs to be visible for Firefox to get computed style
+                    this.#iframe.style.display = 'block'
+                    const { vertical, rtl } = getDirection(doc)
+                    const background = getBackground(doc)
+                    this.#iframe.style.display = 'none'
 
-                this.#vertical = vertical
-                this.#rtl = rtl
+                    this.#vertical = vertical
+                    this.#rtl = rtl
 
-                this.#contentRange.selectNodeContents(doc.body)
-                const layout = beforeRender?.({ vertical, rtl, background })
-                this.#iframe.style.display = 'block'
-                this.render(layout)
-                this.#observer.observe(doc.body)
+                    this.#contentRange = doc.createRange()
+                    this.#contentRange.selectNodeContents(doc.body)
+                    const layout = beforeRender?.({ vertical, rtl, background })
+                    this.#iframe.style.display = 'block'
+                    this.render(layout)
+                    this.#observer.observe(doc.body)
 
-                // the resize observer above doesn't work in Firefox
-                // (see https://bugzilla.mozilla.org/show_bug.cgi?id=1832939)
-                // until the bug is fixed we can at least account for font load
-                doc.fonts.ready.then(() => this.expand())
+                    // the resize observer above doesn't work in Firefox
+                    // (see https://bugzilla.mozilla.org/show_bug.cgi?id=1832939)
+                    // until the bug is fixed we can at least account for font load
+                    doc.fonts?.ready?.then(() => this.expand())
 
-                resolve()
-            }, { once: true })
-            this.#iframe.src = src
+                    finish(resolve)
+                } catch (error) {
+                    fail(error)
+                }
+            }
+            const timeout = setTimeout(() => fail(
+                new Error(`Reader section did not load within ${SECTION_LOAD_TIMEOUT / 1000}s`)),
+            SECTION_LOAD_TIMEOUT)
+            this.#iframe.addEventListener('load', onLoad)
+            this.#iframe.addEventListener('error', onError)
+            try {
+                this.#iframe.src = src
+            } catch (error) {
+                fail(error)
+            }
         })
     }
     render(layout) {
@@ -420,6 +455,7 @@ class View {
     }
     destroy() {
         if (this.document) this.#observer.unobserve(this.document.body)
+        this.#contentRange = null
     }
 }
 
@@ -1123,7 +1159,7 @@ export class Paginator extends HTMLElement {
     }
     destroy() {
         this.#observer.unobserve(this)
-        this.#view.destroy()
+        this.#view?.destroy()
         this.#view = null
         this.sections[this.#index]?.unload?.()
         this.#mediaQuery.removeEventListener('change', this.#mediaQueryListener)

@@ -13,6 +13,28 @@ const NS = {
     SMIL: 'http://www.w3.org/ns/SMIL',
 }
 
+// Scripted EPUB content is intentionally unsupported: sections are rendered
+// from same-origin blob URLs, so allowing scripts in the iframe sandbox would
+// expose the host application. Remove executable markup before resolving its
+// resources. Keeping the sandbox without allow-scripts remains the final
+// security boundary for malformed or missed content.
+const removeScriptedContent = doc => {
+    for (const script of doc.querySelectorAll('script')) script.remove()
+    for (const el of doc.querySelectorAll('*')) {
+        for (const attr of [...el.attributes]) {
+            const name = attr.name.toLowerCase()
+            if (name.startsWith('on') || name === 'srcdoc') {
+                el.removeAttribute(attr.name)
+                continue
+            }
+            if (['href', 'src', 'action', 'formaction', 'xlink:href'].includes(name)
+            && /^\s*javascript:/i.test(attr.value)) {
+                el.removeAttribute(attr.name)
+            }
+        }
+    }
+}
+
 const MIME = {
     XML: 'application/xml',
     NCX: 'application/x-dtbncx+xml',
@@ -819,6 +841,7 @@ class Loader {
                 item.mediaType = MIME.HTML
                 doc = new DOMParser().parseFromString(str, item.mediaType)
             }
+            removeScriptedContent(doc)
             // replace hrefs in XML processing instructions
             // this is mainly for SVGs that use xml-stylesheet
             if ([MIME.XHTML, MIME.SVG].includes(item.mediaType)) {

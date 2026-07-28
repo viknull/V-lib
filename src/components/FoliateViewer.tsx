@@ -1,9 +1,8 @@
 'use client';
 
 import { useEffect, useRef, useState, useCallback } from 'react';
-import { useRouter } from 'next/navigation';
 import { Book, BookSection } from '@/types';
-import ProgressTracker, { useProgressTracker } from '@/components/ProgressTracker';
+import { useProgressTracker } from '@/components/ProgressTracker';
 import TOCSidebar from '@/components/TOCSidebar';
 import SettingsDialog from '@/components/reader/SettingsDialog';
 import DebugPanel from '@/components/DebugPanel';
@@ -16,8 +15,28 @@ import { IconScrollVertical } from '@/components/reader/icons';
 interface FoliateViewerProps {
   book: Book;
   format?: string;
+  onBack: () => void;
   onProgress?: (progress: { cfi: string; fraction: number; sectionId: number }) => void;
   onLoad?: () => void;
+}
+
+const BOOK_OPEN_TIMEOUT_MS = 30_000;
+const NAVIGATION_TIMEOUT_MS = 20_000;
+
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timeout = setTimeout(() => reject(new Error(message)), timeoutMs);
+    promise.then(
+      (value) => {
+        clearTimeout(timeout);
+        resolve(value);
+      },
+      (error) => {
+        clearTimeout(timeout);
+        reject(error);
+      },
+    );
+  });
 }
 
 // Flatten nested TOC items into flat array with level info
@@ -45,8 +64,7 @@ function flattenTOC(items: any[], bookId: number, level = 0): BookSection[] {
   return result;
 }
 
-export default function FoliateViewer({ book, format, onProgress, onLoad }: FoliateViewerProps) {
-  const router = useRouter();
+export default function FoliateViewer({ book, format, onBack, onProgress, onLoad }: FoliateViewerProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<any>(null);
 
@@ -192,24 +210,55 @@ export default function FoliateViewer({ book, format, onProgress, onLoad }: Foli
           }
         });
 
-        await view.open(file);
+        await withTimeout(
+          view.open(file),
+          BOOK_OPEN_TIMEOUT_MS,
+          'Превышено время подготовки книги',
+        );
         if (!mounted) return;
+
+        const navigate = async (target: string | number) => {
+          const resolved = await withTimeout(
+            view.goTo(target),
+            NAVIGATION_TIMEOUT_MS,
+            'Превышено время загрузки раздела книги',
+          );
+          // Foliate logs navigation errors internally and resolves without a
+          // value. Convert that silent failure into a recoverable UI error.
+          if (!resolved) throw new Error('Не удалось загрузить раздел книги');
+        };
 
         // Restore saved progress (or navigate to start to trigger initial render)
         const savedProg = savedProgressRef.current;
         if (savedProg) {
           const cfi = savedProg.locationCfi || savedProg.cfi;
+          let restored = false;
           if (cfi) {
-            await view.goTo(cfi);
-          } else {
-            await view.goTo(savedProg.sectionIndex ?? 0);
+            try {
+              await navigate(cfi);
+              restored = true;
+            } catch (restoreError) {
+              // A stale CFI can remain after the underlying file is replaced.
+              // Fall back to the section index instead of making the book
+              // impossible to open.
+              console.warn('[FoliateViewer] Saved position is no longer valid:', restoreError);
+            }
+          }
+          if (!restored) {
+            const sectionIndex = savedProg.sectionIndex ?? 0;
+            try {
+              await navigate(sectionIndex);
+            } catch (sectionError) {
+              if (sectionIndex === 0) throw sectionError;
+              await navigate(0);
+            }
           }
           if (!mounted) return;
           setCurrentSectionIndex(savedProg.sectionIndex ?? 0);
           setFraction(savedProg.fraction ?? 0);
         } else {
           // No saved progress — goTo(0) triggers the first page render
-          await view.goTo(0);
+          await navigate(0);
           if (!mounted) return;
         }
 
@@ -220,16 +269,6 @@ export default function FoliateViewer({ book, format, onProgress, onLoad }: Foli
 
         // Load TOC sections
         setTimeout(() => loadSections(view), 200);
-
-        // Fallback: show content after 5s regardless
-        setTimeout(() => {
-          if (!settingsApplied && mounted) {
-            settingsApplied = true;
-            applyAllSettings();
-            setLoading(false);
-            onLoad?.();
-          }
-        }, 5000);
 
       } catch (err) {
         console.error('Viewer init error:', err);
@@ -392,8 +431,8 @@ export default function FoliateViewer({ book, format, onProgress, onLoad }: Foli
       {viewSettings.showHeader && (
         <div className="absolute top-0 left-0 right-0 h-14 bg-base-100 shadow-md z-30 flex items-center px-4 gap-1" onMouseDown={(e) => e.preventDefault()}>
           <button
-            tabIndex={-1} className="btn btn-ghost btn-square flex-shrink-0"
-            onClick={() => router.back()}
+            tabIndex={-1} className="btn btn-ghost btn-square shrink-0"
+            onClick={onBack}
             title="Назад"
           >
             <MdHome size={22} />
@@ -404,7 +443,7 @@ export default function FoliateViewer({ book, format, onProgress, onLoad }: Foli
             onClick={() => setTocOpen(true)}
             title="Содержание"
           >
-            <div className="btn btn-ghost btn-square flex-shrink-0 pointer-events-none flex items-center justify-center">
+            <div className="btn btn-ghost btn-square shrink-0 pointer-events-none flex items-center justify-center">
               <MdList size={24} />
             </div>
             <div className="min-w-0">
@@ -425,7 +464,7 @@ export default function FoliateViewer({ book, format, onProgress, onLoad }: Foli
             />
           )}
 
-          <div className="flex items-center gap-1 flex-shrink-0">
+          <div className="flex items-center gap-1 shrink-0">
             <button
               tabIndex={-1} className="btn btn-ghost btn-square"
               onClick={toggleScrollMode}
@@ -533,15 +572,6 @@ export default function FoliateViewer({ book, format, onProgress, onLoad }: Foli
           </div>
         </div>
       )}
-
-      {/* Non-rendering components */}
-      <ProgressTracker
-        bookId={book.id!}
-        currentSectionIndex={currentSectionIndex}
-        fraction={fraction}
-        locationCfi={locationCfi}
-        autoSave={true}
-      />
 
       <TOCSidebar
         bookId={book.id!}

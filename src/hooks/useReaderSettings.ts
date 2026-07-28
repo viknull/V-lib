@@ -46,7 +46,11 @@ export function useReaderSettings(bookId?: string, viewRef?: RefObject<any>) {
 
     const isDarkMode = theme === 'dark' || theme === 'night';
 
-    let css = `@import url('${getLocalFontsCssUrl()}');\n`;
+    // Book sections are rendered from blob: URLs. A root-relative @import is
+    // resolved against that blob document and the local fonts never load, so
+    // preserve the application's HTTP(S) origin explicitly.
+    const fontsCssUrl = new URL(getLocalFontsCssUrl(), window.location.origin).href;
+    let css = `@import url('${fontsCssUrl}');\n`;
 
     // Font styles
     let fontFamily: string;

@@ -1,67 +1,123 @@
-import { OFFLINE_STORES, deleteStore, readAllFromStore, writeStore } from './db';
+import { OFFLINE_STORES, deleteMany, readAllFromStore, readStore, writeStore } from './db';
 import { isOnline } from './network';
 import type { OfflineProgressRecord, SyncQueueRecord } from './types';
 
-export async function enqueueProgressUpdate(bookId: number, payload: OfflineProgressRecord): Promise<void> {
-  const now = Date.now();
-  const all = await readAllFromStore<SyncQueueRecord>(OFFLINE_STORES.queue);
-  const existing = all.find((item) => item.type === 'progress' && item.bookId === bookId);
+let flushPromise: Promise<void> | null = null;
 
-  await writeStore<SyncQueueRecord>(OFFLINE_STORES.queue, {
-    id: existing?.id,
-    type: 'progress',
-    bookId,
-    payload,
-    createdAt: existing?.createdAt ?? now,
-    updatedAt: now,
-    attemptCount: existing?.attemptCount ?? 0,
-    lastError: existing?.lastError,
-  });
+function isProgressRecord(value: unknown): value is OfflineProgressRecord {
+  if (!value || typeof value !== 'object') return false;
+  const record = value as Partial<OfflineProgressRecord>;
+  return Number.isSafeInteger(record.bookId)
+    && record.bookId! > 0
+    && typeof record.updatedAt === 'number';
 }
 
-async function markProgressSynced(bookId: number): Promise<void> {
-  const all = await readAllFromStore<OfflineProgressRecord>(OFFLINE_STORES.progress);
-  const progress = all.find((item) => item.bookId === bookId);
-  if (!progress) return;
-  await writeStore<OfflineProgressRecord>(OFFLINE_STORES.progress, { ...progress, dirty: false });
+function newerProgress(
+  left: OfflineProgressRecord | undefined,
+  right: OfflineProgressRecord,
+): OfflineProgressRecord {
+  return !left || right.updatedAt >= left.updatedAt ? right : left;
 }
 
-export async function flushOfflineSyncQueue(): Promise<void> {
-  if (!isOnline()) return;
+async function pendingProgress(): Promise<{
+  records: OfflineProgressRecord[];
+  legacyIdsByBook: Map<number, number[]>;
+}> {
+  const [storedProgress, legacyQueue] = await Promise.all([
+    readAllFromStore<OfflineProgressRecord>(OFFLINE_STORES.progress),
+    readAllFromStore<SyncQueueRecord>(OFFLINE_STORES.queue).catch(() => []),
+  ]);
+  const recordsByBook = new Map<number, OfflineProgressRecord>();
+  const legacyIdsByBook = new Map<number, number[]>();
 
-  const queue = await readAllFromStore<SyncQueueRecord>(OFFLINE_STORES.queue);
-  for (const item of queue.sort((a, b) => a.createdAt - b.createdAt)) {
-    if (item.type !== 'progress') continue;
-
-    try {
-      const progress = item.payload as OfflineProgressRecord;
-      const response = await fetch(`/api/books/${item.bookId}/progress`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
-        body: JSON.stringify({
-          cfi: progress.cfi ?? progress.locationCfi,
-          sectionId: progress.sectionId,
-          sectionIndex: progress.sectionIndex,
-          sectionHref: progress.sectionHref,
-          fraction: progress.fraction,
-          scrollPosition: progress.scrollPosition,
-          isCompleted: progress.isCompleted,
-        }),
-      });
-
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      if (item.id != null) await deleteStore(OFFLINE_STORES.queue, item.id);
-      await markProgressSynced(item.bookId);
-    } catch (error) {
-      await writeStore<SyncQueueRecord>(OFFLINE_STORES.queue, {
-        ...item,
-        attemptCount: item.attemptCount + 1,
-        updatedAt: Date.now(),
-        lastError: error instanceof Error ? error.message : String(error),
-      });
+  for (const progress of storedProgress) {
+    if (progress.dirty && isProgressRecord(progress)) {
+      recordsByBook.set(progress.bookId, newerProgress(recordsByBook.get(progress.bookId), progress));
     }
   }
+
+  // Version 1 stored duplicate progress payloads in an auto-increment queue.
+  // Drain those records once for existing installations, but never enqueue new
+  // ones: offline_progress is already a latest-value-per-book durable outbox.
+  for (const item of legacyQueue) {
+    if (item.type !== 'progress' || !isProgressRecord(item.payload)) continue;
+    const progress = item.payload;
+    recordsByBook.set(progress.bookId, newerProgress(recordsByBook.get(progress.bookId), progress));
+    if (item.id != null) {
+      const ids = legacyIdsByBook.get(progress.bookId) ?? [];
+      ids.push(item.id);
+      legacyIdsByBook.set(progress.bookId, ids);
+    }
+  }
+
+  return {
+    records: [...recordsByBook.values()].sort((left, right) => left.updatedAt - right.updatedAt),
+    legacyIdsByBook,
+  };
+}
+
+async function postProgress(progress: OfflineProgressRecord): Promise<void> {
+  const response = await fetch(`/api/books/${progress.bookId}/progress`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    credentials: 'include',
+    body: JSON.stringify({
+      cfi: progress.cfi ?? progress.locationCfi,
+      sectionId: progress.sectionId,
+      sectionIndex: progress.sectionIndex,
+      sectionHref: progress.sectionHref,
+      fraction: progress.fraction,
+      scrollPosition: progress.scrollPosition,
+      isCompleted: progress.isCompleted,
+    }),
+  });
+
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+}
+
+async function markProgressSynced(progress: OfflineProgressRecord): Promise<void> {
+  const current = await readStore<OfflineProgressRecord>(OFFLINE_STORES.progress, progress.bookId);
+  // A newer reader event may have arrived while the request was in flight.
+  // Never mark that newer position as synced with the older response.
+  if (!current?.dirty || current.updatedAt !== progress.updatedAt) return;
+  await writeStore<OfflineProgressRecord>(OFFLINE_STORES.progress, { ...current, dirty: false });
+}
+
+async function flushPendingProgress(): Promise<void> {
+  if (!isOnline()) return;
+
+  // Usually one pass is enough. Extra passes pick up positions written while
+  // an earlier POST was in flight without starting concurrent flush loops.
+  for (let pass = 0; pass < 10 && isOnline(); pass++) {
+    const pending = await pendingProgress();
+    if (pending.records.length === 0) return;
+    let failed = false;
+
+    for (const progress of pending.records) {
+      try {
+        await postProgress(progress);
+        await markProgressSynced(progress);
+        const legacyIds = pending.legacyIdsByBook.get(progress.bookId) ?? [];
+        await deleteMany(OFFLINE_STORES.queue, legacyIds);
+      } catch {
+        // Keep the latest local record dirty. The online event, application
+        // startup or the next progress update will retry it.
+        failed = true;
+      }
+    }
+
+    if (failed) return;
+  }
+}
+
+export function flushOfflineSyncQueue(): Promise<void> {
+  if (!isOnline()) return Promise.resolve();
+  if (flushPromise) return flushPromise;
+
+  flushPromise = flushPendingProgress().finally(() => {
+    flushPromise = null;
+  });
+  return flushPromise;
 }
 
 export function startOfflineSyncQueue(): () => void {

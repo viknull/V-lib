@@ -5,6 +5,21 @@ import { ApiError, readRouteParams, withAuth } from '@/libs/apiResponse';
 
 type Params = { id: string };
 
+function finiteNumber(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
+function nonNegativeInteger(value: unknown): number | undefined {
+  const number = finiteNumber(value);
+  return number == null ? undefined : Math.max(0, Math.trunc(number));
+}
+
+function optionalText(value: unknown, maxLength: number): string | undefined {
+  return typeof value === 'string' && value.length > 0
+    ? value.slice(0, maxLength)
+    : undefined;
+}
+
 export const POST = withAuth<Params>(async (request, context) => {
   const { id } = await readRouteParams(context);
   const book = bookService.findByIdOrMd5(id);
@@ -13,17 +28,26 @@ export const POST = withAuth<Params>(async (request, context) => {
   }
   const bookId = book.id!;
 
-  const body = await request.json();
+  const body = await request.json() as Record<string, unknown>;
+  const fraction = finiteNumber(body.fraction);
+  const scrollPosition = finiteNumber(body.scrollPosition);
+  const progress = {
+    locationCfi: optionalText(body.cfi ?? body.locationCfi, 65_536),
+    sectionId: nonNegativeInteger(body.sectionId),
+    sectionIndex: nonNegativeInteger(body.sectionIndex),
+    sectionHref: optionalText(body.sectionHref, 8_192),
+    fraction: fraction == null ? undefined : Math.min(1, Math.max(0, fraction)),
+    scrollPosition: scrollPosition == null ? undefined : Math.max(0, scrollPosition),
+    isCompleted: typeof body.isCompleted === 'boolean' ? body.isCompleted : undefined,
+  };
+  if (Object.values(progress).every((value) => value === undefined)) {
+    throw new ApiError('No valid progress fields supplied', 400);
+  }
+
   progressService.saveProgress({
     userId: context.auth.userId,
     bookId,
-    locationCfi: body.cfi,
-    sectionId: body.sectionId,
-    sectionIndex: body.sectionIndex,
-    sectionHref: body.sectionHref,
-    fraction: body.fraction,
-    scrollPosition: body.scrollPosition,
-    isCompleted: body.isCompleted,
+    ...progress,
   });
 
   return NextResponse.json({ success: true });

@@ -3,11 +3,14 @@
 import React from 'react';
 import { useReaderSettings } from '@/hooks/useReaderSettings';
 import { usePageTitle } from '@/hooks/usePageTitle';
-import { RiFontSize, RiDashboardLine } from 'react-icons/ri';
-import { VscSymbolColor } from 'react-icons/vsc';
-import { LiaHandPointerSolid } from 'react-icons/lia';
-import { PiDotsThreeVerticalBold } from 'react-icons/pi';
-import { BsFiletypePdf } from 'react-icons/bs';
+import {
+  MdDashboard,
+  MdFormatSize,
+  MdMoreVert,
+  MdPalette,
+  MdPictureAsPdf,
+  MdTouchApp,
+} from 'react-icons/md';
 import FontPanel from '@/components/reader/FontPanel';
 import LayoutPanel from '@/components/reader/LayoutPanel';
 import ColorPanel from '@/components/reader/ColorPanel';
@@ -17,11 +20,11 @@ import PdfPanel from '@/components/reader/PdfPanel';
 type SettingsPanelType = 'Font' | 'Layout' | 'Color' | 'Control' | 'Pdf';
 
 const tabConfig = [
-  { tab: 'Font' as SettingsPanelType, icon: RiFontSize, label: 'Шрифт' },
-  { tab: 'Layout' as SettingsPanelType, icon: RiDashboardLine, label: 'Отступы' },
-  { tab: 'Color' as SettingsPanelType, icon: VscSymbolColor, label: 'Цвет' },
-  { tab: 'Control' as SettingsPanelType, icon: LiaHandPointerSolid, label: 'Поведение' },
-  { tab: 'Pdf' as SettingsPanelType, icon: BsFiletypePdf, label: 'PDF' },
+  { tab: 'Font' as SettingsPanelType, icon: MdFormatSize, label: 'Шрифт' },
+  { tab: 'Layout' as SettingsPanelType, icon: MdDashboard, label: 'Отступы' },
+  { tab: 'Color' as SettingsPanelType, icon: MdPalette, label: 'Цвет' },
+  { tab: 'Control' as SettingsPanelType, icon: MdTouchApp, label: 'Поведение' },
+  { tab: 'Pdf' as SettingsPanelType, icon: MdPictureAsPdf, label: 'PDF' },
 ];
 
 export default function SettingsPage() {
@@ -53,7 +56,7 @@ export default function SettingsPage() {
 
         <div className="dropdown dropdown-end">
           <label tabIndex={0} className="btn btn-ghost btn-circle">
-            <PiDotsThreeVerticalBold size={20} />
+            <MdMoreVert size={20} />
           </label>
           <ul
             tabIndex={0}
@@ -74,7 +77,7 @@ export default function SettingsPage() {
       </div>
 
       {/* Tabs */}
-      <div className="tabs tabs-boxed mb-6 w-fit">
+      <div className="tabs tabs-box mb-6 w-fit">
         {tabConfig.map(({ tab, icon: Icon, label }) => (
           <button
             key={tab}

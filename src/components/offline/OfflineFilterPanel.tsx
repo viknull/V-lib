@@ -30,11 +30,11 @@ function FilterSelect({
   onChange: (value: string) => void;
 }) {
   return (
-    <label className="form-control min-w-[180px] flex-1">
+    <label className="flex flex-col gap-1.5 min-w-[180px] flex-1">
       <span className="label py-1">
-        <span className="label-text text-xs text-base-content/60">{label}</span>
+        <span className="text-xs text-base-content/60">{label}</span>
       </span>
-      <select className="select select-bordered select-sm" value={value} onChange={(event) => onChange(event.target.value)}>
+      <select className="select select-sm" value={value} onChange={(event) => onChange(event.target.value)}>
         {options.map((option) => (
           <option key={option.value} value={option.value}>{option.label}</option>
         ))}

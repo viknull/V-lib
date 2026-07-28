@@ -303,6 +303,9 @@ export class View extends HTMLElement {
     close() {
         this.renderer?.destroy()
         this.renderer?.remove()
+        this.book?.destroy?.()
+        this.book = null
+        this.renderer = null
         this.#sectionProgress = null
         this.#tocProgress = null
         this.#pageProgress = null

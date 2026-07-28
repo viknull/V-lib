@@ -83,7 +83,7 @@ export default function ReadingPage() {
               <div className="card-body p-4">
                 <div className="flex items-start gap-4">
                   {/* Обложка */}
-                  <div className="relative w-20 h-28 flex-shrink-0 bg-base-200 rounded">
+                  <div className="relative w-20 h-28 shrink-0 bg-base-200 rounded">
                     {book.coverPath ? (
                       <RawImage
                         src={`/api/books/${book.id}/cover`}

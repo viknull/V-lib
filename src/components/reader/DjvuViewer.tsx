@@ -1,7 +1,6 @@
 'use client';
 
 import { useEffect, useRef, useState, useCallback, useMemo, memo } from 'react';
-import { useRouter } from 'next/navigation';
 import { Book } from '@/types';
 import { useProgressTracker } from '@/components/ProgressTracker';
 import { useReaderSettings } from '@/hooks/useReaderSettings';
@@ -37,6 +36,7 @@ function IconScrollVertical({ size = 20 }: { size?: number }) {
 interface DjvuViewerProps {
   book: Book;
   format?: string;
+  onBack: () => void;
   onProgress?: (progress: { cfi: string; fraction: number; sectionId: number }) => void;
   onLoad?: () => void;
 }
@@ -263,7 +263,7 @@ const DjvuScrollPage = memo(function DjvuScrollPage({
     <div
       ref={containerRef}
       data-djvu-page={pageNum}
-      className="py-1 flex-shrink-0"
+      className="py-1 shrink-0"
       style={{ minHeight: displayH }}
     >
       {cachedPage ? (
@@ -282,8 +282,7 @@ const DjvuScrollPage = memo(function DjvuScrollPage({
 
 // ─── Главный компонент ────────────────────────────────────────────────────────
 
-export default function DjvuViewer({ book, format, onProgress, onLoad }: DjvuViewerProps) {
-  const router = useRouter();
+export default function DjvuViewer({ book, format, onBack, onProgress, onLoad }: DjvuViewerProps) {
   const containerRef    = useRef<HTMLDivElement>(null);
   const scrollRef       = useRef<HTMLDivElement>(null);
   const workerRef       = useRef<any>(null);
@@ -923,10 +922,10 @@ export default function DjvuViewer({ book, format, onProgress, onLoad }: DjvuVie
       {viewSettings.showHeader && (
         <div className="absolute top-0 left-0 right-0 h-14 bg-base-100 shadow-md z-30 flex items-center px-2 gap-1" onMouseDown={(e) => e.preventDefault()}>
 
-          <button tabIndex={-1} className="btn btn-ghost btn-square flex-shrink-0" onClick={() => router.back()} title="Назад">
+          <button tabIndex={-1} className="btn btn-ghost btn-square shrink-0" onClick={onBack} title="Назад">
             <MdHome size={22} />
           </button>
-          <button tabIndex={-1} className="btn btn-ghost btn-square flex-shrink-0" onClick={() => setSidebarOpen(true)} title="Страницы">
+          <button tabIndex={-1} className="btn btn-ghost btn-square shrink-0" onClick={() => setSidebarOpen(true)} title="Страницы">
             <MdList size={24} />
           </button>
 
@@ -938,7 +937,7 @@ export default function DjvuViewer({ book, format, onProgress, onLoad }: DjvuVie
           </div>
 
           {/* Zoom */}
-          <div className="flex items-center gap-0.5 flex-shrink-0">
+          <div className="flex items-center gap-0.5 shrink-0">
             <button tabIndex={-1} className="btn btn-ghost btn-xs btn-square" onClick={handleZoomOut} title="Уменьшить"><MdRemove size={16} /></button>
             <div ref={zoomDropdownRef} className="relative" onMouseDown={(e) => e.stopPropagation()}>
               <button
@@ -965,7 +964,7 @@ export default function DjvuViewer({ book, format, onProgress, onLoad }: DjvuVie
           </div>
 
           {/* Scroll mode + spread */}
-          <div className="flex items-center gap-0.5 flex-shrink-0">
+          <div className="flex items-center gap-0.5 shrink-0">
             <button
               tabIndex={-1} className="btn btn-ghost btn-square"
               onClick={() => handleScrollModeChange(scrollMode === 'page' ? 'scroll' : 'page')}
@@ -983,7 +982,7 @@ export default function DjvuViewer({ book, format, onProgress, onLoad }: DjvuVie
           </div>
 
           {/* Settings / nav */}
-          <div className="flex items-center gap-0.5 flex-shrink-0">
+          <div className="flex items-center gap-0.5 shrink-0">
             <button tabIndex={-1} className="btn btn-ghost btn-square" onClick={toggleFullscreen} title={isFullscreen ? 'Выйти из полного экрана' : 'Полный экран'}>
               {isFullscreen ? <MdFullscreenExit size={20} /> : <MdFullscreen size={20} />}
             </button>
@@ -1019,12 +1018,12 @@ export default function DjvuViewer({ book, format, onProgress, onLoad }: DjvuVie
               <RawImage
                 src={page1!.url}
                 alt={`Страница ${currentPage}`}
-                className="block shadow-md flex-shrink-0"
+                className="block shadow-md shrink-0"
                 style={{ width: display1.displayW, height: display1.displayH, imageRendering: 'auto' }}
               />
             ) : ph1Size ? (
               <div
-                className="bg-base-300 rounded shadow-md flex-shrink-0 flex items-center justify-center"
+                className="bg-base-300 rounded shadow-md shrink-0 flex items-center justify-center"
                 style={{ width: ph1Size.displayW, height: ph1Size.displayH }}
               >
                 {pageLoading && <span className="loading loading-spinner loading-md" />}
@@ -1037,12 +1036,12 @@ export default function DjvuViewer({ book, format, onProgress, onLoad }: DjvuVie
                 <RawImage
                   src={page2!.url}
                   alt={`Страница ${currentPage + 1}`}
-                  className="block shadow-md flex-shrink-0"
+                  className="block shadow-md shrink-0"
                   style={{ width: display2.displayW, height: display2.displayH, imageRendering: 'auto' }}
                 />
               ) : ph2Size ? (
                 <div
-                  className="bg-base-300 rounded shadow-md flex-shrink-0 flex items-center justify-center"
+                  className="bg-base-300 rounded shadow-md shrink-0 flex items-center justify-center"
                   style={{ width: ph2Size.displayW, height: ph2Size.displayH }}
                 >
                   {pageLoading && <span className="loading loading-spinner loading-md" />}

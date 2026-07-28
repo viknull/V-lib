@@ -24,7 +24,7 @@ export default function Select({
 }: SelectProps) {
   return (
     <select
-      className={`select select-bordered w-full max-w-xs ${className}`}
+      className={`select w-full max-w-xs ${className}`}
       value={value}
       onChange={onChange}
       disabled={disabled}

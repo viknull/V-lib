@@ -185,9 +185,10 @@ body > img, section > img {
 }
 .title h1 {
     text-align: center;
+    margin: 0;
 }
 body > section > .title, body.notesBodyType > .title {
-    margin: 3em 0;
+    margin: 0 0 1em;
 }
 body.notesBodyType > section .title h1 {
     text-align: start;

@@ -166,7 +166,7 @@ export default function DjvuSidebar({
       {/* Panel */}
       <div className="relative z-10 flex w-72 flex-col bg-base-100 shadow-xl h-full">
         {/* Header */}
-        <div className="flex items-center justify-between border-b border-base-200 px-3 py-2 flex-shrink-0">
+        <div className="flex items-center justify-between border-b border-base-200 px-3 py-2 shrink-0">
           <div className="flex gap-1">
             <button
               className={`btn btn-sm ${tab === 'pages' ? 'btn-primary' : 'btn-ghost'}`}

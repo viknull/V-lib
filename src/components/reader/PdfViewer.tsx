@@ -1,7 +1,6 @@
 'use client';
 
 import { useEffect, useRef, useState, useCallback } from 'react';
-import { useRouter } from 'next/navigation';
 import { Book } from '@/types';
 import { useProgressTracker } from '@/components/ProgressTracker';
 import { useReaderSettings } from '@/hooks/useReaderSettings';
@@ -23,6 +22,7 @@ import ReaderProgressBar from '@/components/reader/ReaderProgressBar';
 interface PdfViewerProps {
   book: Book;
   format?: string;
+  onBack: () => void;
   onProgress?: (progress: { cfi: string; fraction: number; sectionId: number }) => void;
   onLoad?: () => void;
 }
@@ -90,8 +90,7 @@ const spreadModeToNum: Record<string, number> = {
 
 // ─── Компонент ───────────────────────────────────────────────────────────────
 
-export default function PdfViewer({ book, format, onProgress, onLoad }: PdfViewerProps) {
-  const router = useRouter();
+export default function PdfViewer({ book, format, onBack, onProgress, onLoad }: PdfViewerProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const viewerDivRef = useRef<HTMLDivElement>(null);
   const pdfViewerRef = useRef<any>(null);
@@ -459,13 +458,13 @@ export default function PdfViewer({ book, format, onProgress, onLoad }: PdfViewe
         <div className="absolute top-0 left-0 right-0 h-14 bg-base-100 shadow-md z-30 flex items-center px-2 gap-1" onMouseDown={(e) => e.preventDefault()}>
 
           {/* Назад */}
-          <button tabIndex={-1} className="btn btn-ghost btn-square flex-shrink-0" onClick={() => router.back()} title="Назад">
+          <button tabIndex={-1} className="btn btn-ghost btn-square shrink-0" onClick={onBack} title="Назад">
             <MdHome size={22} />
           </button>
 
           {/* TOC / Sidebar */}
           <button
-            tabIndex={-1} className="btn btn-ghost btn-square flex-shrink-0"
+            tabIndex={-1} className="btn btn-ghost btn-square shrink-0"
             onClick={() => setSidebarOpen(true)}
             title="Содержание / Страницы"
           >
@@ -483,7 +482,7 @@ export default function PdfViewer({ book, format, onProgress, onLoad }: PdfViewe
           </div>
 
           {/* ── Зум ──────────────────────────────────────────────────────── */}
-          <div className="flex items-center gap-0.5 flex-shrink-0">
+          <div className="flex items-center gap-0.5 shrink-0">
             <button tabIndex={-1} className="btn btn-ghost btn-xs btn-square" onClick={handleZoomOut} title="Уменьшить">
               <MdRemove size={16} />
             </button>
@@ -517,7 +516,7 @@ export default function PdfViewer({ book, format, onProgress, onLoad }: PdfViewe
           </div>
 
           {/* ── Режим скролла ────────────────────────────────────────────── */}
-          <div className="flex items-center gap-0.5 flex-shrink-0">
+          <div className="flex items-center gap-0.5 shrink-0">
             <button
               tabIndex={-1} className="btn btn-ghost btn-square"
               onClick={() => handleScrollMode(activeScroll === 'vertical' ? 'page' : 'vertical')}
@@ -539,7 +538,7 @@ export default function PdfViewer({ book, format, onProgress, onLoad }: PdfViewe
           </div>
 
           {/* Настройки / Пред / След */}
-          <div className="flex items-center gap-0.5 flex-shrink-0">
+          <div className="flex items-center gap-0.5 shrink-0">
             <button tabIndex={-1} className="btn btn-ghost btn-square" onClick={toggleFullscreen} title={isFullscreen ? 'Выйти из полного экрана' : 'Полный экран'}>
               {isFullscreen ? <MdFullscreenExit size={20} /> : <MdFullscreen size={20} />}
             </button>

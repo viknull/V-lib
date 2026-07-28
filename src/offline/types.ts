@@ -20,6 +20,8 @@ export interface OfflineBookFileRecord {
   sizeBytes: number;
   mimeType: string;
   savedAt: number;
+  /** Version of transformations applied before persisting the book payload. */
+  contentVersion?: number;
 }
 
 export interface OfflineBookSectionsRecord {
@@ -41,6 +43,11 @@ export interface OfflineProgressRecord {
   updatedAt: number;
   dirty: boolean;
 }
+
+export type OfflineProgressInput = Partial<Omit<
+  OfflineProgressRecord,
+  'bookId' | 'updatedAt' | 'dirty'
+>>;
 
 export type SyncQueueType = 'progress';
 

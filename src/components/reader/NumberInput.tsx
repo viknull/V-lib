@@ -56,7 +56,7 @@ export default function NumberInput({
         </button>
         <input
           type="number"
-          className="input input-bordered w-20 text-center"
+          className="input w-20 text-center"
           value={value}
           onChange={handleInputChange}
           min={min}

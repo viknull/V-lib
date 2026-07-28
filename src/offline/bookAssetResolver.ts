@@ -1,5 +1,12 @@
 import type { Book, BookSection } from '@/types';
-import { getOfflineBook, getOfflineBookFile, getOfflineProgress, getOfflineSections } from './offlineBookStore';
+import {
+  getOfflineBook,
+  getOfflineBookFile,
+  getOfflineProgress,
+  getOfflineSections,
+  saveOfflineProgress,
+} from './offlineBookStore';
+import type { OfflineProgressInput, OfflineProgressRecord } from './types';
 
 function getFormat(book: Book, override?: string): string {
   return (override || book.primaryFormat || book.formats?.[0] || 'bin').toLowerCase();
@@ -68,12 +75,20 @@ export async function resolveBookFile(book: Book, formatOverride?: string): Prom
   });
 }
 
-export async function resolveReadingProgress(bookId: number): Promise<any | null> {
+export async function resolveReadingProgress(bookId: number): Promise<OfflineProgressRecord | OfflineProgressInput | null> {
   const offline = await getOfflineProgress(bookId);
-  if (offline) return offline;
+  // A dirty local position has not reached the server yet and is necessarily
+  // the authoritative copy. A clean copy may be stale after reading on a
+  // different device, so refresh it while online.
+  if (offline?.dirty || (typeof navigator !== 'undefined' && !navigator.onLine)) return offline;
 
-  const response = await fetch(`/api/books/${bookId}/progress`, { credentials: 'include' });
-  if (!response.ok) return null;
-  const data = await response.json();
-  return data.progress ?? null;
+  try {
+    const response = await fetch(`/api/books/${bookId}/progress`, { credentials: 'include' });
+    if (!response.ok) return offline;
+    const data = await response.json();
+    if (!data.progress) return offline;
+    return await saveOfflineProgress(bookId, data.progress as OfflineProgressInput, false);
+  } catch {
+    return offline;
+  }
 }

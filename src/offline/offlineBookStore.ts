@@ -1,18 +1,68 @@
 import type { Book, BookSection } from '@/types';
 import { OFFLINE_STORES, deleteMany, deleteStore, readAllByIndex, readAllFromStore, readStore, writeStore } from './db';
-import { enqueueProgressUpdate, flushOfflineSyncQueue } from './offlineSyncQueue';
+import { flushOfflineSyncQueue } from './offlineSyncQueue';
 import type {
   OfflineBookFileRecord,
   OfflineBookRecord,
   OfflineBookSectionsRecord,
   OfflineProgressRecord,
+  OfflineProgressInput,
   OfflineSaveResult,
 } from './types';
 
 const RUNTIME_CACHE = 'book-lib-v6-runtime';
+// Version 2 fixes lossy Windows-1251 FB2 image embedding. Old FB2 blobs may
+// contain irreversible replacement characters and must be downloaded again.
+const OFFLINE_FILE_CONTENT_VERSION = 2;
+let lastProgressUpdatedAt = 0;
+
+function nextProgressUpdatedAt(): number {
+  lastProgressUpdatedAt = Math.max(Date.now(), lastProgressUpdatedAt + 1);
+  return lastProgressUpdatedAt;
+}
+
+function finiteNumber(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
+function nonNegativeInteger(value: unknown): number | undefined {
+  const number = finiteNumber(value);
+  return number == null ? undefined : Math.max(0, Math.trunc(number));
+}
+
+function optionalText(value: unknown): string | undefined {
+  return typeof value === 'string' && value.length > 0 ? value : undefined;
+}
+
+function normalizeProgress(progress: OfflineProgressInput): OfflineProgressInput {
+  const cfi = optionalText(progress.cfi) ?? optionalText(progress.locationCfi);
+  const fraction = finiteNumber(progress.fraction);
+  const scrollPosition = finiteNumber(progress.scrollPosition);
+
+  return {
+    cfi,
+    locationCfi: cfi,
+    sectionId: nonNegativeInteger(progress.sectionId),
+    sectionIndex: nonNegativeInteger(progress.sectionIndex),
+    sectionHref: optionalText(progress.sectionHref),
+    fraction: fraction == null ? undefined : Math.min(1, Math.max(0, fraction)),
+    scrollPosition: scrollPosition == null ? undefined : Math.max(0, scrollPosition),
+    isCompleted: typeof progress.isCompleted === 'boolean' ? progress.isCompleted : undefined,
+  };
+}
 
 function fileKey(bookId: number, format?: string): string {
   return `${bookId}:${(format || 'primary').toLowerCase()}`;
+}
+
+function requiresCurrentContentVersion(format?: string): boolean {
+  const normalized = format?.toLowerCase();
+  return normalized === 'fb2' || normalized === 'fbz';
+}
+
+function isCurrentOfflineFile(record: OfflineBookFileRecord): boolean {
+  return !requiresCurrentContentVersion(record.format)
+    || record.contentVersion === OFFLINE_FILE_CONTENT_VERSION;
 }
 
 function mimeForFormat(format?: string): string {
@@ -132,6 +182,7 @@ export async function saveBookOffline(bookId: number): Promise<OfflineSaveResult
     sizeBytes: blob.size,
     mimeType: blob.type || mimeForFormat(format),
     savedAt: now,
+    contentVersion: OFFLINE_FILE_CONTENT_VERSION,
   });
 
   await writeStore<OfflineBookSectionsRecord>(OFFLINE_STORES.sections, {
@@ -176,7 +227,8 @@ export async function removeBookOffline(bookId: number): Promise<void> {
 
 export async function isBookSavedOffline(bookId: number): Promise<boolean> {
   const record = await readStore<OfflineBookRecord>(OFFLINE_STORES.books, bookId);
-  return Boolean(record?.isComplete);
+  if (!record?.isComplete) return false;
+  return Boolean(await getOfflineBookFile(bookId, record.primaryFormat, true));
 }
 
 export async function getOfflineBook(bookId: number): Promise<OfflineBookRecord | null> {
@@ -190,13 +242,17 @@ export async function getOfflineBookFile(
 ): Promise<OfflineBookFileRecord | null> {
   if (format) {
     const direct = await readStore<OfflineBookFileRecord>(OFFLINE_STORES.files, fileKey(bookId, format));
-    if (direct) return direct;
+    if (direct && isCurrentOfflineFile(direct)) return direct;
+    if (direct) await deleteStore(OFFLINE_STORES.files, direct.key);
   }
 
   if (!allowFallback) return null;
 
   const files = await readAllByIndex<OfflineBookFileRecord>(OFFLINE_STORES.files, 'bookId', bookId);
-  return files[0] ?? null;
+  const current = files.find(isCurrentOfflineFile) ?? null;
+  const staleKeys = files.filter((file) => !isCurrentOfflineFile(file)).map((file) => file.key);
+  if (staleKeys.length > 0) await deleteMany(OFFLINE_STORES.files, staleKeys);
+  return current;
 }
 
 export async function getOfflineSections(bookId: number): Promise<BookSection[] | null> {
@@ -205,9 +261,15 @@ export async function getOfflineSections(bookId: number): Promise<BookSection[] 
 }
 
 export async function listOfflineBooks(): Promise<OfflineBookRecord[]> {
-  const records = await readAllFromStore<OfflineBookRecord>(OFFLINE_STORES.books);
+  const [records, files] = await Promise.all([
+    readAllFromStore<OfflineBookRecord>(OFFLINE_STORES.books),
+    readAllFromStore<OfflineBookFileRecord>(OFFLINE_STORES.files),
+  ]);
+  const currentBookIds = new Set(files.filter(isCurrentOfflineFile).map((file) => file.bookId));
+  const staleKeys = files.filter((file) => !isCurrentOfflineFile(file)).map((file) => file.key);
+  if (staleKeys.length > 0) await deleteMany(OFFLINE_STORES.files, staleKeys);
   return records
-    .filter((record) => record.isComplete)
+    .filter((record) => record.isComplete && currentBookIds.has(record.bookId))
     .sort((a, b) => b.savedAt - a.savedAt);
 }
 
@@ -217,25 +279,23 @@ export async function getOfflineProgress(bookId: number): Promise<OfflineProgres
 
 export async function saveOfflineProgress(
   bookId: number,
-  progress: Partial<OfflineProgressRecord>,
+  progress: OfflineProgressInput,
   dirty = true,
 ): Promise<OfflineProgressRecord> {
-  if (!Number.isFinite(bookId)) {
+  if (!Number.isSafeInteger(bookId) || bookId <= 0) {
     throw new Error(`Invalid bookId for offline progress: ${bookId}`);
   }
 
-  const normalizedBookId = Math.trunc(bookId);
+  const normalizedBookId = bookId;
+  const normalized = normalizeProgress(progress);
   const record: OfflineProgressRecord = {
-    ...progress,
+    ...normalized,
     bookId: normalizedBookId,
-    cfi: progress.cfi ?? progress.locationCfi,
-    locationCfi: progress.locationCfi ?? progress.cfi,
-    updatedAt: Date.now(),
+    updatedAt: nextProgressUpdatedAt(),
     dirty,
   };
 
   await writeStore<OfflineProgressRecord>(OFFLINE_STORES.progress, record);
-  if (dirty) await enqueueProgressUpdate(normalizedBookId, record);
   if (dirty && typeof navigator !== 'undefined' && navigator.onLine) {
     flushOfflineSyncQueue().catch(() => {});
   }

@@ -6,6 +6,7 @@ import BookCoverPlaceholder from '@/components/BookCoverPlaceholder';
 import RawImage from '@/components/RawImage';
 import { formatOfflineSize } from '@/offline/offlineBookStore';
 import { getOfflineProgressPercent, type OfflineCatalogItem } from '@/offline/offlineCatalog';
+import { formatBookRating } from '@/utils/rating';
 
 const formatColors: Record<string, string> = {
   EPUB: 'badge-primary',
@@ -79,7 +80,7 @@ function OfflineBookCard({ item, viewMode, removing, onOpen, onRemove }: Offline
         <div className="card-body flex-row gap-4 p-4">
           <button
             type="button"
-            className="relative h-40 w-28 flex-shrink-0 overflow-hidden rounded text-left"
+            className="relative h-40 w-28 shrink-0 overflow-hidden rounded text-left"
             onClick={() => onOpen(item.record.bookId)}
           >
             <OfflineCover item={item} className="h-full w-full" />
@@ -122,7 +123,7 @@ function OfflineBookCard({ item, viewMode, removing, onOpen, onRemove }: Offline
           </button>
 
           <button
-            className="btn btn-ghost btn-square btn-sm flex-shrink-0 text-base-content/30 hover:bg-error/10 hover:text-error"
+            className="btn btn-ghost btn-square btn-sm shrink-0 text-base-content/30 hover:bg-error/10 hover:text-error"
             disabled={removing}
             onClick={() => onRemove(item.record.bookId)}
             title="Удалить локальную копию"
@@ -165,7 +166,7 @@ function OfflineBookCard({ item, viewMode, removing, onOpen, onRemove }: Offline
           {author ? <p className="line-clamp-1 text-xs text-base-content/60" title={author}>{author}</p> : null}
           <div className="flex items-center justify-between gap-1">
             <div className="flex min-w-0 items-center gap-1.5">
-              {book.year != null ? <span className="flex-shrink-0 text-[10px] text-base-content/50">{book.year}</span> : null}
+              {book.year != null ? <span className="shrink-0 text-[10px] text-base-content/50">{book.year}</span> : null}
               {primaryGenre ? (
                 <span className="truncate rounded bg-primary/10 px-1.5 py-0.5 text-[10px] text-primary">
                   {primaryGenre}
@@ -173,9 +174,9 @@ function OfflineBookCard({ item, viewMode, removing, onOpen, onRemove }: Offline
               ) : null}
             </div>
             {book.rating != null ? (
-              <span className="flex flex-shrink-0 items-center gap-0.5 text-[10px] text-warning">
+              <span className="flex shrink-0 items-center gap-0.5 text-[10px] text-warning">
                 <MdStar size={10} />
-                {book.rating}
+                {formatBookRating(book.rating)}
               </span>
             ) : null}
           </div>

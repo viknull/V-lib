@@ -81,9 +81,10 @@ export async function writeStore<T>(storeName: string, value: T): Promise<void> 
   const db = await openOfflineDb();
   return new Promise((resolve, reject) => {
     const tx = db.transaction(storeName, 'readwrite');
-    tx.objectStore(storeName).put(value);
+    const request = tx.objectStore(storeName).put(value);
     tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
+    request.onerror = () => reject(request.error ?? new Error(`Failed to write ${storeName}`));
+    tx.onabort = () => reject(tx.error ?? new Error(`Writing ${storeName} was aborted`));
   });
 }
 

@@ -27,8 +27,8 @@ export async function fetchOnlineReaderBootstrap(bookId: number): Promise<Reader
   };
 }
 
-export async function fetchBookMaterials(bookId: number): Promise<BookMaterial[]> {
-  const response = await fetch(`/api/books/${bookId}/materials`);
+export async function fetchBookMaterials(bookId: number, signal?: AbortSignal): Promise<BookMaterial[]> {
+  const response = await fetch(`/api/books/${bookId}/materials`, { signal });
   if (!response.ok) {
     throw new Error('Failed to load book materials');
   }

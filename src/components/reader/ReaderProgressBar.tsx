@@ -95,7 +95,7 @@ export default function ReaderProgressBar({ fraction, onSeek }: ReaderProgressBa
         }}
         onClick={handleClick}
       >
-        <span className="text-xs font-mono w-8 text-right tabular-nums flex-shrink-0 text-base-content/60 select-none">
+        <span className="text-xs font-mono w-8 text-right tabular-nums shrink-0 text-base-content/60 select-none">
           {pct}%
         </span>
         <input

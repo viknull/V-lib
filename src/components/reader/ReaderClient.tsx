@@ -64,6 +64,7 @@ export default function ReaderClient({ bookId, formatOverride, onBack }: ReaderC
         <DjvuViewer
           book={book}
           format={normalizedFormatOverride ?? undefined}
+          onBack={onBack}
           onProgress={handleProgress}
           onLoad={markReady}
         />
@@ -71,6 +72,7 @@ export default function ReaderClient({ bookId, formatOverride, onBack }: ReaderC
         <PdfViewer
           book={book}
           format={normalizedFormatOverride ?? undefined}
+          onBack={onBack}
           onProgress={handleProgress}
           onLoad={markReady}
         />
@@ -78,6 +80,7 @@ export default function ReaderClient({ bookId, formatOverride, onBack }: ReaderC
         <FoliateViewer
           book={book}
           format={normalizedFormatOverride ?? undefined}
+          onBack={onBack}
           onProgress={handleProgress}
           onLoad={markReady}
         />

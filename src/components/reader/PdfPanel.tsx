@@ -45,7 +45,7 @@ export default function PdfPanel({ viewRef }: PdfPanelProps) {
       {/* Режим прокрутки */}
       <div>
         <label className="label pb-1">
-          <span className="label-text font-medium">Режим просмотра</span>
+          <span className="text-sm font-medium">Режим просмотра</span>
         </label>
         <div className="flex gap-2">
           {SCROLL_MODES.map(({ value, label }) => (
@@ -63,7 +63,7 @@ export default function PdfPanel({ viewRef }: PdfPanelProps) {
       {/* Разворот страниц */}
       <div>
         <label className="label pb-1">
-          <span className="label-text font-medium">Разворот страниц</span>
+          <span className="text-sm font-medium">Разворот страниц</span>
         </label>
         <div className="flex gap-2">
           {SPREAD_MODES.map(({ value, label }) => (
@@ -81,7 +81,7 @@ export default function PdfPanel({ viewRef }: PdfPanelProps) {
       {/* Масштаб */}
       <div>
         <label className="label pb-1">
-          <span className="label-text font-medium">Масштаб</span>
+          <span className="text-sm font-medium">Масштаб</span>
         </label>
         <div className="flex flex-wrap gap-2">
           {ZOOM_PRESETS.map(({ value, label }) => (
@@ -114,7 +114,7 @@ export default function PdfPanel({ viewRef }: PdfPanelProps) {
       {/* Поворот */}
       <div>
         <label className="label pb-1">
-          <span className="label-text font-medium">Поворот страниц</span>
+          <span className="text-sm font-medium">Поворот страниц</span>
         </label>
         <div className="flex gap-2">
           {ROTATIONS.map((deg) => (
@@ -132,7 +132,7 @@ export default function PdfPanel({ viewRef }: PdfPanelProps) {
       {/* Яркость */}
       <div>
         <label className="label pb-1">
-          <span className="label-text font-medium">
+          <span className="text-sm font-medium">
             Яркость: {Math.round((pdfBrightness ?? 1) * 100)}%
           </span>
         </label>
@@ -155,7 +155,7 @@ export default function PdfPanel({ viewRef }: PdfPanelProps) {
       {/* Контраст */}
       <div>
         <label className="label pb-1">
-          <span className="label-text font-medium">
+          <span className="text-sm font-medium">
             Контраст: {Math.round((pdfContrast ?? 1) * 100)}%
           </span>
         </label>

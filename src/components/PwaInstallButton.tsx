@@ -23,15 +23,21 @@ export default function PwaInstallButton() {
   }, []);
 
   if (!canInstall) {
-    if (!status?.message || status.isStandalone) return null;
+    // Keep one navigation-row worth of space in server HTML and in every
+    // client state. PWA capability is only known after hydration; inserting a
+    // multi-line status block here used to shift the complete filter panel.
+    if (!status?.message || status.isStandalone) {
+      return <div className="h-11" aria-hidden="true" />;
+    }
 
     return (
-      <div className="flex w-full items-start gap-3 rounded-lg px-4 py-2.5 text-base-content/60">
-        <MdFileDownload className="mt-0.5 flex-shrink-0" size={20} />
-        <span className="min-w-0">
-          <span className="block font-medium">Установка недоступна</span>
-          <span className="mt-0.5 block text-xs leading-snug">{status.message}</span>
-        </span>
+      <div
+        className="flex h-11 w-full items-center gap-3 rounded-lg px-4 text-base-content/70"
+        title={status.message}
+      >
+        <MdFileDownload className="shrink-0" size={20} />
+        <span className="truncate font-medium">Установка недоступна</span>
+        <span className="sr-only">: {status.message}</span>
       </div>
     );
   }
@@ -52,7 +58,7 @@ export default function PwaInstallButton() {
 
   return (
     <button
-      className="flex w-full items-center gap-3 px-4 py-2.5 rounded-lg transition-colors hover:bg-base-200"
+      className="flex h-11 w-full items-center gap-3 px-4 rounded-lg transition-colors hover:bg-base-200"
       onClick={handleInstall}
     >
       <MdFileDownload size={20} />

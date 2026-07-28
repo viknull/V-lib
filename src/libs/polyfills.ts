@@ -3,7 +3,10 @@ import { DOMParser as XmlDomDOMParser } from '@xmldom/xmldom';
 import { Blob } from 'buffer';
 
 if (typeof globalThis.DOMParser === 'undefined') {
-  globalThis.DOMParser = XmlDomDOMParser;
+  // xmldom implements the DOM parsing surface used by server-side extractors,
+  // but its Document intentionally does not pretend to implement browser-only
+  // layout/navigation fields from lib.dom.d.ts.
+  globalThis.DOMParser = XmlDomDOMParser as unknown as typeof DOMParser;
 }
 
 if (!globalThis.URL.createObjectURL) {

@@ -1,131 +1,10 @@
 'use client';
 
-import { useEffect, useState, useCallback, useRef } from 'react';
+import { useEffect, useState, useCallback } from 'react';
 import { resolveReadingProgress } from '@/offline/bookAssetResolver';
-import { saveOfflineProgress } from '@/offline/offlineBookStore';
+import type { OfflineProgressInput } from '@/offline/types';
 
-interface ProgressTrackerProps {
-  bookId: number;
-  currentSectionIndex?: number;
-  fraction?: number;
-  locationCfi?: string;
-  scrollPosition?: number;
-  autoSave?: boolean;
-  onSave?: (progress: ReadingProgressData) => void;
-}
-
-interface ReadingProgressData {
-  cfi?: string;
-  locationCfi?: string; // API returns this field name
-  sectionId?: number;
-  sectionIndex?: number;
-  sectionHref?: string;
-  fraction?: number;
-  scrollPosition?: number;
-  isCompleted?: boolean;
-}
-
-/**
- * Компонент для отслеживания и сохранения прогресса чтения
- */
-export default function ProgressTracker({
-  bookId,
-  currentSectionIndex = 0,
-  fraction = 0,
-  locationCfi,
-  scrollPosition = 0,
-  autoSave = true,
-  onSave,
-}: ProgressTrackerProps) {
-  const initialProgress: ReadingProgressData = {
-    sectionIndex: currentSectionIndex,
-    fraction,
-    locationCfi,
-    scrollPosition,
-  };
-  const saveTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const progressRef = useRef<ReadingProgressData>(initialProgress);
-  const [progress, setProgress] = useState<ReadingProgressData>(initialProgress);
-
-  /**
-   * Сохранение прогресса на сервер
-   */
-  const saveProgress = useCallback((progressData: ReadingProgressData) => {
-    if (!autoSave) return;
-
-    if (saveTimeoutRef.current) {
-      clearTimeout(saveTimeoutRef.current);
-    }
-
-    saveTimeoutRef.current = setTimeout(async () => {
-      try {
-        await saveOfflineProgress(bookId, progressData);
-        onSave?.(progressData);
-      } catch (error) {
-        console.error('Error saving progress:', error);
-      }
-    }, 500);
-  }, [autoSave, bookId, onSave]);
-
-  useEffect(() => () => {
-    if (saveTimeoutRef.current) clearTimeout(saveTimeoutRef.current);
-  }, []);
-
-  /**
-   * Обновление прогресса
-   */
-  const updateProgress = useCallback((newProgress: Partial<ReadingProgressData>) => {
-    const updated = { ...progressRef.current, ...newProgress };
-    progressRef.current = updated;
-    setProgress(updated);
-    saveProgress(updated);
-  }, [saveProgress]);
-
-  /**
-   * Обновление при изменении пропсов
-   */
-  useEffect(() => {
-    updateProgress({
-      sectionIndex: currentSectionIndex,
-      fraction,
-      locationCfi,
-      scrollPosition,
-    });
-  }, [currentSectionIndex, fraction, locationCfi, scrollPosition, updateProgress]);
-
-  /**
-   * Сохранение при закрытии страницы
-   */
-  useEffect(() => {
-    const handleBeforeUnload = () => {
-      // Синхронное сохранение перед закрытием
-      navigator.sendBeacon(
-        `/api/books/${bookId}/progress`,
-        JSON.stringify(progress)
-      );
-    };
-
-    window.addEventListener('beforeunload', handleBeforeUnload);
-    return () => {
-      window.removeEventListener('beforeunload', handleBeforeUnload);
-    };
-  }, [bookId, progress]);
-
-  /**
-   * Периодическое сохранение (каждые 30 секунд)
-   */
-  useEffect(() => {
-    if (!autoSave) return;
-
-    const interval = setInterval(() => {
-      saveProgress(progress);
-    }, 30000);
-
-    return () => clearInterval(interval);
-  }, [autoSave, progress, saveProgress]);
-
-  return null; // Компонент не рендерит ничего, только логика
-}
+export type ReadingProgressData = OfflineProgressInput;
 
 /**
  * Хук для использования прогресса в компонентах
@@ -148,26 +27,14 @@ export function useProgressTracker(bookId: number) {
     }
   }, [bookId]);
 
-  /**
-   * Сохранение прогресса
-   */
-  const saveProgress = useCallback(async (progressData: ReadingProgressData) => {
-    try {
-      await saveOfflineProgress(bookId, progressData);
-    } catch (error) {
-      console.error('Error saving progress:', error);
-    }
-  }, [bookId]);
-
   useEffect(() => {
-    loadProgress();
+    void loadProgress();
   }, [loadProgress]);
 
   return {
     loading,
     progress,
     loadProgress,
-    saveProgress,
   };
 }
 
@@ -185,7 +52,12 @@ export function ProgressDisplay({
   totalSections?: number;
   isCompleted?: boolean;
 }) {
-  const percentage = Math.round((fraction || (currentSectionIndex + 1) / totalSections) * 100);
+  const normalizedFraction = Number.isFinite(fraction) && fraction > 0
+    ? fraction
+    : totalSections > 0
+      ? (currentSectionIndex + 1) / totalSections
+      : 0;
+  const percentage = Math.round(Math.min(1, Math.max(0, normalizedFraction)) * 100);
 
   return (
     <div className="flex items-center gap-3">
@@ -215,7 +87,7 @@ export function ReadingStats({
   totalSections: number;
   lastReadAt?: Date;
 }) {
-  const remaining = totalSections - currentSection - 1;
+  const remaining = Math.max(0, totalSections - currentSection - 1);
   
   return (
     <div className="stats shadow">

@@ -25,6 +25,8 @@ interface TreeNode {
   children: TreeNode[];
 }
 
+type MaterialsLoadStatus = 'idle' | 'loading' | 'loaded' | 'error';
+
 function buildTree(sections: BookSection[]): TreeNode[] {
   if (sections.length === 0) return [];
   const hasLevels = sections.some(s => s.level !== undefined && s.level > 0);
@@ -154,7 +156,9 @@ export default function TOCSidebar({
   const [tree, setTree]             = useState<TreeNode[]>([]);
   const [expandedIds, setExpandedIds] = useState<Set<number>>(new Set());
   const [materials, setMaterials]   = useState<BookMaterial[]>([]);
-  const [materialsLoading, setMaterialsLoading] = useState(false);
+  const [materialsStatus, setMaterialsStatus] = useState<MaterialsLoadStatus>('idle');
+  const [materialsBookId, setMaterialsBookId] = useState<number | null>(null);
+  const materialsAbortRef = useRef<AbortController | null>(null);
 
   // ── Audio state ─────────────────────────────────────────────────────────────
   const audioRef                          = useRef<HTMLAudioElement | null>(null);
@@ -261,15 +265,33 @@ export default function TOCSidebar({
   }, [bookId]);
 
   const loadMaterials = useCallback(async () => {
-    setMaterialsLoading(true);
+    materialsAbortRef.current?.abort();
+    const controller = new AbortController();
+    materialsAbortRef.current = controller;
+    setMaterialsBookId(bookId);
+    setMaterialsStatus('loading');
+
     try {
-      setMaterials(await fetchBookMaterials(bookId));
-    } catch {
-      // Materials are optional; keep the tab usable if loading fails.
+      const nextMaterials = await fetchBookMaterials(bookId, controller.signal);
+      if (materialsAbortRef.current !== controller) return;
+
+      setMaterials(nextMaterials);
+      setMaterialsStatus('loaded');
+    } catch (error) {
+      if (controller.signal.aborted || materialsAbortRef.current !== controller) return;
+
+      console.error('Error loading materials:', error);
+      setMaterialsStatus('error');
     } finally {
-      setMaterialsLoading(false);
+      if (materialsAbortRef.current === controller) {
+        materialsAbortRef.current = null;
+      }
     }
   }, [bookId]);
+
+  useEffect(() => () => {
+    materialsAbortRef.current?.abort();
+  }, []);
 
   useEffect(() => {
     if (propSections && propSections.length > 0) {
@@ -310,10 +332,11 @@ export default function TOCSidebar({
   }, [currentTocHref, currentSectionIndex, sections]);
 
   useEffect(() => {
-    if (tab === 'materials' && materials.length === 0 && !materialsLoading) {
+    // An empty list is a completed request, not a signal to fetch again.
+    if (tab === 'materials' && materialsBookId !== bookId) {
       void loadMaterials();
     }
-  }, [loadMaterials, materials.length, materialsLoading, tab]);
+  }, [bookId, loadMaterials, materialsBookId, tab]);
 
   const toggleExpanded = (index: number, e: React.MouseEvent) => {
     e.stopPropagation();
@@ -355,18 +378,18 @@ export default function TOCSidebar({
           >
             {hasChildren ? (
               <button
-                className={`w-5 h-5 flex items-center justify-center rounded flex-shrink-0 ${isCurrent ? 'text-primary-content' : 'text-base-content/50 hover:text-base-content'}`}
+                className={`w-5 h-5 flex items-center justify-center rounded shrink-0 ${isCurrent ? 'text-primary-content' : 'text-base-content/50 hover:text-base-content'}`}
                 onClick={(e) => toggleExpanded(section.index, e)}
               >
                 {isExpanded ? <MdExpandLess size={16} /> : <MdExpandMore size={16} />}
               </button>
             ) : (
-              <span className="w-5 h-5 flex-shrink-0" />
+              <span className="w-5 h-5 shrink-0" />
             )}
             <span className={`flex-1 text-sm leading-snug ${level === 0 ? 'font-medium' : ''}`}>
               {section.title || `Глава ${section.index + 1}`}
             </span>
-            {isCurrent && <span className="w-2 h-2 rounded-full bg-primary-content flex-shrink-0" />}
+            {isCurrent && <span className="w-2 h-2 rounded-full bg-primary-content shrink-0" />}
           </div>
           {hasChildren && isExpanded && <div>{renderNodes(children, depth + 1)}</div>}
         </div>
@@ -377,10 +400,21 @@ export default function TOCSidebar({
   // ── Render materials ──────────────────────────────────────────────────────────
 
   const renderMaterials = () => {
-    if (materialsLoading) {
+    if (materialsBookId !== bookId || materialsStatus === 'idle' || materialsStatus === 'loading') {
       return (
         <div className="flex justify-center items-center py-8">
           <span className="loading loading-spinner" />
+        </div>
+      );
+    }
+    if (materialsStatus === 'error') {
+      return (
+        <div className="text-center py-8 px-4 text-base-content/60">
+          <MdAttachFile size={48} className="mx-auto mb-2 opacity-50" />
+          <p className="text-sm mb-3">Не удалось загрузить материалы</p>
+          <button className="btn btn-sm btn-outline" onClick={() => void loadMaterials()}>
+            Повторить
+          </button>
         </div>
       );
     }
@@ -471,7 +505,7 @@ export default function TOCSidebar({
       <aside className={`fixed top-0 left-0 h-full bg-base-100 shadow-xl z-50 flex flex-col w-80 transition-transform duration-300 ${isOpen ? 'translate-x-0' : '-translate-x-full'}`}>
         {/* Header */}
         <div className="h-14 flex items-center justify-between px-4 border-b border-base-200 shrink-0">
-          <div className="tabs tabs-bordered tabs-sm">
+          <div className="tabs tabs-border tabs-sm">
             <button className={`tab${tab === 'toc' ? ' tab-active' : ''}`} onClick={() => setTab('toc')}>
               Содержание
             </button>
