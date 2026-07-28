@@ -1,34 +1,48 @@
-import { createWriteStream } from 'fs';
+import { writeFileSync } from 'fs';
 import type { ImportedBook } from '../importers/types';
 import type { DupMatch } from './fastDedup';
+import type { StrongDuplicateReason } from './dedupPolicy';
 
-const REASON_LABELS: Record<string, string> = {
+const REASON_LABELS: Record<StrongDuplicateReason, string> = {
+  physical_file_identity: 'Один физический файл в локальном хранилище',
+  periodical_issue: 'Одинаковый выпуск периодики',
   inpx_lib_id: 'Одинаковый LibId в INPX',
+  filesystem_work_key: 'Одинаковая папка и имя файла без расширения',
   md5: 'Совпадение MD5 хеша файла',
   isbn: 'Совпадение ISBN',
   flib_id: 'Совпадение Flib ID',
   libgen_id: 'Совпадение LibGen ID',
-  cover_md5: 'Совпадение MD5 обложки',
-  filename: 'Совпадение имени файла',
   title_author: 'Совпадение названия и автора',
-  title_year: 'Совпадение названия и года',
 };
 
 export class DupLogger {
-  private stream: ReturnType<typeof createWriteStream>;
   private count = 0;
+  private finished = false;
+  private readonly counts = new Map<StrongDuplicateReason, number>();
+  private readonly samples: string[] = [];
+  private routineInpxSamples = 0;
 
-  constructor(logPath: string) {
-    this.stream = createWriteStream(logPath, { encoding: 'utf-8' });
-    this.stream.write('# Лог дубликатов импорта\n');
-    this.stream.write(`# ${new Date().toLocaleString('ru')}\n`);
-    this.stream.write('#\n');
-    this.stream.write('# Формат: НОВЫЙ_ФАЙЛ  <-->  СУЩЕСТВУЮЩИЙ (причина)\n');
-    this.stream.write('#' + '─'.repeat(99) + '\n\n');
+  private readonly sampleLimit: number;
+  private readonly inpxSampleLimit: number;
+
+  constructor(private readonly logPath: string) {
+    this.sampleLimit = parseLimit(process.env.BOOKLIB_DUP_LOG_SAMPLES, 1000);
+    this.inpxSampleLimit = parseLimit(process.env.BOOKLIB_DUP_LOG_INPX_SAMPLES, 25);
   }
 
   log(newBook: ImportedBook, match: DupMatch): void {
     this.count++;
+    this.counts.set(match.reason, (this.counts.get(match.reason) ?? 0) + 1);
+
+    // Exact INPX identities are routine during a record-hash backfill. Keep a
+    // small diagnostic sample instead of producing a 100+ MB line-per-book log.
+    if (match.reason === 'inpx_lib_id') {
+      if (this.routineInpxSamples >= this.inpxSampleLimit) return;
+      this.routineInpxSamples++;
+    } else if (this.samples.length >= this.sampleLimit) {
+      return;
+    }
+
     const newName = `${newBook.authors?.[0] || '?'} — ${newBook.title}`;
     const oldName = match.title;
     const reason = REASON_LABELS[match.reason] || match.reason;
@@ -37,22 +51,56 @@ export class DupLogger {
     if (match.reason === 'inpx_lib_id') {
       const meta = newBook.sourceMetadata;
       extra = ` [libId=${meta?.libId}, folder=${meta?.folder}, format=${newBook.format}]`;
+    } else if (match.reason === 'filesystem_work_key') {
+      const meta = newBook.sourceMetadata;
+      extra = ` [workKey=${meta?.filesystemWorkKey}, format=${newBook.format}]`;
+    } else if (match.reason === 'physical_file_identity') {
+      const physical = newBook.sourceMetadata?.physicalFileIdentity;
+      extra = ` [storage=${physical?.storageKey}, path=${physical?.relativePathKey}]`;
+    } else if (match.reason === 'periodical_issue') {
+      const periodical = newBook.sourceMetadata?.periodicalDetection;
+      extra = ` [${periodical?.periodicalCode}/${periodical?.editionKey || 'default'}/${periodical?.issueKey}]`;
     } else if (match.reason === 'md5') {
       extra = ` [md5=${newBook.md5}]`;
     } else if (match.reason === 'isbn') {
       extra = ` [isbn=${newBook.isbn}]`;
-    } else if (match.reason === 'cover_md5') {
-      extra = ` [coverMd5=${newBook.sourceMetadata?.coverMd5}]`;
     }
 
-    this.stream.write(
-      `${newName}  <-->  ${oldName}  |  ${reason}${extra}\n`
-    );
+    this.samples.push(`${newName}  <-->  ${oldName}  |  ${reason}${extra}`);
   }
 
   finish(): number {
-    this.stream.write(`\n# Итого дубликатов: ${this.count}\n`);
-    this.stream.end();
+    if (this.finished) return this.count;
+    this.finished = true;
+    if (this.count === 0) return 0;
+
+    const summary = [...this.counts.entries()]
+      .sort((left, right) => right[1] - left[1])
+      .map(([reason, count]) => `#   ${REASON_LABELS[reason]}: ${count.toLocaleString('ru')}`);
+    const body = [
+      '# Лог дубликатов импорта',
+      `# ${new Date().toLocaleString('ru')}`,
+      '#',
+      `# Итого дубликатов: ${this.count.toLocaleString('ru')}`,
+      ...summary,
+      `# Подробных примеров: ${this.samples.length.toLocaleString('ru')}`,
+      '#',
+      '# Формат: НОВЫЙ_ФАЙЛ  <-->  СУЩЕСТВУЮЩИЙ (причина)',
+      '#' + '─'.repeat(99),
+      '',
+      ...this.samples,
+      '',
+    ].join('\n');
+    try {
+      writeFileSync(this.logPath, body, 'utf-8');
+    } catch (error) {
+      console.warn(`[DupLogger] failed to write ${this.logPath}:`, error);
+    }
     return this.count;
   }
+}
+
+function parseLimit(value: string | undefined, fallback: number): number {
+  const parsed = Number.parseInt(value ?? '', 10);
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : fallback;
 }

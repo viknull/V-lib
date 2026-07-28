@@ -8,25 +8,51 @@ export const AUTHOR_SEPARATOR = ':';
 export const NAME_SEPARATOR = ',';
 
 /**
- * Field order in standard INPX .inp files.
- * AUTHOR;GENRE;TITLE;SERIES;SERNO;FILE;SIZE;LIBID;DEL;EXT;DATE;LANG;LIBRATE;KEYWORDS;...
+ * Current standard field order. `structure.info` is authoritative when it is
+ * present; this constant is used by exports and as a safe fallback for modern
+ * files whose metadata entry is missing.
  */
-export const FIELD_NAMES = [
-  'authors',    // 0
-  'genres',     // 1
-  'title',      // 2
-  'series',     // 3
-  'seriesNumber', // 4
-  'fileName',   // 5
-  'size',       // 6
-  'libId',      // 7
-  'isDeleted',  // 8
-  'extension',  // 9
-  'date',       // 10
-  'language',   // 11
-  'rate',       // 12
-  'keywords',   // 13
-  'year',       // 14  (may be absent in older formats)
-  'sourceLib',  // 15
-  'insideNo',   // 16
+export const STANDARD_INPX_FIELDS = [
+  'AUTHOR',
+  'GENRE',
+  'TITLE',
+  'SERIES',
+  'SERNO',
+  'FILE',
+  'SIZE',
+  'LIBID',
+  'DEL',
+  'EXT',
+  'DATE',
+  'INSNO',
+  'LANG',
+  'LIBRATE',
+  'KEYWORDS',
+  'YEAR',
+  'SOURCELIB',
 ] as const;
+
+/** Legacy layout produced/consumed by older versions of book-lib. */
+export const LEGACY_INPX_FIELDS = [
+  'AUTHOR',
+  'GENRE',
+  'TITLE',
+  'SERIES',
+  'SERNO',
+  'FILE',
+  'SIZE',
+  'LIBID',
+  'DEL',
+  'EXT',
+  'DATE',
+  'LANG',
+  'LIBRATE',
+  'KEYWORDS',
+  'YEAR',
+  'SOURCELIB',
+  'INSNO',
+] as const;
+
+export const INPX_STRUCTURE_INFO = `${STANDARD_INPX_FIELDS.join(';')};`;
+
+export type InpxFieldName = typeof STANDARD_INPX_FIELDS[number];

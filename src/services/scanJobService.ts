@@ -1,3 +1,4 @@
+import { getDb } from '@/libs/database';
 import { adminJobService } from './adminJobService';
 import type { AdminJob, FilesystemScanJobPayload, FilesystemScanJobResult } from '@/types/admin';
 
@@ -107,6 +108,34 @@ export const scanJobService = {
     return this.listByLibrary(libraryId, 1)[0];
   },
 
+  getLatestByLibraries(libraryIds: number[]): Map<number, ScanJob> {
+    const uniqueIds = [...new Set(libraryIds.filter((id) => Number.isSafeInteger(id) && id > 0))];
+    if (uniqueIds.length === 0) return new Map();
+    const db = getDb();
+    const placeholders = uniqueIds.map(() => '?').join(', ');
+    const rows = db.prepare(`
+      SELECT *
+      FROM (
+        SELECT
+          aj.*,
+          CAST(json_extract(aj.payload_json, '$.libraryId') AS INTEGER) AS scan_library_id,
+          ROW_NUMBER() OVER (
+            PARTITION BY CAST(json_extract(aj.payload_json, '$.libraryId') AS INTEGER)
+            ORDER BY aj.created_at DESC, aj.id DESC
+          ) AS library_job_rank
+        FROM admin_jobs aj
+        WHERE aj.kind = 'filesystem_scan'
+          AND CAST(json_extract(aj.payload_json, '$.libraryId') AS INTEGER) IN (${placeholders})
+      ) ranked
+      WHERE library_job_rank = 1
+    `).all(...uniqueIds) as Array<Record<string, any> & { scan_library_id: number }>;
+
+    return new Map(rows.map((row) => {
+      const mapped = mapAdminScanJob(mapAdminJobCompat(row));
+      return [row.scan_library_id, mapped];
+    }));
+  },
+
   listByLibrary(libraryId: number, limit = 20): ScanJob[] {
     return adminJobService
       .listJobs('filesystem_scan', Math.max(200, limit))
@@ -156,6 +185,32 @@ export const scanJobService = {
     });
   },
 };
+
+function mapAdminJobCompat(row: Record<string, any>): AdminJob {
+  return {
+    id: row.id,
+    kind: row.kind,
+    status: row.status,
+    payload: parseJsonOrNull(row.payload_json),
+    result: parseJsonOrNull(row.result_json),
+    totalItems: row.total_items,
+    processedItems: row.processed_items,
+    errorLog: row.error_log,
+    currentStage: row.current_stage || undefined,
+    startedAt: row.started_at,
+    completedAt: row.completed_at,
+    createdAt: row.created_at,
+  } as AdminJob;
+}
+
+function parseJsonOrNull(raw: unknown): unknown {
+  if (typeof raw !== 'string' || raw.length === 0) return null;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
 
 function emptyResult(): FilesystemScanJobResult {
   return {

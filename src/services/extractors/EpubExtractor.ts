@@ -1,5 +1,7 @@
 import { BaseMetadataExtractor, BookMetadata, ExtractOptions } from './BaseExtractor';
 import { makeZipLoader } from '@/utils/zipLoader';
+import { runtimeChildPath, runtimeFileExists } from '@/libs/runtimeFileAccess';
+import { extractVerifiedIsbn } from './isbn';
 
 /**
  * Экстрактор метаданных для формата EPUB
@@ -58,7 +60,8 @@ export class EpubExtractor extends BaseMetadataExtractor {
         genres: dc.subjects,
         description: this.stripTags(dc.description),
         date: this.parseDate(dc.date),
-        language: dc.language || 'ru',
+        isbn: extractVerifiedIsbn(dc.identifiers),
+        language: dc.language || '',
         publisher: dc.publisher,
         series: dc.series,
         seriesIndex: dc.seriesIndex,
@@ -87,6 +90,7 @@ export class EpubExtractor extends BaseMetadataExtractor {
     date: string;
     language: string;
     publisher: string;
+    identifiers: string[];
     series: string;
     seriesIndex: number | undefined;
   } {
@@ -100,6 +104,7 @@ export class EpubExtractor extends BaseMetadataExtractor {
         date: '',
         language: '',
         publisher: '',
+        identifiers: [],
         series: '',
         seriesIndex: undefined,
       };
@@ -162,6 +167,7 @@ export class EpubExtractor extends BaseMetadataExtractor {
       date: getDcTag('date'),
       language: getDcTag('language'),
       publisher: getDcTag('publisher'),
+      identifiers: getDcTags('identifier'),
       series,
       seriesIndex,
     };
@@ -215,12 +221,9 @@ export class EpubExtractor extends BaseMetadataExtractor {
    * Проверить существует ли обложка в coversPath с любым расширением
    */
   private _resolveCoverFile(baseName: string, coversPath: string): string | null {
-    const { existsSync } = require('fs');
-    const { join } = require('path');
-
     for (const ext of ['jpg', 'jpeg', 'png', 'webp']) {
-      const filePath = join(coversPath, `${baseName}.${ext}`);
-      if (existsSync(filePath)) return filePath;
+      const filePath = runtimeChildPath(coversPath, `${baseName}.${ext}`);
+      if (runtimeFileExists(filePath)) return filePath;
     }
     return null;
   }
@@ -232,11 +235,10 @@ export class EpubExtractor extends BaseMetadataExtractor {
     if (!coversPath) return undefined;
 
     const { writeFileSync, mkdirSync, existsSync } = require('fs');
-    const { join } = require('path');
 
     try {
       if (!existsSync(coversPath)) mkdirSync(coversPath, { recursive: true });
-      const filePath = join(coversPath, coverFileName);
+      const filePath = runtimeChildPath(coversPath, coverFileName);
       const arrayBuffer = await blob.arrayBuffer();
       const buffer = Buffer.from(new Uint8Array(arrayBuffer));
       writeFileSync(filePath, buffer);

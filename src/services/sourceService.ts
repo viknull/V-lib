@@ -2,7 +2,7 @@ import { getDb } from '@/libs/database';
 import type {
   Source, SourceType, SourceConfig, SourceStatus,
   FilesystemSourceConfig, InpxSourceConfig, MysqlSourceConfig, CatalogDbSourceConfig,
-  ImportJob,
+  ImportJob, InpxInpCache, InpxInpCheckpoint,
 } from '@/types/library';
 import { existsSync } from 'fs';
 
@@ -32,6 +32,7 @@ function mapJob(row: any): ImportJob {
     totalItems: row.total_items,
     processedItems: row.processed_items,
     added: row.added,
+    removed: row.removed ?? 0,
     updated: row.updated,
     duplicates: row.duplicates,
     errors: row.errors,
@@ -77,6 +78,7 @@ function validateConfig(type: SourceType, config: SourceConfig): string[] {
       if (!c.db_path) errors.push('db_path is required');
       else if (!existsSync(c.db_path)) errors.push(`db_path not found: ${c.db_path}`);
       if (!c.books_path) errors.push('books_path is required');
+      else if (!existsSync(c.books_path)) errors.push(`books_path not found: ${c.books_path}`);
       break;
     }
     case 'upload':
@@ -170,6 +172,15 @@ export const sourceService = {
     db.prepare(`UPDATE sources SET ${fields.join(', ')} WHERE id = ?`).run(...values);
   },
 
+  countLinkedBooks(sourceId: number): number {
+    const db = getDb();
+    return (db.prepare(`
+      SELECT COUNT(DISTINCT book_id) AS count
+      FROM book_files
+      WHERE source_id = ?
+    `).get(sourceId) as { count: number }).count;
+  },
+
   // ─── Import jobs ────────────────────────────────────────────────────────
 
   createJob(sourceId: number): ImportJob {
@@ -202,6 +213,7 @@ export const sourceService = {
     if (updates.totalItems != null) { fields.push('total_items = ?'); values.push(updates.totalItems); }
     if (updates.processedItems != null) { fields.push('processed_items = ?'); values.push(updates.processedItems); }
     if (updates.added != null) { fields.push('added = ?'); values.push(updates.added); }
+    if (updates.removed != null) { fields.push('removed = ?'); values.push(updates.removed); }
     if (updates.updated != null) { fields.push('updated = ?'); values.push(updates.updated); }
     if (updates.duplicates != null) { fields.push('duplicates = ?'); values.push(updates.duplicates); }
     if (updates.errors != null) { fields.push('errors = ?'); values.push(updates.errors); }
@@ -216,6 +228,44 @@ export const sourceService = {
   },
 
   // ─── INPX cache ─────────────────────────────────────────────────────────
+
+  createInpxRecordHashLookup(sourceId: number): (folder: string, libId: string) => string | null {
+    const db = getDb();
+    const statement = db.prepare(`
+      SELECT lib_id AS libId, record_hash AS recordHash
+      FROM book_source_inpx_records
+      WHERE source_id = ?
+        AND IFNULL(folder, '') = ?
+      UNION ALL
+      SELECT summary.lib_id AS libId, summary.record_hash AS recordHash
+      FROM book_source_inpx summary
+      WHERE summary.source_id = ?
+        AND IFNULL(summary.folder, '') = ?
+        AND NOT EXISTS (
+          SELECT 1 FROM book_source_inpx_records exact
+          WHERE exact.source_id = summary.source_id
+            AND IFNULL(exact.folder, '') = IFNULL(summary.folder, '')
+            AND exact.lib_id = summary.lib_id
+        )
+    `);
+    let activeFolder: string | null = null;
+    let activeHashes = new Map<string, string>();
+    return (folder, libId) => {
+      const normalizedFolder = folder || '';
+      if (activeFolder !== normalizedFolder) {
+        activeFolder = normalizedFolder;
+        activeHashes = new Map(
+          (statement.all(sourceId, normalizedFolder, sourceId, normalizedFolder) as Array<{
+            libId: string;
+            recordHash: string | null;
+          }>)
+            .filter((row): row is { libId: string; recordHash: string } => Boolean(row.recordHash))
+            .map((row) => [String(row.libId), row.recordHash]),
+        );
+      }
+      return activeHashes.get(String(libId)) ?? null;
+    };
+  },
 
   _inpxCacheFKFixed: false,
 
@@ -240,14 +290,43 @@ export const sourceService = {
             inp_filename     TEXT NOT NULL,
             content_hash     TEXT NOT NULL,
             book_count       INTEGER DEFAULT 0,
+            entry_path       TEXT,
+            entry_crc32      INTEGER,
+            compressed_size  INTEGER,
+            uncompressed_size INTEGER,
+            pipeline_version INTEGER NOT NULL DEFAULT 0,
+            structure_hash   TEXT,
+            status           TEXT NOT NULL DEFAULT 'completed',
+            error_count      INTEGER NOT NULL DEFAULT 0,
+            last_job_id      INTEGER,
             last_imported_at TEXT,
             UNIQUE(source_id, inp_filename),
             FOREIGN KEY (source_id) REFERENCES sources(id) ON DELETE CASCADE
           )
         `);
+        const oldColumns = new Set(
+          (db.prepare(`PRAGMA table_info(inpx_inp_cache)`).all() as { name: string }[])
+            .map((column) => column.name),
+        );
+        const oldValue = (column: string, fallback: string) => oldColumns.has(column) ? column : fallback;
         db.exec(`
-          INSERT OR IGNORE INTO inpx_inp_cache_v2 (id, source_id, inp_filename, content_hash, book_count, last_imported_at)
-          SELECT id, source_id, inp_filename, content_hash, book_count, last_imported_at
+          INSERT OR IGNORE INTO inpx_inp_cache_v2 (
+            id, source_id, inp_filename, content_hash, book_count,
+            entry_path, entry_crc32, compressed_size, uncompressed_size,
+            pipeline_version, structure_hash, status, error_count, last_job_id, last_imported_at
+          )
+          SELECT
+            id, source_id, inp_filename, content_hash, book_count,
+            ${oldValue('entry_path', 'NULL')},
+            ${oldValue('entry_crc32', 'NULL')},
+            ${oldValue('compressed_size', 'NULL')},
+            ${oldValue('uncompressed_size', 'NULL')},
+            ${oldValue('pipeline_version', '0')},
+            ${oldValue('structure_hash', 'NULL')},
+            ${oldValue('status', "'completed'")},
+            ${oldValue('error_count', '0')},
+            ${oldValue('last_job_id', 'NULL')},
+            last_imported_at
           FROM inpx_inp_cache
         `);
         db.exec(`DROP TABLE inpx_inp_cache`);
@@ -260,21 +339,69 @@ export const sourceService = {
     }
   },
 
-  getInpxCache(sourceId: number): { inpFilename: string; contentHash: string }[] {
+  getInpxCache(sourceId: number): InpxInpCache[] {
+    this._ensureInpxCacheFK();
     const db = getDb();
     return db.prepare(`
-      SELECT inp_filename as inpFilename, content_hash as contentHash FROM inpx_inp_cache WHERE source_id = ?
-    `).all(sourceId) as any[];
+      SELECT
+        id,
+        source_id AS sourceId,
+        inp_filename AS inpFilename,
+        content_hash AS contentHash,
+        book_count AS bookCount,
+        entry_path AS entryPath,
+        entry_crc32 AS entryCrc32,
+        compressed_size AS compressedSize,
+        uncompressed_size AS uncompressedSize,
+        pipeline_version AS pipelineVersion,
+        structure_hash AS structureHash,
+        status,
+        error_count AS errorCount,
+        last_job_id AS lastJobId,
+        last_imported_at AS lastImportedAt
+      FROM inpx_inp_cache
+      WHERE source_id = ?
+    `).all(sourceId) as InpxInpCache[];
   },
 
-  upsertInpxCache(sourceId: number, inpFilename: string, contentHash: string, bookCount: number): void {
+  upsertInpxCache(sourceId: number, checkpoint: InpxInpCheckpoint): void {
     this._ensureInpxCacheFK();
     const db = getDb();
     db.prepare(`
-      INSERT INTO inpx_inp_cache (source_id, inp_filename, content_hash, book_count, last_imported_at)
-      VALUES (?, ?, ?, ?, datetime('now'))
+      INSERT INTO inpx_inp_cache (
+        source_id, inp_filename, content_hash, book_count,
+        entry_path, entry_crc32, compressed_size, uncompressed_size,
+        pipeline_version, structure_hash, status, error_count, last_job_id, last_imported_at
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
       ON CONFLICT(source_id, inp_filename)
-      DO UPDATE SET content_hash = excluded.content_hash, book_count = excluded.book_count, last_imported_at = excluded.last_imported_at
-    `).run(sourceId, inpFilename, contentHash, bookCount);
+      DO UPDATE SET
+        content_hash = excluded.content_hash,
+        book_count = excluded.book_count,
+        entry_path = excluded.entry_path,
+        entry_crc32 = excluded.entry_crc32,
+        compressed_size = excluded.compressed_size,
+        uncompressed_size = excluded.uncompressed_size,
+        pipeline_version = excluded.pipeline_version,
+        structure_hash = excluded.structure_hash,
+        status = excluded.status,
+        error_count = excluded.error_count,
+        last_job_id = excluded.last_job_id,
+        last_imported_at = excluded.last_imported_at
+    `).run(
+      sourceId,
+      checkpoint.inpFilename,
+      checkpoint.contentHash,
+      checkpoint.bookCount,
+      checkpoint.entryPath,
+      checkpoint.entryCrc32,
+      checkpoint.compressedSize,
+      checkpoint.uncompressedSize,
+      checkpoint.pipelineVersion,
+      checkpoint.structureHash,
+      checkpoint.errorCount > 0 ? 'completed_with_errors' : 'completed',
+      checkpoint.errorCount,
+      checkpoint.lastJobId,
+    );
   },
 };

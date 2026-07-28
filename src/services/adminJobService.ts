@@ -95,6 +95,16 @@ export const adminJobService = {
     db.prepare(`UPDATE admin_jobs SET ${fields.join(', ')} WHERE id = ?`).run(...values);
   },
 
+  /** Claim a queued job without resurrecting one cancelled before worker startup. */
+  claimPendingJob(jobId: number, startedAt = Math.floor(Date.now() / 1000)): boolean {
+    const db = getDb();
+    return db.prepare(`
+      UPDATE admin_jobs
+      SET status = 'running', started_at = ?
+      WHERE id = ? AND status = 'pending'
+    `).run(startedAt, jobId).changes > 0;
+  },
+
   cancelJob(jobId: number): boolean {
     const db = getDb();
     const row = db.prepare(`

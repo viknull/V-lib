@@ -1,10 +1,13 @@
 import { getDb } from '@/libs/database';
-import { bookService } from '@/services/bookService';
+import { bookService, invalidateFiltersCache } from '@/services/bookService';
+import { bookFileService } from '@/services/bookFileService';
 import { metadataService } from '@/services/metadataService';
+import { cleanBookTitle, normalizeBookMetadata } from '@/services/metadata/metadataNormalizer';
 import { scanJobService } from '@/services/scanJobService';
+import { sourceService } from '@/services/sourceService';
 import { hashFile, getDataDir } from '@/utils/fileUtils';
 import { readdirSync, statSync, existsSync } from 'fs';
-import { join, relative, sep } from 'path';
+import { basename, join, relative, resolve, sep } from 'path';
 import { writeFile, mkdir } from 'fs/promises';
 import type { ExtractOptions } from '@/services/extractors/BaseExtractor';
 
@@ -41,16 +44,21 @@ interface ScanStats {
   errorLog: string[];
 }
 
-/** Recursively walks rootPath, collecting book files up to maxDepth levels deep. */
-function collectFiles(dir: string, maxDepth = 10, depth = 0): FileEntry[] {
-  if (depth > maxDepth) return [];
-  const entries: FileEntry[] = [];
+const SCAN_DB_BATCH_SIZE = 500;
+
+/**
+ * Produces supported files without retaining the directory tree in JavaScript.
+ * A large library used to build a FileEntry[] and then another Set of the same
+ * paths before importing anything, which could exhaust the Node heap.
+ */
+function* walkBookFiles(dir: string, maxDepth = 10, depth = 0): Generator<FileEntry> {
+  if (depth > maxDepth) return;
 
   let items: string[];
   try {
     items = readdirSync(dir);
   } catch {
-    return [];
+    return;
   }
 
   for (const item of items) {
@@ -69,20 +77,108 @@ function collectFiles(dir: string, maxDepth = 10, depth = 0): FileEntry[] {
     if (st.isSymbolicLink()) continue;
 
     if (st.isDirectory()) {
-      entries.push(...collectFiles(absPath, maxDepth, depth + 1));
+      yield* walkBookFiles(absPath, maxDepth, depth + 1);
     } else if (st.isFile()) {
       const ext = item.split('.').pop()?.toLowerCase() || '';
       if (BOOK_EXTENSIONS.has(ext)) {
-        entries.push({
+        yield {
           absPath,
           mtime: Math.floor(st.mtimeMs / 1000),
           size: st.size,
-        });
+        };
       }
     }
   }
+}
 
-  return entries;
+function scanStageSchemaName(jobId: number): string {
+  if (!Number.isSafeInteger(jobId) || jobId < 1) {
+    throw new Error('Invalid scan job id');
+  }
+  // Only an integer generated above becomes part of SQL, so this identifier
+  // cannot be influenced by a request value.
+  return `scan_stage_${jobId}`;
+}
+
+/**
+ * Stores discovered paths in a per-scan temporary database file rather than
+ * the V8 heap. The primary connection has temp_store=MEMORY for normal app
+ * queries, therefore a TEMP TABLE here would still grow the process memory.
+ */
+function stageFilesForScan(
+  db: ReturnType<typeof getDb>,
+  stageSchema: string,
+  rootAbsPath: string,
+): number {
+  // SQLite creates an automatically cleaned-up on-disk database for an empty
+  // filename. ATTACH keeps that storage independent of the app's temp_store
+  // setting and allows concurrent scans to use their own schema.
+  db.prepare(`ATTACH DATABASE ? AS ${stageSchema}`).run('');
+  db.exec(`
+    CREATE TABLE ${stageSchema}.files (
+      file_path TEXT PRIMARY KEY,
+      file_mtime INTEGER NOT NULL,
+      file_size INTEGER NOT NULL
+    ) WITHOUT ROWID
+  `);
+
+  const insertFile = db.prepare(`
+    INSERT INTO ${stageSchema}.files (file_path, file_mtime, file_size)
+    VALUES (?, ?, ?)
+  `);
+  const insertBatch = db.transaction((batch: FileEntry[]) => {
+    for (const file of batch) insertFile.run(file.absPath, file.mtime, file.size);
+  });
+
+  let total = 0;
+  let batch: FileEntry[] = [];
+  for (const file of walkBookFiles(rootAbsPath)) {
+    batch.push(file);
+    total++;
+    if (batch.length === SCAN_DB_BATCH_SIZE) {
+      insertBatch(batch);
+      batch = [];
+    }
+  }
+  if (batch.length > 0) insertBatch(batch);
+
+  return total;
+}
+
+function sameFilesystemPath(left: string, right: string): boolean {
+  const normalizedLeft = resolve(left);
+  const normalizedRight = resolve(right);
+  return process.platform === 'win32'
+    ? normalizedLeft.toLowerCase() === normalizedRight.toLowerCase()
+    : normalizedLeft === normalizedRight;
+}
+
+/**
+ * Legacy directory scans predate the sources table, but book_files now
+ * requires a source. Reuse a matching filesystem source or register one for
+ * this root so scanner-created records are readable and safe to serve.
+ */
+function getOrCreateScanSourceId(rootAbsPath: string): number {
+  const rootPath = resolve(rootAbsPath);
+  const existing = sourceService.findAll('filesystem').find((source) => {
+    const configuredPath = (source.config as { root_path?: unknown }).root_path;
+    return typeof configuredPath === 'string' && sameFilesystemPath(configuredPath, rootPath);
+  });
+  if (existing) return existing.id;
+
+  const result = sourceService.create('filesystem', `Library scan: ${basename(rootPath)}`, {
+    root_path: rootPath,
+    recursive: true,
+  });
+  if (!result.source) {
+    throw new Error(`Could not register filesystem scan source: ${result.errors?.join(', ') || 'unknown error'}`);
+  }
+  return result.source.id;
+}
+
+function restoreScannedBook(db: ReturnType<typeof getDb>, bookId: number): boolean {
+  return db.prepare(`UPDATE books SET deleted_at = NULL WHERE id = ? AND deleted_at IS NOT NULL`)
+    .run(bookId).changes > 0;
 }
 
 /**
@@ -160,48 +256,80 @@ function ensureUniqueSlug(
 export async function runScan(jobId: number, libraryId: number, rootAbsPath: string, coversPath?: string): Promise<void> {
   const db = getDb();
   const stats: ScanStats = { added: 0, updated: 0, moved: 0, removed: 0, errors: 0, errorLog: [] };
+  let stageSchema: string | null = null;
+  let hasAttachedStage = false;
+  let scanCompleted = false;
 
   try {
-    // ── Phase 1: Collect files ──────────────────────────────────────────────
-    const files = collectFiles(rootAbsPath);
-    scanJobService.setTotal(jobId, files.length);
+    // ── Phase 1: Stage files ────────────────────────────────────────────────
+    // Keep paths and stat data in SQLite, not in two large JavaScript arrays.
+    stageSchema = scanStageSchemaName(jobId);
+    hasAttachedStage = true;
+    const totalFiles = stageFilesForScan(db, stageSchema, rootAbsPath);
+    scanJobService.setTotal(jobId, totalFiles);
+    const scanSourceId = getOrCreateScanSourceId(rootAbsPath);
 
-    // Build a set of discovered paths for phase 2
-    const discoveredPaths = new Set<string>(files.map((f) => f.absPath));
+    const getFilePage = db.prepare(`
+      SELECT file_path, file_mtime, file_size
+      FROM ${stageSchema}.files
+      WHERE file_path > ?
+      ORDER BY file_path
+      LIMIT ?
+    `);
 
     let processed = 0;
+    let lastFilePath = '';
 
-    for (const file of files) {
-      processed++;
-      try {
-        const existingByPath = bookService.findByPath(file.absPath);
+    while (true) {
+      const fileRows = getFilePage.all(lastFilePath, SCAN_DB_BATCH_SIZE) as {
+        file_path: string;
+        file_mtime: number;
+        file_size: number;
+      }[];
+      if (fileRows.length === 0) break;
+
+      for (const row of fileRows) {
+        const file: FileEntry = {
+          absPath: row.file_path,
+          mtime: row.file_mtime,
+          size: row.file_size,
+        };
+        processed++;
+        try {
+        const existingByPath = bookFileService.findByPath(file.absPath);
 
         if (existingByPath) {
+          const restored = restoreScannedBook(db, existingByPath.bookId);
           // Check if file changed
           if (
-            (existingByPath as any).fileMtime === file.mtime &&
-            existingByPath.totalFileSize === file.size
+            existingByPath.fileMtime === file.mtime &&
+            existingByPath.fileSize === file.size
           ) {
-            // Unchanged — skip
+            if (restored) stats.updated++;
           } else {
             // File content changed — rehash and update
-            await hashFile(file.absPath);
-            bookService.update(existingByPath.id!, {
-              totalFileSize: file.size,
-            } as any);
+            const md5 = await hashFile(file.absPath);
+            bookFileService.update(existingByPath.id!, {
+              md5,
+              fileSize: file.size,
+              fileMtime: file.mtime,
+            });
             stats.updated++;
           }
         } else {
           // New file or moved file — hash it
           const hash = await hashFile(file.absPath);
-          const existingByHash = bookService.findByMd5(hash);
+          const existingByHash = bookFileService.findByMd5(hash);
 
           if (existingByHash) {
             // Same content, different path → moved/renamed
-            bookService.update(existingByHash.id!, {
-              primaryFilePath: file.absPath,
-              totalFileSize: file.size,
-            } as any);
+            restoreScannedBook(db, existingByHash.bookId);
+            bookFileService.update(existingByHash.id!, {
+              filePath: file.absPath,
+              fileSize: file.size,
+              fileMtime: file.mtime,
+              md5: hash,
+            });
             stats.moved++;
           } else {
             // Genuinely new book
@@ -238,7 +366,7 @@ export async function runScan(jobId: number, libraryId: number, rootAbsPath: str
             // Save cover only if a real one was extracted
             const coverName = metadata.coverFileName || `${hash}.jpg`;
             if (metadata.coverImageBlobUrl) {
-              const coversDir = join(getDataDir(), 'covers');
+              const coversDir = join(/*turbopackIgnore: true*/ getDataDir(), 'covers');
               await mkdir(coversDir, { recursive: true });
               const coverPath = join(coversDir, coverName);
               try {
@@ -253,28 +381,43 @@ export async function runScan(jobId: number, libraryId: number, rootAbsPath: str
               }
             }
 
+            const normalized = normalizeBookMetadata(metadata);
+            const title = normalized.title
+              || cleanBookTitle(filename.replace(/\.[^/.]+$/, ''))
+              || filename;
             const { genres, tags } = metadataService.processSubjects(metadata.subjects || []);
             const categoryId = resolveCategoryFromPath(relPath, libraryId);
 
-            const book = bookService.create({
-              primaryFormat: format as any,
-              title: metadata.title || filename,
-              author: metadata.author,
-              authors: metadata.authors?.length ? metadata.authors : undefined,
-              language: metadata.language,
-              description: metadata.description,
-              subjects: metadata.subjects,
-              genres: metadata.genres?.length ? metadata.genres : genres,
-              tags: metadata.tags?.length ? metadata.tags : tags,
-              series: metadata.series,
-              seriesIndex: metadata.seriesIndex,
-              coverPath: metadata.coverImageBlobUrl ? `/api/covers/${encodeURIComponent(coverName)}` : null,
-              primaryFilePath: file.absPath,
-              totalFileSize: file.size,
-              pages: metadata.pageCount,
-              dateAdded: Math.floor(Date.now() / 1000),
-              libraryId,
-            });
+            const book = db.transaction(() => {
+              const created = bookService.create({
+                primaryFormat: format as any,
+                title,
+                author: normalized.authors[0],
+                authors: normalized.authors.length > 0 ? normalized.authors : undefined,
+                language: normalized.language,
+                description: normalized.description,
+                subjects: metadata.subjects,
+                genres: metadata.genres?.length ? metadata.genres : genres,
+                tags: metadata.tags?.length ? metadata.tags : tags,
+                series: metadata.series,
+                seriesIndex: metadata.seriesIndex,
+                coverPath: metadata.coverImageBlobUrl ? `/api/covers/${encodeURIComponent(coverName)}` : null,
+                pages: metadata.pageCount,
+                dateAdded: Math.floor(Date.now() / 1000),
+                libraryId,
+              }, { deferFilterCachePersistence: true });
+              bookFileService.create({
+                bookId: created.id!,
+                sourceId: scanSourceId,
+                format: ext,
+                filePath: file.absPath,
+                fileSize: file.size,
+                md5: hash,
+                fileMtime: file.mtime,
+                isPrimary: true,
+              });
+              return created;
+            })();
 
             if (categoryId) {
               try {
@@ -292,36 +435,66 @@ export async function runScan(jobId: number, libraryId: number, rootAbsPath: str
         stats.errorLog.push(`${file.absPath}: ${err?.message || String(err)}`);
       }
 
-      // Update progress every 5 files
-      if (processed % 5 === 0 || processed === files.length) {
-        try {
-          scanJobService.updateProgress(jobId, processed, stats);
-        } catch {
-          // DB write failed — skip this progress update
+        // Update progress every 5 files
+        if (processed % 5 === 0 || processed === totalFiles) {
+          try {
+            scanJobService.updateProgress(jobId, processed, stats);
+          } catch {
+            // DB write failed — skip this progress update
+          }
         }
       }
+
+      lastFilePath = fileRows[fileRows.length - 1].file_path;
     }
 
     // ── Phase 2: Detect removed files ──────────────────────────────────────
-    // Find all DB books for this library whose paths are not in the discovered set
+    // Read only a small page at a time. The anti-join is backed by the
+    // temporary table populated in phase 1, so neither DB rows nor paths are
+    // materialized as a library-sized JavaScript collection.
     try {
-      const dbBooks = db.prepare(`
+      const getRemovedPage = db.prepare(`
         SELECT b.id, bf.file_path
         FROM books b
         JOIN book_files bf ON bf.book_id = b.id AND bf.is_primary = 1
-        WHERE b.library_id = ? AND b.deleted_at IS NULL
-      `).all(libraryId) as { id: number; file_path: string }[];
+        WHERE b.library_id = ?
+          AND b.deleted_at IS NULL
+          AND b.id > ?
+          AND NOT EXISTS (
+            SELECT 1
+            FROM ${stageSchema}.files AS scanned
+            WHERE scanned.file_path = bf.file_path
+          )
+        ORDER BY b.id
+        LIMIT ?
+      `);
+      let lastBookId = 0;
 
-      for (const dbBook of dbBooks) {
-        try {
-          if (!discoveredPaths.has(dbBook.file_path) && !existsSync(dbBook.file_path)) {
-            bookService.delete(dbBook.id, false); // soft delete
-            stats.removed++;
+      while (true) {
+        const dbBooks = getRemovedPage.all(libraryId, lastBookId, SCAN_DB_BATCH_SIZE) as {
+          id: number;
+          file_path: string;
+        }[];
+        if (dbBooks.length === 0) break;
+
+        for (const dbBook of dbBooks) {
+          try {
+            // Files in intentionally skipped directories are absent from the
+            // temp table but remain on disk, so they must not be soft-deleted.
+            if (!existsSync(dbBook.file_path)) {
+              bookService.delete(dbBook.id, false, {
+                deferFilterCachePersistence: true,
+                libraryId,
+              }); // soft delete
+              stats.removed++;
+            }
+          } catch (err: any) {
+            stats.errors++;
+            stats.errorLog.push(`remove-check ${dbBook.file_path}: ${err?.message || String(err)}`);
           }
-        } catch (err: any) {
-          stats.errors++;
-          stats.errorLog.push(`remove-check ${dbBook.file_path}: ${err?.message || String(err)}`);
         }
+
+        lastBookId = dbBooks[dbBooks.length - 1].id;
       }
     } catch (err: any) {
       stats.errors++;
@@ -329,9 +502,38 @@ export async function runScan(jobId: number, libraryId: number, rootAbsPath: str
     }
 
     // ── Finalize ───────────────────────────────────────────────────────────
-    scanJobService.markCompleted(jobId, files.length, processed, stats);
+    if (stats.added > 0 || stats.updated > 0 || stats.moved > 0 || stats.removed > 0) {
+      // Keep the previous persisted snapshot while the worker scans, then
+      // replace it atomically before publishing completion. Otherwise the
+      // first catalog visitor has to synchronously recompute facets for the
+      // whole library (several seconds on a 400k+ collection).
+      try {
+        bookService.recomputeFilterCache([libraryId]);
+      } catch (error) {
+        console.warn('[SCAN] failed to refresh filter cache:', error);
+        // Do not serve stale facet counts indefinitely if the refresh failed.
+        invalidateFiltersCache({ libraryIds: [libraryId] });
+      }
+    }
+
+    scanJobService.markCompleted(jobId, totalFiles, processed, stats);
+    scanCompleted = true;
 
   } catch (err: any) {
     scanJobService.markFailed(jobId, err);
+  } finally {
+    if (hasAttachedStage && stageSchema) {
+      try {
+        db.exec(`DETACH DATABASE ${stageSchema}`);
+      } catch (error) {
+        console.warn(`[SCAN] could not detach temporary scan database ${stageSchema}:`, error);
+      }
+    }
+    if (!scanCompleted && (stats.added > 0 || stats.updated > 0 || stats.moved > 0 || stats.removed > 0)) {
+      // A failed scan can still have written a partial set of changes. Make
+      // the next metadata read correct even though it cannot use a refreshed
+      // snapshot from the failed worker.
+      invalidateFiltersCache({ libraryIds: [libraryId] });
+    }
   }
 }

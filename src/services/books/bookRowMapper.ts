@@ -4,6 +4,7 @@ import type { Book, ReadingListStatus } from '@/types';
  *  Append to any `SELECT b.* ...` query (requires alias `b` for books table). */
 export const RELATION_SUBQUERIES = `
   ,(SELECT GROUP_CONCAT(ea.name, '|||') FROM book_authors ba JOIN enum_authors ea ON ba.author_id = ea.id WHERE ba.book_id = b.id ORDER BY ba.position) AS _authors
+  ,(SELECT json_group_array(json_object('id',ea.id,'name',ea.name,'position',ba.position)) FROM book_authors ba JOIN enum_authors ea ON ba.author_id = ea.id WHERE ba.book_id = b.id ORDER BY ba.position) AS _authors_json
   ,(SELECT GROUP_CONCAT(eg.name, '|||') FROM book_genres bg JOIN enum_genres eg ON bg.genre_id = eg.id WHERE bg.book_id = b.id) AS _genres
   ,(SELECT GROUP_CONCAT(et.name, '|||') FROM book_tags bt JOIN enum_tags et ON bt.tag_id = et.id WHERE bt.book_id = b.id) AS _tags
   ,(SELECT json_group_array(json_object('name',es.name,'index',bseries.series_index,'position',bseries.position)) FROM book_series bseries JOIN enum_series es ON es.id = bseries.series_id WHERE bseries.book_id = b.id ORDER BY bseries.position) AS _series_json
@@ -13,10 +14,31 @@ export const RELATION_SUBQUERIES = `
 `;
 
 export const LIST_BOOK_COLUMNS = `
-  b.id, b.title, b.author, b.year, b.description, b.pages, b.rating, b.rating_count,
+  b.id, b.title, b.author, b.year, b.description, b.isbn, b.subjects, b.pages, b.rating, b.rating_count,
+  b.age_restriction,
   b.cover_path, b.data_quality, b.primary_source_id, b.date_added, b.created_at,
+  b.title_sort, b.author_sort,
   b.updated_at, b.deleted_at, b.library_id
 `;
+
+/** Raw source budget before list DTOs clean markup and create a 560-char preview. */
+const CATALOG_LIST_DESCRIPTION_SOURCE_CHARS = 721;
+
+/** Columns required by catalog cards and cursor generation. */
+const CATALOG_BOOK_COLUMNS_COMMON = `
+  b.id, b.title, b.author, b.year,
+  b.pages, b.rating, b.date_added, b.created_at, b.updated_at, b.deleted_at, b.library_id,
+  b.title_sort, b.author_sort
+`;
+
+export const CATALOG_BOOK_COLUMNS = `
+  b.id, b.title, b.author, b.year, substr(b.description, 1, ${CATALOG_LIST_DESCRIPTION_SOURCE_CHARS}) AS description,
+  b.pages, b.rating, b.date_added, b.created_at, b.updated_at, b.deleted_at, b.library_id,
+  b.title_sort, b.author_sort
+`;
+
+/** Grid cards do not render annotations, so avoid reading and serializing them. */
+export const CATALOG_BOOK_COLUMNS_WITHOUT_DESCRIPTION = CATALOG_BOOK_COLUMNS_COMMON;
 
 function splitJoined(v: string | null | undefined): string[] | undefined {
   return v ? v.split('|||') : undefined;
@@ -25,6 +47,10 @@ function splitJoined(v: string | null | undefined): string[] | undefined {
 export function mapBookRow(row: any): Book {
   if (!row) return undefined as any;
   let seriesList: { name: string; index?: number; position: number }[] | undefined;
+  let authorLinks: { id: number; name: string; position: number }[] | undefined;
+  if (row._authors_json) {
+    try { authorLinks = JSON.parse(row._authors_json); } catch { authorLinks = undefined; }
+  }
   if (row._series_json) {
     try { seriesList = JSON.parse(row._series_json); } catch { seriesList = undefined; }
   }
@@ -35,6 +61,7 @@ export function mapBookRow(row: any): Book {
     title: row.title,
     author: row.author,
     authors: splitJoined(row._authors),
+    authorLinks,
     year: row.year ?? undefined,
     description: row.description,
     isbn: row.isbn ?? undefined,

@@ -1,4 +1,5 @@
-import type { SourceConfig } from '@/types/library';
+import type { InpxInpCheckpoint, SourceConfig } from '@/types/library';
+import type { Readable } from 'stream';
 
 /**
  * Imported book — intermediate representation from any source
@@ -70,7 +71,28 @@ export interface ScanOptions {
   onProgress?: (processed: number, total: number) => void;
   /** Callback for human-readable stage description (shown in UI) */
   onStage?: (message: string) => void;
+  /** Persist a source checkpoint after the consumer has committed pending books. */
+  onCheckpoint?: (checkpoint: ImportCheckpoint) => Promise<void>;
 }
+
+export interface ImportScanPlan {
+  sourceType: string;
+  mode: 'delta' | 'bulk';
+  isEmpty: boolean;
+  totalItems?: number;
+  summary?: string;
+  /**
+   * Checkpoints proven safe during a read-only preflight. The runner persists
+   * them before deciding whether the bulk writer is needed at all.
+   */
+  preflightCheckpoints?: ImportCheckpoint[];
+}
+
+export interface InpxEntryCheckpoint extends Omit<InpxInpCheckpoint, 'lastJobId'> {
+  type: 'inpx-entry';
+}
+
+export type ImportCheckpoint = InpxEntryCheckpoint;
 
 /**
  * Options for getFileContent
@@ -85,6 +107,15 @@ export interface FileContentOptions {
 }
 
 /**
+ * A lazily readable book file. `size` is omitted when the source cannot
+ * determine it without extracting the entry first (for example, 7z).
+ */
+export interface FileContentStream {
+  stream: Readable;
+  size?: number;
+}
+
+/**
  * Base interface for all importers
  */
 export interface BookImporter {
@@ -94,17 +125,33 @@ export interface BookImporter {
   /** Validate source configuration */
   validate(config: SourceConfig): Promise<ValidationResult>;
 
+  /** Cheap source-specific preflight performed before bulk writer setup. */
+  prepareScan?(sourceId: number, config: SourceConfig, options?: ScanOptions): Promise<ImportScanPlan>;
+
   /**
    * Scan source and yield imported books one by one.
    * Generator pattern allows processing large collections without loading all into memory.
    */
-  scan(sourceId: number, config: SourceConfig, options?: ScanOptions): AsyncGenerator<ImportedBook, void, undefined>;
+  scan(
+    sourceId: number,
+    config: SourceConfig,
+    options?: ScanOptions,
+    plan?: ImportScanPlan,
+  ): AsyncGenerator<ImportedBook, void, undefined>;
 
   /**
    * Get file content stream for reading.
    * Used for lazy extraction (e.g., extracting from ZIP archive on demand).
    */
   getFileContent(config: SourceConfig, filePath: string, options?: FileContentOptions): Promise<Buffer>;
+
+  /**
+   * Open a book file without materializing it in memory.
+   *
+   * Importers may return null when the requested format needs a whole-file
+   * transformation first, such as restoring FB2 binary images.
+   */
+  getFileStream?(config: SourceConfig, filePath: string, options?: FileContentOptions): Promise<FileContentStream | null>;
 
   /**
    * Get cover image for a book.

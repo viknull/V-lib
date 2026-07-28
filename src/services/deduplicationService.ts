@@ -1,7 +1,17 @@
-import { getDb } from '@/libs/database';
+import { getDb, naturalSortKey } from '@/libs/database';
 import { bookFileService } from './bookFileService';
 import { isSafeTitleForDedup, titleQuality } from './extractors/filenameParser';
 import { assignBookLibrary, mirrorBookLibraryMembership } from './books/bookLibraryAssignment';
+import { upsertBookFtsIdentity } from './books/bookFtsIdentity';
+import { isRealCoverPath, recalculateStoredBookDataQuality } from './metadata/metadataQuality';
+import {
+  cleanBookDescription,
+  canonicalIsbnKey,
+  normalizeBookRating,
+  normalizeIsbn,
+  normalizePageCount,
+  normalizePublicationYear,
+} from './metadata/metadataNormalizer';
 
 // ─── Text normalization ─────────────────────────────────────────────────────
 
@@ -108,32 +118,41 @@ const MERGE_INSERT_IGNORE_TABLES: BookRelationTable[] = [
     columns: ['category_id'],
   },
   {
-    table: 'reading_progress',
+    table: 'book_periodical_issues',
     columns: [
-      'user_id',
-      'location_cfi',
-      'section_id',
-      'section_index',
-      'section_href',
-      'fraction',
-      'scroll_position',
-      'started_at',
-      'last_read_at',
-      'finished_at',
-      'is_completed',
+      'issue_id', 'confidence', 'status', 'detection_source',
+      'evidence_json', 'parser_version', 'created_at', 'updated_at',
     ],
-  },
-  {
-    table: 'user_reading_list',
-    columns: ['user_id', 'status', 'created_at', 'updated_at'],
   },
 ];
 
-const MERGE_UPDATE_BOOK_ID_TABLES = ['bookmarks', 'annotations', 'book_materials'];
+const MERGE_UPDATE_BOOK_ID_TABLES = [
+  'bookmarks', 'annotations', 'book_materials',
+  'book_source_inpx_records', 'book_external_ratings', 'book_reviews',
+  'book_file_metadata', 'book_file_identities',
+];
+
+// Schema is fixed for the lifetime of a database connection. Re-reading
+// PRAGMA table_info for every child card in a duplicate cluster turns a merge
+// into dozens of avoidable SQL statements.
+const tableColumnsCache = new WeakMap<object, Map<string, Set<string>>>();
 
 function tableColumns(db: any, table: string): Set<string> {
-  return new Set((db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[])
+  if (typeof db !== 'object' || db == null) {
+    return new Set((db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[])
+      .map((column) => column.name));
+  }
+  let cache = tableColumnsCache.get(db);
+  if (!cache) {
+    cache = new Map();
+    tableColumnsCache.set(db, cache);
+  }
+  const cached = cache.get(table);
+  if (cached) return cached;
+  const columns = new Set((db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[])
     .map((column) => column.name));
+  cache.set(table, columns);
+  return columns;
 }
 
 function mergeBookRows(db: any, spec: BookRelationTable, keepId: number, mergeId: number): void {
@@ -156,6 +175,129 @@ function mergeBookRows(db: any, spec: BookRelationTable, keepId: number, mergeId
 function updateBookIdRows(db: any, table: string, keepId: number, mergeId: number): void {
   if (!tableColumns(db, table).has('book_id')) return;
   db.prepare(`UPDATE ${table} SET book_id = ? WHERE book_id = ?`).run(keepId, mergeId);
+}
+
+function moveFilesystemWorkGroups(db: any, keepId: number, mergeId: number): void {
+  const columns = tableColumns(db, 'book_source_filesystem_groups');
+  if (!columns.has('book_id')) return;
+  // A source/work key is unique independently of book_id. If the kept card
+  // already owns the same key, retain its original row and discard the
+  // redundant alias before moving the rest. This matters for a reviewed
+  // connected component, where several legacy cards can already have been
+  // backfilled with the same filesystem identity.
+  db.prepare(`
+    DELETE FROM book_source_filesystem_groups AS merged
+    WHERE merged.book_id = ?
+      AND EXISTS (
+        SELECT 1 FROM book_source_filesystem_groups AS kept
+        WHERE kept.book_id = ?
+          AND kept.source_id = merged.source_id
+          AND kept.work_key = merged.work_key
+      )
+  `).run(mergeId, keepId);
+  db.prepare(`
+    UPDATE book_source_filesystem_groups
+    SET book_id = ?, updated_at = unixepoch()
+    WHERE book_id = ?
+  `).run(keepId, mergeId);
+}
+
+/**
+ * Preserve both reading records when a user has progress on each duplicate.
+ * The furthest position is retained, while the location is selected from the
+ * most recently updated non-empty record.
+ */
+function mergeReadingProgressRows(db: any, keepId: number, mergeId: number): void {
+  if (!tableColumns(db, 'reading_progress').has('book_id')) return;
+
+  db.prepare(`
+    INSERT INTO reading_progress (
+      user_id, book_id, location_cfi, section_id, section_index, section_href,
+      fraction, scroll_position, started_at, last_read_at, finished_at, is_completed
+    )
+    SELECT
+      user_id, ?, location_cfi, section_id, section_index, section_href,
+      fraction, scroll_position, started_at, last_read_at, finished_at, is_completed
+    FROM reading_progress
+    WHERE book_id = ?
+    ON CONFLICT(user_id, book_id) DO UPDATE SET
+      location_cfi = CASE
+        WHEN excluded.location_cfi IS NOT NULL
+          AND COALESCE(excluded.last_read_at, 0) >= COALESCE(reading_progress.last_read_at, 0)
+          THEN excluded.location_cfi
+        ELSE reading_progress.location_cfi
+      END,
+      section_id = CASE
+        WHEN excluded.section_id IS NOT NULL
+          AND COALESCE(excluded.last_read_at, 0) >= COALESCE(reading_progress.last_read_at, 0)
+          THEN excluded.section_id
+        ELSE reading_progress.section_id
+      END,
+      section_index = CASE
+        WHEN excluded.section_index IS NOT NULL
+          AND COALESCE(excluded.last_read_at, 0) >= COALESCE(reading_progress.last_read_at, 0)
+          THEN excluded.section_index
+        ELSE reading_progress.section_index
+      END,
+      section_href = CASE
+        WHEN excluded.section_href IS NOT NULL
+          AND COALESCE(excluded.last_read_at, 0) >= COALESCE(reading_progress.last_read_at, 0)
+          THEN excluded.section_href
+        ELSE reading_progress.section_href
+      END,
+      fraction = CASE
+        WHEN reading_progress.fraction IS NULL THEN excluded.fraction
+        WHEN excluded.fraction IS NULL THEN reading_progress.fraction
+        WHEN excluded.fraction > reading_progress.fraction THEN excluded.fraction
+        ELSE reading_progress.fraction
+      END,
+      scroll_position = MAX(reading_progress.scroll_position, excluded.scroll_position),
+      started_at = CASE
+        WHEN reading_progress.started_at IS NULL THEN excluded.started_at
+        WHEN excluded.started_at IS NULL THEN reading_progress.started_at
+        WHEN excluded.started_at < reading_progress.started_at THEN excluded.started_at
+        ELSE reading_progress.started_at
+      END,
+      last_read_at = CASE
+        WHEN COALESCE(excluded.last_read_at, 0) > COALESCE(reading_progress.last_read_at, 0)
+          THEN excluded.last_read_at
+        ELSE reading_progress.last_read_at
+      END,
+      finished_at = CASE
+        WHEN reading_progress.finished_at IS NULL THEN excluded.finished_at
+        WHEN excluded.finished_at IS NULL THEN reading_progress.finished_at
+        WHEN excluded.finished_at > reading_progress.finished_at THEN excluded.finished_at
+        ELSE reading_progress.finished_at
+      END,
+      is_completed = MAX(reading_progress.is_completed, excluded.is_completed)
+  `).run(keepId, mergeId);
+  db.prepare(`DELETE FROM reading_progress WHERE book_id = ?`).run(mergeId);
+}
+
+/** Keep the most recently chosen reading-list status instead of silently dropping it. */
+function mergeReadingListRows(db: any, keepId: number, mergeId: number): void {
+  if (!tableColumns(db, 'user_reading_list').has('book_id')) return;
+
+  db.prepare(`
+    INSERT INTO user_reading_list (user_id, book_id, status, created_at, updated_at)
+    SELECT user_id, ?, status, created_at, updated_at
+    FROM user_reading_list
+    WHERE book_id = ?
+    ON CONFLICT(user_id, book_id) DO UPDATE SET
+      status = CASE
+        WHEN COALESCE(excluded.updated_at, 0) >= COALESCE(user_reading_list.updated_at, 0)
+          THEN excluded.status
+        ELSE user_reading_list.status
+      END,
+      created_at = CASE
+        WHEN user_reading_list.created_at IS NULL THEN excluded.created_at
+        WHEN excluded.created_at IS NULL THEN user_reading_list.created_at
+        WHEN excluded.created_at < user_reading_list.created_at THEN excluded.created_at
+        ELSE user_reading_list.created_at
+      END,
+      updated_at = MAX(user_reading_list.updated_at, excluded.updated_at)
+  `).run(keepId, mergeId);
+  db.prepare(`DELETE FROM user_reading_list WHERE book_id = ?`).run(mergeId);
 }
 
 // ─── Service ────────────────────────────────────────────────────────────────
@@ -212,7 +354,10 @@ export const deduplicationService = {
     // 5. INPX source + lib ID (unique within source)
     if (params.inpxSourceId && params.inpxLibId) {
       const result = db.prepare(`
-        SELECT book_id FROM book_source_inpx WHERE source_id = ? AND lib_id = ? LIMIT 1
+        SELECT book_id FROM book_source_inpx_records WHERE source_id = ?1 AND lib_id = ?2
+        UNION ALL
+        SELECT book_id FROM book_source_inpx WHERE source_id = ?1 AND lib_id = ?2
+        LIMIT 1
       `).get(params.inpxSourceId, params.inpxLibId) as { book_id: number } | undefined;
       if (result) return result.book_id;
     }
@@ -327,8 +472,9 @@ export const deduplicationService = {
    * - Move all files from B to A
    * - Move all source links from B to A
    */
-  mergeBooks(keepId: number, mergeId: number): MergeResult {
+  mergeBooks(keepId: number, mergeId: number, reason = 'manual'): MergeResult {
     const db = getDb();
+    return db.transaction(() => {
     const fieldsUpdated: string[] = [];
 
     const keep = db.prepare(`SELECT * FROM books WHERE id = ?`).get(keepId) as any;
@@ -339,30 +485,46 @@ export const deduplicationService = {
     }
 
     // Merge scalar fields
-    const fieldsToMerge: { col: string; prefer?: 'russian' | 'longer' | 'filled' }[] = [
-      { col: 'isbn', prefer: 'filled' },
-      { col: 'publisher_id', prefer: 'filled' },
-      { col: 'year', prefer: 'filled' },
-      { col: 'pages', prefer: 'filled' },
-      { col: 'cover_path', prefer: 'filled' },
-      { col: 'rating', prefer: 'filled' },
-      { col: 'rating_count', prefer: 'filled' },
-    ];
+    const fieldsToMerge = ['publisher_id', 'rating_count', 'language_id'];
 
     const updates: string[] = [];
     const values: any[] = [];
+    const queueFieldUpdate = (column: string, value: unknown): void => {
+      updates.push(`${column} = ?`);
+      values.push(value);
+      fieldsUpdated.push(column);
+    };
 
-    for (const field of fieldsToMerge) {
-      const keepVal = keep[field.col];
-      const mergeVal = merge[field.col];
+    for (const column of fieldsToMerge) {
+      const keepVal = keep[column];
+      const mergeVal = merge[column];
 
       if (keepVal != null && keepVal !== '') continue; // A already has value
       if (mergeVal == null || mergeVal === '') continue; // B has nothing
+      queueFieldUpdate(column, mergeVal);
+    }
 
-      // A is empty, B has value → take B
-      updates.push(`${field.col} = ?`);
-      values.push(mergeVal);
-      fieldsUpdated.push(field.col);
+    const keepIsbn = normalizeIsbn(keep.isbn);
+    const mergeIsbn = normalizeIsbn(merge.isbn);
+    if (!keepIsbn && mergeIsbn) queueFieldUpdate('isbn', mergeIsbn);
+    else if (keepIsbn && keep.isbn !== keepIsbn) queueFieldUpdate('isbn', keepIsbn);
+    const canonicalIsbn = canonicalIsbnKey(keepIsbn || mergeIsbn);
+    if (canonicalIsbn && keep.isbn_key !== canonicalIsbn) queueFieldUpdate('isbn_key', canonicalIsbn);
+
+    const keepYear = normalizePublicationYear(keep.year);
+    const mergeYear = normalizePublicationYear(merge.year);
+    if (!keepYear && mergeYear) queueFieldUpdate('year', mergeYear);
+
+    const keepPages = normalizePageCount(keep.pages);
+    const mergePages = normalizePageCount(merge.pages);
+    if (!keepPages && mergePages) queueFieldUpdate('pages', mergePages);
+
+    const keepRating = normalizeBookRating(keep.rating);
+    const mergeRating = normalizeBookRating(merge.rating);
+    if (!keepRating && mergeRating) queueFieldUpdate('rating', mergeRating);
+
+    if (!isRealCoverPath(keep.cover_path) && isRealCoverPath(merge.cover_path)) {
+      queueFieldUpdate('cover_path', merge.cover_path);
     }
 
     // ── Title: compare quality, pick best ──
@@ -374,13 +536,13 @@ export const deduplicationService = {
         const mergeQ = titleQuality(mergeTitle);
         // Upgrade if B is significantly better quality
         if (mergeQ > keepQ + 5) {
-          updates.push('title = ?');
-          values.push(mergeTitle);
+          updates.push('title = ?', 'title_sort = ?');
+          values.push(mergeTitle, naturalSortKey(mergeTitle));
           fieldsUpdated.push('title');
         }
       } else if (!keepTitle && mergeTitle) {
-        updates.push('title = ?');
-        values.push(mergeTitle);
+        updates.push('title = ?', 'title_sort = ?');
+        values.push(mergeTitle, naturalSortKey(mergeTitle));
         fieldsUpdated.push('title');
       }
     }
@@ -390,18 +552,9 @@ export const deduplicationService = {
       const keepAuthor = keep.author as string | null;
       const mergeAuthor = merge.author as string | null;
       if (!keepAuthor && mergeAuthor) {
-        updates.push('author = ?');
-        values.push(mergeAuthor);
+        updates.push('author = ?', 'author_sort = ?');
+        values.push(mergeAuthor, naturalSortKey(mergeAuthor));
         fieldsUpdated.push('author');
-      } else if (keepAuthor && mergeAuthor) {
-        // Prefer Russian author
-        const keepHasCyrillic = /[а-яА-ЯёЁ]/.test(keepAuthor);
-        const mergeHasCyrillic = /[а-яА-ЯёЁ]/.test(mergeAuthor);
-        if (!keepHasCyrillic && mergeHasCyrillic) {
-          updates.push('author = ?');
-          values.push(mergeAuthor);
-          fieldsUpdated.push('author');
-        }
       }
     }
 
@@ -414,24 +567,15 @@ export const deduplicationService = {
         values.push(mergeDesc);
         fieldsUpdated.push('description');
       } else if (keepDesc && mergeDesc && !fieldsUpdated.includes('description')) {
-        const keepHasCyrillic = /[а-яА-ЯёЁ]/.test(keepDesc);
-        const mergeHasCyrillic = /[а-яА-ЯёЁ]/.test(mergeDesc);
-        // Prefer Russian or longer description
-        if ((!keepHasCyrillic && mergeHasCyrillic) || (mergeDesc.length > keepDesc.length * 1.5)) {
+        const keepUseful = cleanBookDescription(keepDesc, keep.title, keep.author ? [keep.author] : []);
+        const mergeUseful = cleanBookDescription(mergeDesc, merge.title, merge.author ? [merge.author] : []);
+        if ((!keepUseful && mergeUseful) || (keepUseful && mergeUseful && mergeDesc.length > keepDesc.length * 1.5)) {
           updates.push('description = ?');
           values.push(mergeDesc);
           fieldsUpdated.push('description');
         }
       }
     }
-
-    // Recalculate data_quality
-    const quality = this.calculateDataQuality({
-      ...keep,
-      ...Object.fromEntries(fieldsUpdated.map((f, i) => [f, values[i]])),
-    });
-    updates.push('data_quality = ?');
-    values.push(quality);
 
     if (updates.length > 0) {
       values.push(keepId);
@@ -442,9 +586,12 @@ export const deduplicationService = {
     const filesMoved = bookFileService.reassignFiles(mergeId, keepId);
 
     // Move source links, junctions and per-user unique rows.
+    moveFilesystemWorkGroups(db, keepId, mergeId);
     for (const spec of MERGE_INSERT_IGNORE_TABLES) {
       mergeBookRows(db, spec, keepId, mergeId);
     }
+    mergeReadingProgressRows(db, keepId, mergeId);
+    mergeReadingListRows(db, keepId, mergeId);
 
     if (keep.library_id == null && merge.library_id != null) {
       assignBookLibrary(db, keepId, merge.library_id);
@@ -458,44 +605,59 @@ export const deduplicationService = {
     for (const table of MERGE_UPDATE_BOOK_ID_TABLES) {
       updateBookIdRows(db, table, keepId, mergeId);
     }
+    if (tableColumns(db, 'inpx_compilations').has('output_book_id')) {
+      db.prepare(`UPDATE inpx_compilations SET output_book_id = ? WHERE output_book_id = ?`)
+        .run(keepId, mergeId);
+    }
+    if (tableColumns(db, 'inpx_compilation_items').has('book_id')) {
+      db.prepare(`UPDATE inpx_compilation_items SET book_id = ? WHERE book_id = ?`)
+        .run(keepId, mergeId);
+    }
+
+    recalculateStoredBookDataQuality(db, keepId);
+    upsertBookFtsIdentity(db, keepId);
 
     // Soft-delete merged book
+    db.prepare(`
+      INSERT INTO book_merge_events (
+        kept_book_id, merged_book_id, reason, fields_updated,
+        merged_book_snapshot, files_moved, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, unixepoch())
+    `).run(
+      keepId,
+      mergeId,
+      reason,
+      JSON.stringify(fieldsUpdated),
+      JSON.stringify({
+        title: merge.title,
+        author: merge.author,
+        year: merge.year,
+        isbn: merge.isbn,
+        language_id: merge.language_id,
+        publisher_id: merge.publisher_id,
+        description: merge.description,
+        cover_path: merge.cover_path,
+      }),
+      filesMoved,
+    );
     db.prepare(`UPDATE books SET deleted_at = unixepoch() WHERE id = ?`).run(mergeId);
 
     return { keptBookId: keepId, mergedBookId: mergeId, fieldsUpdated, filesMoved };
+    })();
   },
 
   /**
-   * Calculate data quality score (0-100) based on field completeness
+   * Merge a connected review component as one SQLite transaction. Individual
+   * merge events are still retained, while a later failure rolls all previous
+   * card moves in this component back as well.
    */
-  calculateDataQuality(book: any): number {
-    const fields: { col: string; weight: number }[] = [
-      { col: 'title', weight: 15 },
-      { col: 'author', weight: 15 },
-      { col: 'description', weight: 15 },
-      { col: 'year', weight: 10 },
-      { col: 'isbn', weight: 10 },
-      { col: 'cover_path', weight: 10 },
-      { col: 'publisher_id', weight: 5 },
-      { col: 'pages', weight: 5 },
-      { col: 'language_id', weight: 5 },
-      // series_id moved to book_series junction — skip here (would always be null on books row)
-      { col: 'rating', weight: 5 },
-    ];
-
-    let score = 0;
-    for (const f of fields) {
-      const val = book[f.col];
-      if (val != null && val !== '' && val !== 0) {
-        score += f.weight;
-      }
-    }
-
-    // Bonus for Russian title/description
-    if (book.title && /[а-яА-ЯёЁ]/.test(book.title)) score = Math.min(100, score + 2);
-    if (book.description && /[а-яА-ЯёЁ]/.test(book.description)) score = Math.min(100, score + 3);
-
-    return Math.min(100, score);
+  mergeBooksBatch(keepId: number, mergeIds: number[], reason = 'manual_batch'): MergeResult[] {
+    const uniqueMergeIds = [...new Set(mergeIds)].filter(id => id !== keepId);
+    if (uniqueMergeIds.length === 0) return [];
+    const db = getDb();
+    return db.transaction(() => uniqueMergeIds.map(mergeId =>
+      deduplicationService.mergeBooks(keepId, mergeId, reason),
+    ))();
   },
 
   /**

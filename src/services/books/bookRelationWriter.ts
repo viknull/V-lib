@@ -4,6 +4,21 @@ export interface BookRelationsInput {
   tags?: string[];
 }
 
+function uniqueRelationNames(values: string[] | undefined): string[] {
+  const result: string[] = [];
+  const seen = new Set<string>();
+  for (const rawValue of values ?? []) {
+    if (typeof rawValue !== 'string') continue;
+    const value = rawValue.replace(/\s+/g, ' ').trim();
+    if (!value) continue;
+    const key = value.toLocaleLowerCase('ru-RU').replace(/ё/g, 'е');
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(value);
+  }
+  return result;
+}
+
 export function getOrCreateAuthorId(db: any, name: string): number {
   db.prepare(`INSERT OR IGNORE INTO enum_authors (name) VALUES (?)`).run(name);
   return (db.prepare(`SELECT id FROM enum_authors WHERE name = ?`).get(name) as { id: number }).id;
@@ -48,26 +63,46 @@ export function saveBookRelations(
   bookId: number,
   book: BookRelationsInput,
 ): void {
-  if (book.authors && book.authors.length > 0) {
+  const authors = uniqueRelationNames(book.authors);
+  if (authors.length > 0) {
     const stmt = db.prepare(`INSERT OR IGNORE INTO book_authors (book_id, author_id, position) VALUES (?, ?, ?)`);
-    for (let i = 0; i < book.authors.length; i++) {
-      if (!book.authors[i]) continue;
-      stmt.run(bookId, getOrCreateAuthorId(db, book.authors[i]), i);
+    for (let i = 0; i < authors.length; i++) {
+      stmt.run(bookId, getOrCreateAuthorId(db, authors[i]), i);
     }
   }
-  if (book.genres && book.genres.length > 0) {
+  const genres = uniqueRelationNames(book.genres);
+  if (genres.length > 0) {
     const stmt = db.prepare(`INSERT OR IGNORE INTO book_genres (book_id, genre_id) VALUES (?, ?)`);
-    for (const g of book.genres) {
-      if (!g) continue;
+    for (const g of genres) {
       stmt.run(bookId, getOrCreateGenreId(db, g));
     }
   }
-  if (book.tags && book.tags.length > 0) {
+  const tags = uniqueRelationNames(book.tags);
+  if (tags.length > 0) {
     const stmt = db.prepare(`INSERT OR IGNORE INTO book_tags (book_id, tag_id) VALUES (?, ?)`);
-    for (const t of book.tags) {
-      if (!t) continue;
+    for (const t of tags) {
       stmt.run(bookId, getOrCreateTagId(db, t));
     }
+  }
+}
+
+/** Replace only relation sets explicitly present in the update. */
+export function replaceBookRelations(
+  db: any,
+  bookId: number,
+  updates: BookRelationsInput,
+): void {
+  if (updates.authors !== undefined) {
+    db.prepare(`DELETE FROM book_authors WHERE book_id = ?`).run(bookId);
+    saveBookRelations(db, bookId, { authors: updates.authors });
+  }
+  if (updates.genres !== undefined) {
+    db.prepare(`DELETE FROM book_genres WHERE book_id = ?`).run(bookId);
+    saveBookRelations(db, bookId, { genres: updates.genres });
+  }
+  if (updates.tags !== undefined) {
+    db.prepare(`DELETE FROM book_tags WHERE book_id = ?`).run(bookId);
+    saveBookRelations(db, bookId, { tags: updates.tags });
   }
 }
 

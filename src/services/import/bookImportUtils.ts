@@ -1,9 +1,11 @@
-import { basename } from 'path';
 import { assignBookLibrary } from '@/services/books/bookLibraryAssignment';
 import type { ImportedBook } from '../importers/types';
-import { cleanBookAuthors, cleanBookDescription, cleanBookTitle, isUsefulDescription } from '../importers/metadataNormalize';
+import { isUsefulDescription } from '../importers/metadataNormalize';
+import { normalizeBookMetadata, normalizePublicationYear } from '../metadata/metadataNormalizer';
+import { evaluateMetadataQuality } from '../metadata/metadataQuality';
 import type { LibraryRouter } from './libraryRouter';
 import type { NormalizedGenres } from './genreNormalizer';
+import { isStrongDuplicateReason } from './dedupPolicy';
 
 export const FORMAT_PRIMARY_PRIORITY: Record<string, number> = {
   EPUB: 1,
@@ -16,28 +18,37 @@ export const FORMAT_PRIMARY_PRIORITY: Record<string, number> = {
 };
 
 export function shouldMergeDuplicateMetadata(matchReason: string, titlesMatch: boolean): boolean {
-  return titlesMatch || [
-    'md5',
-    'cover_md5',
-    'isbn',
-    'flib_id',
-    'libgen_id',
-    'inpx_lib_id',
-    'filename',
-  ].includes(matchReason);
-}
-
-export function coverFilenameFromBook(book: ImportedBook): string | undefined {
-  const raw = book.sourceMetadata?.coverFilename || book.coverPath;
-  if (!raw || typeof raw !== 'string') return undefined;
-  return basename(raw.replace(/\\/g, '/'));
+  // Filename and cover similarity are discovery signals, not identities. They
+  // must never authorize metadata mutation on their own.
+  // A filesystem work key proves that two representations belong on one card,
+  // but does not prove which extractor supplied the better bibliographic
+  // metadata. Until field-level provenance is available, only merge metadata
+  // from sibling files when their resolved titles agree.
+  return titlesMatch || (
+    isStrongDuplicateReason(matchReason)
+    && matchReason !== 'title_author'
+    && matchReason !== 'filesystem_work_key'
+    // A shared local file proves that cards are duplicates, but catalog rows
+    // pointing at that file can contain contradictory bibliographic claims.
+    // Keep those claims linked to the surviving card; do not overwrite fields
+    // unless the resolved titles agree.
+    && matchReason !== 'physical_file_identity'
+    // The same issue can be named differently by sources. Its identity is
+    // enough to attach the file, but not enough to overwrite curated fields.
+    && matchReason !== 'periodical_issue'
+  );
 }
 
 export function normalizeImportedBookMetadata(book: ImportedBook): void {
-  const cleanTitle = cleanBookTitle(book.title);
-  if (cleanTitle) book.title = cleanTitle;
-  book.authors = cleanBookAuthors(book.authors);
-  book.description = cleanBookDescription(book.description, book.title, book.authors);
+  const normalized = normalizeBookMetadata(book);
+  // A title is required by ImportedBook. Keep the original as a last resort so
+  // the caller can apply its source-specific filename fallback, but never use
+  // an unvalidated value for the remaining fields.
+  if (normalized.title) book.title = normalized.title;
+  book.authors = normalized.authors;
+  book.description = normalized.description;
+  book.language = normalized.language;
+  book.isbn = normalized.isbn;
 }
 
 export function clearBadExistingDescriptionForMerge(
@@ -101,31 +112,22 @@ export function shouldMoveMergedBookLibrary(params: {
   return false;
 }
 
-const CYRILLIC_RE = /[а-яА-ЯёЁ]/;
-
-export function isRussianBook(book: ImportedBook): boolean {
-  if (book.language) {
-    return book.language === 'ru';
-  }
-  if (book.title && CYRILLIC_RE.test(book.title)) return true;
-  if (book.description && CYRILLIC_RE.test(book.description)) return true;
-  return false;
-}
-
 const CURRENT_YEAR = new Date().getFullYear();
 
 export function sanitizeYear(year: number | null | undefined): number | null {
   if (year == null || year === 0) return null;
+  const validYear = normalizePublicationYear(year);
+  if (validYear != null) return validYear;
   if (year > CURRENT_YEAR) {
     const s = String(year);
     for (let i = 1; i < s.length; i++) {
       const candidate = Number(s.slice(0, i) + s.slice(i + 1));
-      if (candidate >= 1000 && candidate <= CURRENT_YEAR) return candidate;
+      const repairedYear = normalizePublicationYear(candidate);
+      if (repairedYear != null) return repairedYear;
     }
     return null;
   }
-  if (year < 1000) return null;
-  return year;
+  return null;
 }
 
 export function calcDataQuality(
@@ -134,19 +136,17 @@ export function calcDataQuality(
   publisherId: number | null,
   hasSeries: boolean,
 ): number {
-  let score = 0;
-  if (book.title) score += 15;
-  if (book.authors.length > 0) score += 15;
-  if (book.description) score += 15;
-  if (book.year) score += 10;
-  if (book.isbn) score += 10;
-  if (book.coverPath) score += 10;
-  if (publisherId) score += 5;
-  if (book.pages) score += 5;
-  if (languageId) score += 5;
-  if (hasSeries) score += 5;
-  if (book.rating) score += 5;
-  if (book.title && /[а-яА-ЯёЁ]/.test(book.title)) score += 2;
-  if (book.description && /[а-яА-ЯёЁ]/.test(book.description)) score += 3;
-  return Math.min(100, score);
+  return evaluateMetadataQuality({
+    title: book.title,
+    authors: book.authors,
+    description: book.description,
+    year: book.year,
+    isbn: book.isbn,
+    coverPath: book.coverPath,
+    publisher: publisherId,
+    pages: book.pages,
+    language: languageId,
+    hasSeries,
+    rating: book.rating,
+  }).score;
 }

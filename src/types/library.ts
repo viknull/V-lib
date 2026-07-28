@@ -18,6 +18,15 @@ export interface InpxSourceConfig {
   covers_path?: string;
   /** Directory containing per-folder image archives ({folder}.zip with {bookId}/{imageName} entries, no extension). Defaults to {archives_path}/images */
   images_path?: string;
+  /** Optional metadata locations. When omitted they are auto-detected next to INPX or in `etc`. */
+  annotations_path?: string;
+  reviews_path?: string;
+  compilations_path?: string;
+  authors_path?: string;
+  author_pictures_path?: string;
+  /** Full review text can be disabled while aggregate ratings remain enabled. */
+  import_reviews?: boolean;
+  import_author_pictures?: boolean;
 }
 
 export interface MysqlSourceConfig {
@@ -161,7 +170,30 @@ export interface InpxInpCache {
   inpFilename: string;
   contentHash: string;
   bookCount: number;
+  entryPath: string | null;
+  entryCrc32: number | null;
+  compressedSize: number | null;
+  uncompressedSize: number | null;
+  pipelineVersion: number;
+  structureHash: string | null;
+  status: 'completed' | 'completed_with_errors';
+  errorCount: number;
+  lastJobId: number | null;
   lastImportedAt: string | null;
+}
+
+export interface InpxInpCheckpoint {
+  inpFilename: string;
+  entryPath: string;
+  contentHash: string;
+  bookCount: number;
+  entryCrc32: number;
+  compressedSize: number;
+  uncompressedSize: number;
+  pipelineVersion: number;
+  structureHash: string;
+  errorCount: number;
+  lastJobId: number;
 }
 
 // ─── Import job ──────────────────────────────────────────────────────────────
@@ -172,7 +204,10 @@ export interface ImportJob {
   status: 'pending' | 'running' | 'completed' | 'failed' | 'cancelled' | 'cancelling';
   totalItems: number;
   processedItems: number;
+  /** Cards created during the scan, before source-specific cleanup. */
   added: number;
+  /** Cards removed by source-specific cleanup after the scan. */
+  removed: number;
   updated: number;
   duplicates: number;
   errors: number;

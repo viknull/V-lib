@@ -4,17 +4,16 @@ import { EnumCache } from './enumCache';
 import { FastDedup } from './fastDedup';
 import { LibraryRouter } from './libraryRouter';
 import { DupLogger } from './dupLogger';
-import type { CoverMd5Store } from './coverMd5Store';
 import { SourceLinkWriter } from './sourceLinkWriter';
 import { bulkInsertJunction, createStatements } from './importStatements';
 import { normalizeImportedGenres } from './genreNormalizer';
 import { BookImportWriter, type JunctionBuffers } from './bookImportWriter';
 import { CategoryCache } from './categoryCache';
 import {
-  coverFilenameFromBook,
-  isRussianBook,
   normalizeImportedBookMetadata,
 } from './bookImportUtils';
+import { normalizeLanguageCode } from '../metadata/metadataNormalizer';
+import { ensurePeriodicalDetection } from '@/services/periodicals/periodicalDetector';
 
 export interface ImportBatchResult {
   added: number;
@@ -23,6 +22,7 @@ export interface ImportBatchResult {
   skippedLang: number;
   errors: number;
   errorLog: string[];
+  affectedLibraryIds: number[];
 }
 
 export interface ImportBatchProcessorParams {
@@ -35,9 +35,10 @@ export interface ImportBatchProcessorParams {
   dupLogger: DupLogger;
   libraryRouter: LibraryRouter;
   categoryCache: CategoryCache;
-  coverMd5Store: CoverMd5Store | null;
   sourceLinkWriter: SourceLinkWriter;
   ftsBuffer: { id: number; title: string; author: string; series: string }[];
+  /** An explicit import filter. Omit it to retain books with known and unknown languages. */
+  languages?: string[];
 }
 
 function yieldToEventLoop(): Promise<void> {
@@ -55,9 +56,9 @@ export async function processImportBatch(params: ImportBatchProcessorParams): Pr
     dupLogger,
     libraryRouter,
     categoryCache,
-    coverMd5Store,
     sourceLinkWriter,
     ftsBuffer,
+    languages,
   } = params;
 
   let added = 0;
@@ -66,13 +67,19 @@ export async function processImportBatch(params: ImportBatchProcessorParams): Pr
   let skippedLang = 0;
   let errors = 0;
   const errorLog: string[] = [];
+  const affectedLibraryIds = new Set<number>();
 
   const nowSec = Math.floor(Date.now() / 1000);
+  const allowedLanguages = languages?.length
+    ? new Set(languages.map(normalizeLanguageCode).filter((code): code is string => Boolean(code)))
+    : null;
 
-  let tDedup = 0, tNorm = 0, tInsertBook = 0, tInsertFile = 0;
+  let tMetadataNorm = 0, tDedup = 0, tNorm = 0, tInsertBook = 0, tInsertFile = 0;
   let tSourceLink = 0, tEnumLookup = 0, tDupMerge = 0;
-  let tJunction = 0, tTransaction = 0;
+  let tDupLog = 0, tDedupRegister = 0, tJunction = 0, tTransaction = 0;
   let totalAuthorLinks = 0, totalGenreLinks = 0, totalTagLinks = 0;
+  let fastDuplicateMerges = 0, noOpDuplicateMerges = 0;
+  const duplicateReasons = new Map<string, number>();
   const bookWriter = new BookImportWriter(db, source, stmts, enumCache, libraryRouter, categoryCache);
 
   const SUB_BATCH = 5000;
@@ -88,32 +95,26 @@ export async function processImportBatch(params: ImportBatchProcessorParams): Pr
     db.transaction(() => {
       for (const book of subBooks) {
         try {
+          let _t = performance.now();
           normalizeImportedBookMetadata(book);
+          ensurePeriodicalDetection(book);
+          tMetadataNorm += performance.now() - _t;
 
-          if (!isRussianBook(book)) {
+          if (allowedLanguages && (!book.language || !allowedLanguages.has(book.language))) {
             skippedLang++;
             continue;
           }
 
-          const coverFilename = coverFilenameFromBook(book);
-          if (coverMd5Store && coverFilename) {
-            const coverMd5 = coverMd5Store.getOrCompute(coverFilename);
-            if (coverMd5) {
-              book.sourceMetadata = {
-                ...(book.sourceMetadata || {}),
-                coverFilename,
-                coverMd5,
-              };
-            }
-          }
-
-          let _t = performance.now();
+          _t = performance.now();
           const match = dedup.check(book, source.id);
           tDedup += performance.now() - _t;
 
           if (match) {
             duplicates++;
+            duplicateReasons.set(match.reason, (duplicateReasons.get(match.reason) ?? 0) + 1);
+            _t = performance.now();
             dupLogger.log(book, match);
+            tDupLog += performance.now() - _t;
             const matchId = match.bookId;
 
             _t = performance.now();
@@ -122,15 +123,24 @@ export async function processImportBatch(params: ImportBatchProcessorParams): Pr
 
             _t = performance.now();
             try {
-              sourceLinkWriter.insert(matchId, source, book);
+              sourceLinkWriter.insert(matchId, source, book, { matchMethod: match.reason });
             } catch { /* source link already exists */ }
             tSourceLink += performance.now() - _t;
 
+            bookWriter.recordPeriodicalIssue(matchId, book);
+
             _t = performance.now();
-            bookWriter.mergeDuplicateMetadata(book, match);
+            const mergeResult = bookWriter.mergeDuplicateMetadata(book, match);
+            for (const libraryId of mergeResult.libraryIds) {
+              affectedLibraryIds.add(libraryId);
+            }
+            if (mergeResult.fastPath) fastDuplicateMerges++;
+            if (!mergeResult.metadataChanged) noOpDuplicateMerges++;
             tDupMerge += performance.now() - _t;
 
+            _t = performance.now();
             dedup.register(book, source.id, matchId);
+            tDedupRegister += performance.now() - _t;
             updated++;
             continue;
           }
@@ -148,6 +158,7 @@ export async function processImportBatch(params: ImportBatchProcessorParams): Pr
 
           _t = performance.now();
           const inserted = bookWriter.insertBook(book, norm, nowSec);
+          affectedLibraryIds.add(inserted.libraryId);
           tInsertBook += performance.now() - _t;
 
           added++;
@@ -160,13 +171,17 @@ export async function processImportBatch(params: ImportBatchProcessorParams): Pr
           bookWriter.insertPrimaryFile(inserted.bookId, book);
           tInsertFile += performance.now() - _t;
 
-          bookWriter.appendFts(inserted.bookId, book, inserted.primaryAuthor, ftsBuffer);
+          bookWriter.recordPeriodicalIssue(inserted.bookId, book);
+
+          bookWriter.appendFts(inserted.bookId, book, ftsBuffer);
 
           _t = performance.now();
           sourceLinkWriter.insert(inserted.bookId, source, book);
           tSourceLink += performance.now() - _t;
 
+          _t = performance.now();
           dedup.register(book, source.id, inserted.bookId);
+          tDedupRegister += performance.now() - _t;
         } catch (e: any) {
           errors++;
           if (errorLog.length < 100) {
@@ -191,16 +206,34 @@ export async function processImportBatch(params: ImportBatchProcessorParams): Pr
     }
   }
 
-  const total = tDedup + tNorm + tInsertBook + tInsertFile + tSourceLink + tEnumLookup + tDupMerge + tJunction;
-  const pct = (v: number) => total > 0 ? Math.round(v / total * 100) : 0;
+  const measured = tMetadataNorm + tDedup + tNorm + tInsertBook + tInsertFile
+    + tSourceLink + tEnumLookup + tDupMerge + tDupLog + tDedupRegister + tJunction;
+  const other = Math.max(0, tTransaction - measured);
+  const pct = (v: number) => tTransaction > 0 ? Math.round(v / tTransaction * 100) : 0;
+  const reasonSummary = [...duplicateReasons.entries()]
+    .sort((left, right) => right[1] - left[1])
+    .map(([reason, count]) => `${reason}:${count}`)
+    .join(' ');
   console.log(
     `  [Profile] ${books.length} books, ${added} new, ${duplicates} dup | TX ${Math.round(tTransaction)}ms\n` +
-    `    dedup:${Math.round(tDedup)}ms(${pct(tDedup)}%) norm:${Math.round(tNorm)}ms(${pct(tNorm)}%) ` +
+    `    metadataNorm:${Math.round(tMetadataNorm)}ms(${pct(tMetadataNorm)}%) dedup:${Math.round(tDedup)}ms(${pct(tDedup)}%) ` +
+    `genreNorm:${Math.round(tNorm)}ms(${pct(tNorm)}%) ` +
     `insertBook:${Math.round(tInsertBook)}ms(${pct(tInsertBook)}%) insertFile:${Math.round(tInsertFile)}ms(${pct(tInsertFile)}%)\n` +
     `    sourceLink:${Math.round(tSourceLink)}ms(${pct(tSourceLink)}%) enum:${Math.round(tEnumLookup)}ms(${pct(tEnumLookup)}%) ` +
-    `dupMerge:${Math.round(tDupMerge)}ms(${pct(tDupMerge)}%) junction:${Math.round(tJunction)}ms(${pct(tJunction)}%)\n` +
-    `    authorLinks:${totalAuthorLinks} genreLinks:${totalGenreLinks} tagLinks:${totalTagLinks}`
+    `dupMerge:${Math.round(tDupMerge)}ms(${pct(tDupMerge)}%) dupLog:${Math.round(tDupLog)}ms(${pct(tDupLog)}%)\n` +
+    `    dedupRegister:${Math.round(tDedupRegister)}ms(${pct(tDedupRegister)}%) junction:${Math.round(tJunction)}ms(${pct(tJunction)}%) ` +
+    `other:${Math.round(other)}ms(${pct(other)}%)\n` +
+    `    fastDup:${fastDuplicateMerges} noOpDup:${noOpDuplicateMerges} reasons:[${reasonSummary}] ` +
+    `authorLinks:${totalAuthorLinks} genreLinks:${totalGenreLinks} tagLinks:${totalTagLinks}`
   );
 
-  return { added, updated, duplicates, skippedLang, errors, errorLog };
+  return {
+    added,
+    updated,
+    duplicates,
+    skippedLang,
+    errors,
+    errorLog,
+    affectedLibraryIds: [...affectedLibraryIds],
+  };
 }

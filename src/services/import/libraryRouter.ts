@@ -2,6 +2,11 @@
 // Maps genre group names to library slugs.
 // Sources: FB2 genre groups, LibGen topic parents, "Наука. Образование" subgenres.
 
+import {
+  isAutomaticPeriodical,
+  type PeriodicalDetection,
+} from '@/services/periodicals/periodicalDetector';
+
 const GENRE_GROUP_TO_LIBRARY: Record<string, string> = {
   // ── programming (Программирование, ИИ, Графика) ──
   'Языки и технологии программирования': 'programming',
@@ -285,9 +290,11 @@ const KEYWORD_TO_LIBRARY: Record<string, string> = {
 // Patterns in genre names that override group-based routing → children library.
 const CHILDREN_GENRE_RE = /детск|сказк|для детей/i;
 
-// ── Known periodical names for routing to 'periodicals' library ──
-// Matched against title, series, and folder path (case-insensitive).
-// Each entry is a regex-safe string; we build one combined regex for speed.
+// ── Periodical evidence ──────────────────────────────────────────────────
+// A magazine name alone is not sufficient: names like "Радио", "Электроника"
+// and "Upgrade" occur in ordinary book titles and folders. Route by name only
+// when the same hint contains an issue marker; a dedicated periodicals folder
+// or a normalized periodicals genre remains independent evidence.
 const KNOWN_PERIODICALS = [
   // Наука и образование
   'Квант', 'Наука и жизнь', 'Наука и Техника', 'Природа',
@@ -319,14 +326,26 @@ const KNOWN_PERIODICALS = [
   // Прочее
   'Иностранная литература',
 ].map(s => s.replace(/([()])/g, '\\$1'));
-// Build a single regex: match if any known name appears as a word/phrase
+// Match a known name as a word/phrase. Do not use this as an identity on its
+// own; see hasPeriodicalIssueHint below.
 const PERIODICAL_RE = new RegExp(
   `(?:^|[\\s/\\\\(\\[])(?:журнал\\s+)?(?:${KNOWN_PERIODICALS.join('|')})(?:[\\s/\\\\)\\].,;:!?#№]|$)`,
   'i'
 );
-// Generic "журнал" keyword in path/series (but NOT in title — too many false positives like "Журнал боевых действий")
-// \b doesn't work with Cyrillic — use explicit boundary
-const JOURNAL_PATH_RE = /(?:^|[\s/\\])журнал[ыа]?(?:[\s/\\.,;:!?]|$)/i;
+const PERIODICAL_ISSUE_RE = /(?:№|\bno\.?|\bissue|\bvol(?:ume)?\.?|\bвыпуск|\bтом)\s*\d{1,4}\b/i;
+const PERIODICAL_FOLDER_RE = /(?:^|[/\\])(?:журналы|периодика|periodicals)(?:[/\\]|$)/i;
+
+export function hasPeriodicalIssueHint(hints: {
+  title?: string;
+  series?: string;
+  filePath?: string;
+  periodicalDetection?: PeriodicalDetection | null;
+}): boolean {
+  if (isAutomaticPeriodical(hints.periodicalDetection)) return true;
+  const values = [hints.title, hints.series, hints.filePath].filter(Boolean) as string[];
+  return values.some(value => PERIODICAL_RE.test(value) && PERIODICAL_ISSUE_RE.test(value))
+    || Boolean(hints.filePath && PERIODICAL_FOLDER_RE.test(hints.filePath));
+}
 
 export class LibraryRouter {
   private slugToId = new Map<string, number>();
@@ -357,22 +376,20 @@ export class LibraryRouter {
   }
 
   /** Determine library_id from book's genre groups, genre names, keywords, and text hints.
-   *  Priority: periodical (by name) > children > genre group (majority vote) > genre name > keyword > periodical (by path) > default. */
+   *  Priority: proven periodical > children > genre group (majority vote) > genre name > keyword > default. */
   resolve(
     genreGroups?: string[], genres?: string[], keywords?: string[],
     genreToGroup?: Map<string, string>,
-    hints?: { title?: string; series?: string; filePath?: string },
+    hints?: {
+      title?: string;
+      series?: string;
+      filePath?: string;
+      periodicalDetection?: PeriodicalDetection | null;
+    },
   ): number {
-    // ── Periodical detection by known names (highest priority) ──
-    if (this.periodicalsLibraryId && hints) {
-      const textsToCheck = [hints.title, hints.series].filter(Boolean).join(' ');
-      if (textsToCheck && PERIODICAL_RE.test(textsToCheck)) {
-        return this.periodicalsLibraryId;
-      }
-      // Check file path for known periodical names
-      if (hints.filePath && PERIODICAL_RE.test(hints.filePath)) {
-        return this.periodicalsLibraryId;
-      }
+    // ── Periodical detection by an issue marker or a dedicated folder ──
+    if (this.periodicalsLibraryId && hints && hasPeriodicalIssueHint(hints)) {
+      return this.periodicalsLibraryId;
     }
 
     // Check genre names for children patterns
@@ -459,16 +476,6 @@ export class LibraryRouter {
             if (id) return id;
           }
         }
-      }
-    }
-
-    // ── Fallback: generic "журнал" in path or series (lower priority than genre/keyword) ──
-    if (this.periodicalsLibraryId && hints) {
-      if (hints.series && JOURNAL_PATH_RE.test(hints.series)) {
-        return this.periodicalsLibraryId;
-      }
-      if (hints.filePath && JOURNAL_PATH_RE.test(hints.filePath)) {
-        return this.periodicalsLibraryId;
       }
     }
 

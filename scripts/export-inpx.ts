@@ -10,6 +10,7 @@
  *   --library <id>        Фильтр по library_id
  *   --batch-size <n>      Книг на один архив (default: 1000)
  *   --source-lib <name>   Поле sourceLib в INP (default: book-lib)
+ *   --snapshot-mode <m>   watermark (быстро) или database (точный snapshot БД)
  *   --no-files            Не копировать файлы книг
  *   --no-covers           Не конвертировать обложки в JXL
  *   --no-annotations      Не генерировать аннотации
@@ -26,6 +27,7 @@ const { values } = parseArgs({
     library:       { type: 'string' },
     'batch-size':  { type: 'string',  default: '1000' },
     'source-lib':  { type: 'string',  default: 'book-lib' },
+    'snapshot-mode': { type: 'string', default: 'watermark' },
     'no-files':    { type: 'boolean', default: false },
     'no-covers':   { type: 'boolean', default: false },
     'no-annotations': { type: 'boolean', default: false },
@@ -36,6 +38,11 @@ const outputDir  = resolve(values.output as string);
 const batchSize  = Math.max(1, Number(values['batch-size']) || 1000);
 const libraryId  = values.library ? Number(values.library) : undefined;
 const sourceLib  = values['source-lib'] as string;
+const requestedSnapshotMode = values['snapshot-mode'] as string;
+if (requestedSnapshotMode !== 'watermark' && requestedSnapshotMode !== 'database') {
+  throw new Error('--snapshot-mode must be either watermark or database');
+}
+const snapshotMode = requestedSnapshotMode;
 
 function formatDurationShort(totalSec: number): string {
   const sec = Math.max(0, Math.round(totalSec));
@@ -59,6 +66,7 @@ console.log(`  output:      ${outputDir}`);
 console.log(`  library:     ${libraryId ?? 'все'}`);
 console.log(`  batch-size:  ${batchSize}`);
 console.log(`  source-lib:  ${sourceLib}`);
+console.log(`  snapshot:    ${snapshotMode}`);
 console.log(`  files:       ${!values['no-files']}`);
 console.log(`  covers:      ${!values['no-covers']}`);
 console.log(`  annotations: ${!values['no-annotations']}`);
@@ -72,6 +80,7 @@ void (async () => {
   const result = await exporter.export({
     outputDir,
     libraryId,
+    snapshotMode,
     batchSize,
     sourceLib,
     includeFiles:       !values['no-files'],

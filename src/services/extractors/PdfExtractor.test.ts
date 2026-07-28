@@ -62,7 +62,7 @@ async function testPdfExtractor() {
   assert(`Авторы: [${metadata.authors.join(', ')}]`, metadata.authors.length >= 0);
 
   // Language
-  assert(`Язык: ${metadata.language}`, metadata.language.length > 0);
+  assert('Язык безопасно представлен строкой', typeof metadata.language === 'string');
 
   // Page count
   assert(`Страниц: ${metadata.pageCount}`, (metadata.pageCount ?? 0) > 0);

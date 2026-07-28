@@ -2,6 +2,7 @@ import { BookMetadata as BaseBookMetadata } from '@/types';
 import type { ExtractOptions } from '@/services/extractors/BaseExtractor';
 import { MetadataExtractorFactory, extractMetadata } from './extractors';
 import { subjectsToGenres, extractTags } from '@/utils/genres';
+import { cleanBookTitle, normalizeBookMetadata } from './metadata/metadataNormalizer';
 
 export interface BookMetadata extends BaseBookMetadata {
   authors?: string[];
@@ -13,6 +14,7 @@ export interface BookMetadata extends BaseBookMetadata {
   coverFileName?: string;
   pageCount?: number;
   fileSize?: number;
+  isbn?: string;
 }
 
 /**
@@ -23,48 +25,46 @@ export class MetadataService {
   /**
    * Извлечь метаданные из файла
    */
-  async extract(file: File, format: string, options?: ExtractOptions): Promise<BookMetadata> {
+  async extract(file: File, _format: string, options?: ExtractOptions): Promise<BookMetadata> {
     try {
-      console.log(`[META] extract: file=${file.name}, format=${format}, options.filePath=${options?.filePath ?? '—'}, options.skipCover=${options?.skipCover ?? false}`);
       // Использовать фабрику экстракторов
       const metadata = await extractMetadata(file, options);
+      const normalized = normalizeBookMetadata(metadata);
+      const fallbackTitle = cleanBookTitle(file.name.replace(/\.[^/.]+$/, '')) || file.name;
 
       // Конвертировать жанры и теги
       const genres = subjectsToGenres(metadata.subjects || []);
       const tags = extractTags(metadata.subjects || [], genres);
 
       return {
-        title: metadata.title,
-        author: metadata.authors?.[0] || '',
-        authors: metadata.authors || [],
-        language: metadata.language,
+        title: normalized.title || fallbackTitle,
+        author: normalized.authors[0] || '',
+        authors: normalized.authors,
+        language: normalized.language,
+        isbn: normalized.isbn,
         subjects: metadata.subjects,
         genres: genres.length > 0 ? genres : undefined,
         tags: tags.length > 0 ? tags : undefined,
-        description: metadata.description,
+        description: normalized.description,
         series: metadata.series,
         seriesIndex: metadata.seriesIndex,
-        coverImageBlobUrl: metadata.coverImage ? await this.blobToDataUrl(metadata.coverImage).then(url => {
-          console.log(`[META] cover blob → dataUrl: blob.size=${metadata.coverImage!.size}, type=${metadata.coverImage!.type}, dataUrl.len=${url.length}`);
-          return url;
-        }) : undefined,
+        coverImageBlobUrl: metadata.coverImage ? await this.blobToDataUrl(metadata.coverImage) : undefined,
         coverFileName: metadata.coverFileName,
         pageCount: metadata.pageCount,
         fileSize: metadata.fileSize,
       };
     } catch (error) {
-      console.error('Metadata extraction error:', error);
-      
-      // Вернуть базовые метаданные при ошибке
+      // Extraction failures are expected for malformed files. Do not invent a
+      // language or cover: those values participate in filtering and merge.
+      console.warn(`[META] metadata extraction failed for "${file.name}":`, error instanceof Error ? error.message : error);
+      const fallbackTitle = cleanBookTitle(file.name.replace(/\.[^/.]+$/, '')) || file.name;
       return {
-        title: file.name.replace(/\.[^/.]+$/, ''),
+        title: fallbackTitle,
         author: '',
-        language: 'ru',
+        authors: [],
         subjects: [],
         genres: [],
         tags: [],
-        description: '',
-        coverImageBlobUrl: this.createPlaceholderCover(file.name.replace(/\.[^/.]+$/, '')),
         fileSize: file.size,
       };
     }
@@ -77,31 +77,6 @@ export class MetadataService {
     const arrayBuffer = await blob.arrayBuffer();
     const buf = Buffer.from(arrayBuffer);
     return `data:${blob.type || 'image/jpeg'};base64,${buf.toString('base64')}`;
-  }
-
-  /**
-   * Создать заглушку обложки если нет настоящей
-   */
-  createPlaceholderCover(title: string): string {
-    const escapeXml = (str: string) =>
-      str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&apos;');
-    const safeTitle = escapeXml(title.substring(0, 30)) + (title.length > 30 ? '...' : '');
-    
-    const svg = `
-      <svg width="300" height="450" xmlns="http://www.w3.org/2000/svg">
-        <defs>
-          <linearGradient id="grad" x1="0%" y1="0%" x2="0%" y2="100%">
-            <stop offset="0%" style="stop-color:#667eea;stop-opacity:1" />
-            <stop offset="100%" style="stop-color:#764ba2;stop-opacity:1" />
-          </linearGradient>
-        </defs>
-        <rect width="300" height="450" fill="url(#grad)"/>
-        <text x="150" y="225" font-family="Arial" font-size="24" font-weight="bold" fill="white" text-anchor="middle">
-          ${safeTitle}
-        </text>
-      </svg>
-    `;
-    return `data:image/svg+xml;base64,${Buffer.from(svg).toString('base64')}`;
   }
 
   /**

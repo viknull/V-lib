@@ -73,10 +73,17 @@ async function runQueuedImports(
 ): Promise<void> {
   for (const item of queue) {
     try {
-      await importService.runImport(item.sourceId, {
-        jobId: item.jobId,
-        incremental: !force,
-      });
+      // The compatibility rescan may queue several INPX sources. Claim the
+      // global catalog-write lease only when each item reaches the head of the
+      // queue, rather than allowing its pending row to bypass the lock.
+      while (true) {
+        const started = importService.startImport(item.sourceId, {
+          jobId: item.jobId,
+          incremental: !force,
+        });
+        if (!started.conflict) break;
+        await waitForJobCompletion(started.job.id);
+      }
       await waitForJobCompletion(item.jobId);
     } catch (err: any) {
       sourceService.updateJob(item.jobId, {

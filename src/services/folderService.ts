@@ -1,16 +1,8 @@
-import { getDb, normalizeYo } from '@/libs/database';
-import { bookService, RELATION_SUBQUERIES } from '@/services/bookService';
-
-const SORT_MAP: Record<string, string> = {
-  title: 'b.title_sort ASC',
-  title_desc: 'b.title_sort DESC',
-  author: 'b.author_sort ASC, b.title_sort ASC',
-  author_desc: 'b.author_sort DESC, b.title_sort ASC',
-  newest: 'b.year DESC, b.title_sort ASC',
-  oldest: 'b.year ASC, b.title_sort ASC',
-  dateAdded: 'b.date_added DESC',
-  dateAdded_asc: 'b.date_added ASC',
-};
+import { getDb } from '@/libs/database';
+import { bookService } from '@/services/bookService';
+import { hydrateBookListRows } from '@/services/books/bookListRowHydrator';
+import { createBookFtsPrefixQuery } from '@/services/books/bookSearch';
+import { getBookListOrder, isBookListSort } from '@/services/books/bookListSort';
 
 export interface FolderBrowserQuery {
   libraryId: number;
@@ -44,26 +36,47 @@ export const folderService = {
   browse(query: FolderBrowserQuery): FolderBrowserResult {
     const db = getDb();
     const { libraryId, categoryId, page, limit, q, sortBy } = query;
-    const offset = (page - 1) * limit;
-    const orderBy = SORT_MAP[sortBy] ?? SORT_MAP.title;
+    const normalizedPage = Number.isFinite(page) ? Math.max(1, Math.floor(page)) : 1;
+    const normalizedLimit = Number.isFinite(limit) ? Math.min(100, Math.max(1, Math.floor(limit))) : 48;
+    const offset = (normalizedPage - 1) * normalizedLimit;
+    const sortOrder = getBookListOrder(isBookListSort(sortBy) ? sortBy : 'title');
 
-    const parentFilter = categoryId == null ? 'parent_id IS NULL' : 'parent_id = ?';
-    const parentParams: any[] = categoryId == null ? [libraryId] : [libraryId, categoryId];
+    const parentFilter = categoryId == null ? 'c.parent_id IS NULL' : 'c.parent_id = ?';
+    const parentParams: number[] = categoryId == null ? [libraryId] : [libraryId, categoryId];
 
     const foldersQuery = `
-      WITH RECURSIVE subtree(id, root_id) AS (
-        SELECT id, id FROM categories WHERE library_id = ?
+      WITH RECURSIVE visible_categories(id) AS (
+        SELECT c.id FROM categories c
+        WHERE c.library_id = ? AND ${parentFilter}
+      ),
+      subtree(id, root_id) AS (
+        SELECT id, id FROM visible_categories
         UNION ALL
         SELECT c.id, st.root_id
         FROM categories c
         JOIN subtree st ON c.parent_id = st.id
+        WHERE c.library_id = ?
       ),
       book_counts AS (
-        SELECT st.root_id, COUNT(DISTINCT btc.book_id) as total_books
+        SELECT st.root_id, COUNT(DISTINCT b.id) as total_books
         FROM subtree st
         LEFT JOIN books_to_categories btc ON btc.category_id = st.id
         LEFT JOIN books b ON b.id = btc.book_id AND b.deleted_at IS NULL
         GROUP BY st.root_id
+      ),
+      direct_counts AS (
+        SELECT vc.id AS category_id, COUNT(b.id) AS direct_book_count
+        FROM visible_categories vc
+        LEFT JOIN books_to_categories btc ON btc.category_id = vc.id
+        LEFT JOIN books b ON b.id = btc.book_id AND b.deleted_at IS NULL
+        GROUP BY vc.id
+      ),
+      child_counts AS (
+        SELECT parent_id, COUNT(*) AS child_count
+        FROM categories c
+        JOIN visible_categories vc ON vc.id = c.parent_id
+        WHERE c.library_id = ?
+        GROUP BY parent_id
       )
       SELECT
         c.id,
@@ -72,20 +85,17 @@ export const folderService = {
         c.parent_id,
         c.sort_order,
         COALESCE(bc.total_books, 0) as book_count,
-        (
-          SELECT COUNT(DISTINCT btc2.book_id)
-          FROM books_to_categories btc2
-          JOIN books b2 ON b2.id = btc2.book_id AND b2.deleted_at IS NULL
-          WHERE btc2.category_id = c.id
-        ) as direct_book_count,
-        (SELECT COUNT(*) FROM categories cc WHERE cc.parent_id = c.id) as child_count
-      FROM categories c
+        COALESCE(dc.direct_book_count, 0) as direct_book_count,
+        COALESCE(cc.child_count, 0) as child_count
+      FROM visible_categories vc
+      JOIN categories c ON c.id = vc.id
       LEFT JOIN book_counts bc ON bc.root_id = c.id
-      WHERE c.library_id = ? AND c.${parentFilter}
+      LEFT JOIN direct_counts dc ON dc.category_id = c.id
+      LEFT JOIN child_counts cc ON cc.parent_id = c.id
       ORDER BY c.sort_order ASC, c.name ASC
     `;
 
-    const foldersRows = db.prepare(foldersQuery).all(libraryId, ...parentParams) as any[];
+    const foldersRows = db.prepare(foldersQuery).all(...parentParams, libraryId, libraryId) as any[];
 
     const folders: FolderItem[] = foldersRows.map((r) => ({
       type: 'folder',
@@ -100,9 +110,9 @@ export const folderService = {
 
     if (categoryId == null) {
       const uncategorizedCount = (db.prepare(`
-        SELECT COUNT(*) as c FROM books
-        WHERE library_id = ? AND deleted_at IS NULL
-          AND id NOT IN (SELECT book_id FROM books_to_categories)
+        SELECT COUNT(*) as c FROM books b
+        WHERE b.library_id = ? AND b.deleted_at IS NULL
+          AND NOT EXISTS (SELECT 1 FROM books_to_categories btc WHERE btc.book_id = b.id)
       `).get(libraryId) as { c: number }).c;
 
       if (uncategorizedCount > 0) {
@@ -123,11 +133,9 @@ export const folderService = {
     let books: any[] = [];
 
     if (categoryId != null) {
-      const searchCond = q ? `AND b.id IN (SELECT rowid FROM books_fts WHERE books_fts MATCH ?)` : '';
-      const ftsQuery = q
-        ? normalizeYo(q.replace(/['"*(),:;!?@#$%^&{}[\]\\/<>~`+=-]/g, '').trim()).split(/\s+/).map(w => `${w}*`).join(' ')
-        : '';
-      const ftsParams = q && ftsQuery ? [ftsQuery] : [];
+      const ftsQuery = createBookFtsPrefixQuery(q);
+      const searchCond = ftsQuery ? `AND b.id IN (SELECT rowid FROM books_fts WHERE books_fts MATCH ?)` : '';
+      const ftsParams = ftsQuery ? [ftsQuery] : [];
 
       const countRow = db.prepare(`
         SELECT COUNT(*) as c FROM books b
@@ -137,17 +145,40 @@ export const folderService = {
       `).get(categoryId, libraryId, ...ftsParams) as { c: number };
       booksTotal = countRow.c;
 
-      const rawBooks = db.prepare(`
-        SELECT b.* ${RELATION_SUBQUERIES} FROM books b
-        JOIN books_to_categories btc ON btc.book_id = b.id
-        WHERE btc.category_id = ? AND b.library_id = ? AND b.deleted_at IS NULL
-        ${searchCond}
-        ORDER BY ${orderBy}
-        LIMIT ? OFFSET ?
-      `).all(categoryId, libraryId, ...ftsParams, limit, offset) as any[];
-      books = rawBooks.map((row) => bookService.mapRow(row));
+      if (offset < booksTotal) {
+        const useReversePagination = offset > booksTotal / 2;
+        const selectionLimit = useReversePagination
+          ? Math.min(normalizedLimit, booksTotal - offset)
+          : normalizedLimit;
+        const selectionOffset = useReversePagination
+          ? Math.max(0, booksTotal - offset - normalizedLimit)
+          : offset;
+        const orderBy = sortOrder.forward('b');
+        const innerOrder = (useReversePagination ? sortOrder.reverse : sortOrder.forward)('b2');
+        const innerSearchCond = ftsQuery
+          ? `AND b2.id IN (SELECT rowid FROM books_fts WHERE books_fts MATCH ?)`
+          : '';
+        const rawBooks = db.prepare(`
+          SELECT b.*, el.code AS _language_code, ep.name AS _publisher_name
+          FROM books b
+          LEFT JOIN enum_languages el ON el.id = b.language_id
+          LEFT JOIN enum_publishers ep ON ep.id = b.publisher_id
+          WHERE b.id IN (
+            SELECT b2.id
+            FROM books b2
+            JOIN books_to_categories btc ON btc.book_id = b2.id
+            WHERE btc.category_id = ? AND b2.library_id = ? AND b2.deleted_at IS NULL
+            ${innerSearchCond}
+            ORDER BY ${innerOrder}
+            LIMIT ? OFFSET ?
+          )
+          ORDER BY ${orderBy}
+        `).all(categoryId, libraryId, ...ftsParams, selectionLimit, selectionOffset) as any[];
+        hydrateBookListRows(db, rawBooks);
+        books = rawBooks.map((row) => bookService.mapRow(row));
+      }
     }
 
-    return { folders, books, booksTotal, page, limit };
+    return { folders, books, booksTotal, page: normalizedPage, limit: normalizedLimit };
   },
 };

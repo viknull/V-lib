@@ -1,6 +1,19 @@
 import { BaseMetadataExtractor, BookMetadata, ExtractOptions } from './BaseExtractor';
 import { extractTags, FB2_GENRE_MAP } from '@/utils/genres';
 import { DOMParser as XmlDomParser } from '@xmldom/xmldom';
+import { runtimeChildPath, runtimeFileExists } from '@/libs/runtimeFileAccess';
+import { extractVerifiedIsbn } from './isbn';
+
+/**
+ * FB2 cover probing is intentionally tolerant: most imported files do not
+ * contain an embedded cover. Keep its diagnostics opt-in, otherwise a large
+ * import spends substantial time writing thousands of normal-case log lines.
+ */
+function debugFb2(message: string): void {
+  if (process.env.BOOKLIB_DEBUG_FB2 === '1') {
+    console.debug(message);
+  }
+}
 
 /**
  * Экстрактор метаданных для формата FB2 (FictionBook 2.0)
@@ -20,22 +33,22 @@ export class Fb2Extractor extends BaseMetadataExtractor {
       const FULL_READ_THRESHOLD = 50 * 1024 * 1024; // 50MB
       const sizeKB = (file.size / 1024).toFixed(0);
 
-      console.log(`[FB2] file=${file.name}, size=${sizeKB}KB, needsCover=${needsCover}, coversPath="${options?.coversPath || '—'}"`);
+      debugFb2(`[FB2] file=${file.name}, size=${sizeKB}KB, needsCover=${needsCover}, coversPath="${options?.coversPath || '—'}"`);
 
       if (file.name.endsWith('.fbz') || file.name.endsWith('.zip')) {
-        console.log(`[FB2] extracting from zip (full read)`);
+        debugFb2('[FB2] extracting from zip (full read)');
         xmlContent = await this.extractFromZip(file);
       } else if (!needsCover && file.size > 256 * 1024) {
         // Без обложки — частичное чтение
-        console.log(`[FB2] readAsTextPartial: без обложки, до </description>`);
+        debugFb2('[FB2] readAsTextPartial: без обложки, до </description>');
         xmlContent = await this.readAsTextPartial(file);
       } else if (file.size > FULL_READ_THRESHOLD) {
         // Очень большой файл — частичное чтение, обложку не извлекаем
-        console.log(`[FB2] readAsTextPartial: файл слишком большой (${sizeKB}KB > 50MB)`);
+        debugFb2(`[FB2] readAsTextPartial: файл слишком большой (${sizeKB}KB > 50MB)`);
         xmlContent = await this.readAsTextPartial(file);
       } else {
         // Полное чтение (включая binary-теги с обложкой)
-        console.log(`[FB2] readAsText: полное чтение файла (${sizeKB}KB)`);
+        debugFb2(`[FB2] readAsText: полное чтение файла (${sizeKB}KB)`);
         xmlContent = await this.readAsText(file);
       }
 
@@ -65,6 +78,7 @@ export class Fb2Extractor extends BaseMetadataExtractor {
 
       // Извлечение метаданных
       const metadata = this.extractMetadata(titleInfo);
+      const publication = this.extractPublicationInfo(description);
 
       // Извлечь обложку
       const coverResult = await this.extractCoverWithSave(
@@ -86,9 +100,10 @@ export class Fb2Extractor extends BaseMetadataExtractor {
         authors: metadata.authors,
         genres: normalizedGenres,
         description: annotation || this.stripTags(metadata.description),
-        date: this.parseDate(metadata.date),
-        language: metadata.language || 'ru',
-        publisher: metadata.publisher,
+        date: this.parseDate(metadata.date || publication.year),
+        isbn: publication.isbn,
+        language: metadata.language || '',
+        publisher: publication.publisher || metadata.publisher,
         series: metadata.series,
         seriesIndex: metadata.seriesIndex,
         tags,
@@ -228,6 +243,21 @@ export class Fb2Extractor extends BaseMetadataExtractor {
   /**
    * Извлечь базовые метаданные
    */
+  private extractPublicationInfo(description: Element): {
+    isbn?: string;
+    publisher: string;
+    year: string;
+  } {
+    const publication = description.getElementsByTagName('publish-info')[0];
+    if (!publication) return { publisher: '', year: '' };
+    const get = (tagName: string) => publication.getElementsByTagName(tagName)[0]?.textContent?.trim() || '';
+    return {
+      isbn: extractVerifiedIsbn([get('isbn')]),
+      publisher: get('publisher'),
+      year: get('year'),
+    };
+  }
+
   private extractMetadata(titleInfo: Element): {
     title: string;
     authors: string[];
@@ -363,7 +393,7 @@ export class Fb2Extractor extends BaseMetadataExtractor {
     );
     const match = xmlContent.match(re);
     if (!match) {
-      console.warn(`[FB2 cover] binary id="${imageId}" not found by regex`);
+      debugFb2(`[FB2 cover] binary id="${imageId}" not found by regex`);
       return undefined;
     }
 
@@ -376,13 +406,13 @@ export class Fb2Extractor extends BaseMetadataExtractor {
       // Buffer.from с 'base64' автоматически игнорирует пробелы и переносы строк
       const bytes = Buffer.from(match[1], 'base64');
       if (bytes.length === 0) {
-        console.warn(`[FB2 cover] binary id="${imageId}" decoded to 0 bytes (base64 len=${base64Len})`);
+        debugFb2(`[FB2 cover] binary id="${imageId}" decoded to 0 bytes (base64 len=${base64Len})`);
         return undefined;
       }
       if (bytes.length < 1024) {
-        console.warn(`[FB2 cover] binary id="${imageId}" suspiciously small: ${bytes.length} bytes (base64 len=${base64Len}, content-type=${contentType})`);
+        debugFb2(`[FB2 cover] binary id="${imageId}" suspiciously small: ${bytes.length} bytes (base64 len=${base64Len}, content-type=${contentType})`);
       } else {
-        console.log(`[FB2 cover] binary id="${imageId}" OK: ${bytes.length} bytes, content-type=${contentType}`);
+        debugFb2(`[FB2 cover] binary id="${imageId}" OK: ${bytes.length} bytes, content-type=${contentType}`);
       }
       return new Blob([bytes], { type: contentType });
     } catch (err) {
@@ -401,7 +431,7 @@ export class Fb2Extractor extends BaseMetadataExtractor {
     options?: ExtractOptions
   ): Promise<{ blob: Blob | undefined; coverFileName: string | undefined; coverSavedPath: string | undefined }> {
     if (options?.skipCover) {
-      console.log(`[FB2] extractCover: пропущено (skipCover=true)`);
+      debugFb2('[FB2] extractCover: пропущено (skipCover=true)');
       return { blob: undefined, coverFileName: undefined, coverSavedPath: undefined };
     }
 
@@ -413,14 +443,14 @@ export class Fb2Extractor extends BaseMetadataExtractor {
       : null;
 
     if (coverFile) {
-      console.log(`[FB2] extractCover: пропущено — файл уже есть (${coverFile})`);
+      debugFb2(`[FB2] extractCover: пропущено — файл уже есть (${coverFile})`);
       return { blob: undefined, coverFileName: baseName + '.jpg', coverSavedPath: coverFile };
     }
 
     // Извлечь обложку из FB2
     const coverBlob = await this.extractCover(xmlDoc, xmlContent);
     if (!coverBlob) {
-      console.log(`[FB2] extractCover: не извлечена (нет cover-image в FB2)`);
+      debugFb2('[FB2] extractCover: не извлечена (нет cover-image в FB2)');
       return { blob: undefined, coverFileName: undefined, coverSavedPath: undefined };
     }
 
@@ -428,7 +458,7 @@ export class Fb2Extractor extends BaseMetadataExtractor {
     const coverFileName = baseName + '.jpg';
     const savedPath = await this._saveCoverToDisk(coverBlob, coverFileName, options?.coversPath);
     if (savedPath) {
-      console.log(`[FB2] extractCover: сохранено → ${savedPath} (${(coverBlob.size / 1024).toFixed(0)}KB)`);
+      debugFb2(`[FB2] extractCover: сохранено → ${savedPath} (${(coverBlob.size / 1024).toFixed(0)}KB)`);
     }
 
     return { blob: coverBlob, coverFileName, coverSavedPath: savedPath || undefined };
@@ -438,12 +468,9 @@ export class Fb2Extractor extends BaseMetadataExtractor {
    * Проверить существует ли обложка в coversPath с любым расширением
    */
   private _resolveCoverFile(baseName: string, coversPath: string): string | null {
-    const { existsSync } = require('fs');
-    const { join } = require('path');
-
     for (const ext of ['jpg', 'jpeg', 'png', 'webp']) {
-      const filePath = join(coversPath, `${baseName}.${ext}`);
-      if (existsSync(filePath)) return filePath;
+      const filePath = runtimeChildPath(coversPath, `${baseName}.${ext}`);
+      if (runtimeFileExists(filePath)) return filePath;
     }
     return null;
   }
@@ -455,17 +482,16 @@ export class Fb2Extractor extends BaseMetadataExtractor {
     if (!coversPath) return undefined;
 
     const { writeFileSync, mkdirSync, existsSync } = require('fs');
-    const { join } = require('path');
 
     try {
       if (!existsSync(coversPath)) mkdirSync(coversPath, { recursive: true });
-      const filePath = join(coversPath, coverFileName);
+      const filePath = runtimeChildPath(coversPath, coverFileName);
       const arrayBuffer = await blob.arrayBuffer();
       const buffer = Buffer.from(new Uint8Array(arrayBuffer));
       writeFileSync(filePath, buffer);
       return filePath;
     } catch (err) {
-      console.log(`[FB2] _saveCoverToDisk: ошибка — ${err}`);
+      debugFb2(`[FB2] _saveCoverToDisk: ошибка — ${err}`);
       return undefined;
     }
   }
@@ -479,11 +505,11 @@ export class Fb2Extractor extends BaseMetadataExtractor {
     // Диагностика: проверить что реально есть в XML
     const hasCoverpageRaw = xmlContent.includes('<coverpage');
     const binaryTagMatches = xmlContent.match(/<binary\b[^>]*>/gi);
-    console.log(`[FB2 cover] raw XML check: <coverpage in string=${hasCoverpageRaw}, <binary> tags found=${binaryTagMatches?.length ?? 0}`);
+    debugFb2(`[FB2 cover] raw XML check: <coverpage in string=${hasCoverpageRaw}, <binary> tags found=${binaryTagMatches?.length ?? 0}`);
     if (binaryTagMatches && binaryTagMatches.length > 0) {
       // Показать первые 3 открывающих тега binary для диагностики
       for (const tag of binaryTagMatches.slice(0, 3)) {
-        console.log(`[FB2 cover]   binary tag: ${tag.substring(0, 200)}`);
+        debugFb2(`[FB2 cover]   binary tag: ${tag.substring(0, 200)}`);
       }
     }
 
@@ -494,17 +520,17 @@ export class Fb2Extractor extends BaseMetadataExtractor {
       if (imageElement) {
         const href = this.getImageHref(imageElement);
         const imageId = href.startsWith('#') ? href.substring(1) : href;
-        console.log(`[FB2 cover] coverpage href="${href}" → imageId="${imageId}"`);
+        debugFb2(`[FB2 cover] coverpage href="${href}" → imageId="${imageId}"`);
 
         if (imageId) {
           const blob = this.extractBinaryFromSource(xmlContent, imageId);
           if (blob) return blob;
         }
       } else {
-        console.warn('[FB2 cover] coverpage found but no <image> inside');
+        debugFb2('[FB2 cover] coverpage found but no <image> inside');
       }
     } else {
-      console.warn(`[FB2 cover] xmldom getElementsByTagName("coverpage") returned nothing (raw string has it: ${hasCoverpageRaw})`);
+      debugFb2(`[FB2 cover] xmldom getElementsByTagName("coverpage") returned nothing (raw string has it: ${hasCoverpageRaw})`);
     }
 
     // 2. Fallback: regex по coverpage в исходной строке (на случай если xmldom не нашёл)
@@ -513,7 +539,7 @@ export class Fb2Extractor extends BaseMetadataExtractor {
       if (cpMatch) {
         const imgMatch = cpMatch[1].match(/(?:l:|xlink:)?href=["']#?([^"']+)["']/i);
         if (imgMatch) {
-          console.log(`[FB2 cover] regex coverpage found imageId="${imgMatch[1]}"`);
+          debugFb2(`[FB2 cover] regex coverpage found imageId="${imgMatch[1]}"`);
           const blob = this.extractBinaryFromSource(xmlContent, imgMatch[1]);
           if (blob) return blob;
         }
@@ -521,7 +547,7 @@ export class Fb2Extractor extends BaseMetadataExtractor {
     }
 
     // 3. Fallback: первый binary с content-type image/*
-    console.log('[FB2 cover] trying fallback: first binary with image/* content-type');
+    debugFb2('[FB2 cover] trying fallback: first binary with image/* content-type');
     if (binaryTagMatches) {
       for (const tag of binaryTagMatches) {
         const idMatch = tag.match(/\bid=["']([^"']+)["']/i);
@@ -530,14 +556,14 @@ export class Fb2Extractor extends BaseMetadataExtractor {
         const id = idMatch[1];
         const ct = ctMatch?.[1] || '';
         if (ct.startsWith('image/')) {
-          console.log(`[FB2 cover] fallback candidate: id="${id}" content-type="${ct}"`);
+          debugFb2(`[FB2 cover] fallback candidate: id="${id}" content-type="${ct}"`);
           const blob = this.extractBinaryFromSource(xmlContent, id);
           if (blob) return blob;
         }
       }
     }
 
-    console.warn('[FB2 cover] no cover found at all');
+    debugFb2('[FB2 cover] no cover found at all');
     return undefined;
   }
 

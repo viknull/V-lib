@@ -29,6 +29,7 @@ export interface BookMetadata {
   genres: string[];
   description: string;
   date?: string;
+  isbn?: string;
   language: string;
   publisher?: string;
   series?: string;

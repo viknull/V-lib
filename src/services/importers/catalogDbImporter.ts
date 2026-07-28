@@ -1,10 +1,58 @@
 import type { SourceConfig, CatalogDbSourceConfig } from '@/types/library';
-import type { BookImporter, ImportedBook, ValidationResult, ScanOptions } from './types';
-import { existsSync, readFileSync } from 'fs';
-import { basename, join } from 'path';
+import type {
+  BookImporter,
+  ImportedBook,
+  ValidationResult,
+  ScanOptions,
+  FileContentStream,
+  ImportScanPlan,
+} from './types';
+import { openLocalFileStream, resolvePathInRoot } from './fileStreaming';
+import { existsSync, readFileSync, statSync } from 'fs';
+import { basename } from 'path';
 import { readCover } from '@/services/catalogDbCoverService';
 import Database from 'better-sqlite3';
 import { cleanBookAuthors, cleanBookDescription, cleanBookTitle } from './metadataNormalize';
+import { makePhysicalFileIdentity } from '../import/physicalFileIdentity';
+
+const CATALOG_BOOK_FORMATS = new Set([
+  'epub', 'fb2', 'fbz', 'pdf', 'mobi', 'azw', 'azw3', 'cbz',
+  'txt', 'md', 'djvu', 'doc', 'docx', 'rtf', 'htm', 'html',
+]);
+const CATALOG_FORMAT_ALIASES: Record<string, string> = {
+  djv: 'djvu',
+};
+
+interface CatalogScanFilters {
+  formats: Set<string> | null;
+  languages: Set<string> | null;
+}
+
+interface CatalogFileInfo {
+  relativePath: string;
+  size: number;
+  mtime: number;
+}
+
+function normalizeCatalogFormat(raw: unknown): string | null {
+  const candidate = String(raw || 'pdf').trim().replace(/^\./, '').toLowerCase();
+  const format = CATALOG_FORMAT_ALIASES[candidate] || candidate;
+  return CATALOG_BOOK_FORMATS.has(format) ? format : null;
+}
+
+function makeScanFilters(options?: ScanOptions): CatalogScanFilters {
+  const formats = options?.formats
+    ? new Set(options.formats.map(normalizeCatalogFormat).filter((format): format is string => !!format))
+    : null;
+  const languages = options?.languages
+    ? new Set(options.languages.map(language => language.trim().toLowerCase()).filter(Boolean))
+    : null;
+  return { formats, languages };
+}
+
+function rowLanguage(row: any): string {
+  return String(row.language || row.lang_detected || '').trim().toLowerCase();
+}
 
 // ─── Compound title parser ──────────────────────────────────────────────────
 // Many catalog.db entries have author/year embedded in the title, e.g.:
@@ -133,6 +181,65 @@ function parseCompoundTitle(
 export class CatalogDbImporter implements BookImporter {
   readonly type = 'catalog_db';
 
+  private matchesFilters(row: any, filters: CatalogScanFilters): string | null {
+    const format = normalizeCatalogFormat(row.file_ext);
+    if (!format) return null;
+    if (filters.formats && !filters.formats.has(format)) return null;
+
+    const language = rowLanguage(row);
+    // Keep unknown-language records in a scoped import: excluding them would
+    // make a language filter silently discard metadata that the source lacks.
+    if (filters.languages && language && !filters.languages.has(language)) return null;
+    return format;
+  }
+
+  private inspectFile(config: CatalogDbSourceConfig, fileName: unknown): CatalogFileInfo | null {
+    if (typeof fileName !== 'string' || !fileName.trim()) return null;
+    const relativePath = fileName.trim().replace(/\\/g, '/');
+    try {
+      const fullPath = resolvePathInRoot(config.books_path, relativePath);
+      const stat = statSync(fullPath);
+      if (!stat.isFile()) return null;
+      return {
+        relativePath,
+        size: stat.size,
+        mtime: Math.floor(stat.mtimeMs),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  private countImportableRows(
+    extDb: Database.Database,
+    config: CatalogDbSourceConfig,
+    options?: ScanOptions,
+  ): number {
+    const filters = makeScanFilters(options);
+    const limit = options?.limit;
+    let lastId = 0;
+    let accepted = 0;
+
+    while (true) {
+      const rows = extDb.prepare(`
+        SELECT id, file_name, file_ext, language, lang_detected
+        FROM books
+        WHERE duplicate_of IS NULL AND id > ?
+        ORDER BY id
+        LIMIT 5000
+      `).all(lastId) as any[];
+      if (rows.length === 0) return accepted;
+
+      for (const row of rows) {
+        if (!this.matchesFilters(row, filters)) continue;
+        if (!this.inspectFile(config, row.file_name)) continue;
+        accepted++;
+        if (limit && accepted >= limit) return accepted;
+      }
+      lastId = rows[rows.length - 1].id;
+    }
+  }
+
   async validate(config: SourceConfig): Promise<ValidationResult> {
     const c = config as CatalogDbSourceConfig;
     const errors: string[] = [];
@@ -146,6 +253,8 @@ export class CatalogDbImporter implements BookImporter {
 
     if (!c.books_path) {
       errors.push('books_path is required');
+    } else if (!existsSync(c.books_path)) {
+      errors.push(`books_path not found: ${c.books_path}`);
     }
 
     if (errors.length > 0) return { valid: false, errors, warnings };
@@ -165,14 +274,43 @@ export class CatalogDbImporter implements BookImporter {
     }
   }
 
-  async *scan(sourceId: number, config: SourceConfig, options?: ScanOptions): AsyncGenerator<ImportedBook> {
+  async prepareScan(
+    _sourceId: number,
+    config: SourceConfig,
+    options?: ScanOptions,
+  ): Promise<ImportScanPlan> {
+    const c = config as CatalogDbSourceConfig;
+    options?.onStage?.('Проверка доступных файлов catalog.db...');
+    const extDb = new Database(c.db_path, { readonly: true });
+    try {
+      const totalItems = this.countImportableRows(extDb, c, options);
+      return {
+        sourceType: this.type,
+        mode: 'bulk',
+        // Even an empty catalog scan must run the stale-file cleanup phase.
+        isEmpty: false,
+        totalItems,
+        summary: `Доступно файлов catalog.db: ${totalItems.toLocaleString()}`,
+      };
+    } finally {
+      extDb.close();
+    }
+  }
+
+  async *scan(
+    sourceId: number,
+    config: SourceConfig,
+    options?: ScanOptions,
+    plan?: ImportScanPlan,
+  ): AsyncGenerator<ImportedBook> {
     const c = config as CatalogDbSourceConfig;
     const extDb = new Database(c.db_path, { readonly: true });
 
-    // Total count
-    const total = (extDb.prepare(
-      'SELECT COUNT(*) as cnt FROM books WHERE duplicate_of IS NULL'
-    ).get() as any).cnt;
+    const filters = makeScanFilters(options);
+    const progressTotal = plan?.sourceType === this.type
+      ? plan.totalItems || 0
+      : this.countImportableRows(extDb, c, options);
+    options?.onProgress?.(0, progressTotal);
 
     const BATCH = 5000;
     let lastId = 0;
@@ -196,12 +334,12 @@ export class CatalogDbImporter implements BookImporter {
       if (rows.length === 0) break;
 
       for (const row of rows) {
-        const format = (row.file_ext || 'pdf').toLowerCase();
-        if (options?.formats && !options.formats.includes(format.toUpperCase())) continue;
+        const format = this.matchesFilters(row, filters);
+        if (!format) continue;
 
-        // Language filter
-        const lang = (row.language || row.lang_detected || '').toLowerCase();
-        if (options?.languages && lang && !options.languages.includes(lang)) continue;
+        const lang = rowLanguage(row);
+        const fileInfo = this.inspectFile(c, row.file_name);
+        if (!fileInfo) continue;
 
         const rawAuthors = cleanBookAuthors(row._authors
           ? row._authors.split('|||').filter(Boolean)
@@ -238,10 +376,9 @@ export class CatalogDbImporter implements BookImporter {
         const publisher = row.publisher || row.meta_publisher || row.file_publisher || undefined;
 
         // Virtual path: catalog_db://sourceId/relative_file_name — resolved at read time via config.books_path
-        const filePath = row.file_name
-          ? `catalog_db://${sourceId}/${row.file_name.replace(/\\/g, '/')}`
-          : `catalog_db://${sourceId}/`;
+        const filePath = `catalog_db://${sourceId}/${fileInfo.relativePath}`;
         const coverFilename = row.cover || row.cover_url || undefined;
+        const physicalFileIdentity = makePhysicalFileIdentity('catalog_db', c, fileInfo.relativePath);
 
         // Get cross-references
         let flibId: number | undefined;
@@ -277,12 +414,14 @@ export class CatalogDbImporter implements BookImporter {
           genres: tags, // catalog.db uses tags as genre-like classification
           format,
           filePath,
-          fileSize: row.file_size || row.size || undefined,
+          fileSize: fileInfo.size,
           md5: row.md5 || row.file_md5 || undefined,
           coverPath: coverFilename,
           sourceMetadata: {
             catalogId: row.id,
-            originalFilename: row.file_name ? basename(row.file_name.replace(/\\/g, '/')) : undefined,
+            originalFilename: basename(fileInfo.relativePath),
+            fileMtime: fileInfo.mtime,
+            physicalFileIdentity,
             coverFilename,
             flibId,
             libgenId,
@@ -294,7 +433,8 @@ export class CatalogDbImporter implements BookImporter {
         };
 
         processed++;
-        options?.onProgress?.(processed, total);
+        const currentTotal = progressTotal || processed;
+        options?.onProgress?.(Math.min(processed, currentTotal), currentTotal);
 
         yield book;
       }
@@ -310,10 +450,19 @@ export class CatalogDbImporter implements BookImporter {
     // Virtual path: catalog_db://sourceId/relative_file_name
     const match = filePath.match(/^catalog_db:\/\/\d+\/(.+)$/);
     if (match) {
-      return readFileSync(join(c.books_path, match[1]));
+      return readFileSync(resolvePathInRoot(c.books_path, match[1]));
     }
     // Backward compat: real path or old catalog://id placeholder
     return readFileSync(filePath);
+  }
+
+  async getFileStream(config: SourceConfig, filePath: string): Promise<FileContentStream> {
+    const c = config as CatalogDbSourceConfig;
+    const match = filePath.match(/^catalog_db:\/\/\d+\/(.+)$/);
+    const realPath = match
+      ? resolvePathInRoot(c.books_path, match[1])
+      : filePath;
+    return openLocalFileStream(realPath, match ? c.books_path : undefined);
   }
 
   async getCover(config: SourceConfig, book: ImportedBook): Promise<Buffer | null> {

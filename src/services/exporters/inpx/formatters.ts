@@ -1,6 +1,13 @@
 import type { InpxAnnotationEntry, InpxExportBookRow } from './types';
+import { FIELD_SEPARATOR } from '@/services/inpx/constants';
+import { normalizeBookRating } from '@/services/metadata/metadataNormalizer';
 
-const FIELD_SEP = '\x04';
+function cleanInpField(value: string | number | null | undefined): string {
+  return String(value ?? '')
+    .replace(/[\r\n\u0000-\u0003\u0004]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
 
 export function groupName(groupIndex: number, batchSize: number): string {
   const start = groupIndex * batchSize;
@@ -10,10 +17,11 @@ export function groupName(groupIndex: number, batchSize: number): string {
 }
 
 function splitAuthorToInp(name: string): string {
-  const parts = name.trim().split(/\s+/);
-  const lastName = parts[0] ?? '';
-  const firstName = parts[1] ?? '';
-  const middleName = parts.slice(2).join(' ');
+  const parts = cleanInpField(name).split(/\s+/);
+  const cleanPart = (part: string) => part.replace(/[,:]/g, ' ');
+  const lastName = cleanPart(parts[0] ?? '');
+  const firstName = cleanPart(parts[1] ?? '');
+  const middleName = cleanPart(parts.slice(2).join(' '));
   return `${lastName},${firstName},${middleName}`;
 }
 
@@ -36,7 +44,11 @@ function formatAuthorsInp(raw: string | null): string {
 
 function formatGenresInp(raw: string | null): string {
   if (!raw) return '';
-  return raw.replace(/,/g, ':');
+  return raw
+    .split(',')
+    .map((genre) => cleanInpField(genre).replace(/:/g, ' '))
+    .filter(Boolean)
+    .join(':');
 }
 
 function escapeXml(s: string): string {
@@ -57,38 +69,46 @@ export function formatInpLine(
 ): string {
   const format = (book.format ?? 'fb2').toLowerCase();
   const fileName = libId;
+  const rating = normalizeBookRating(book.rating);
   const fields = [
     formatAuthorsInp(book.authors_raw),
     formatGenresInp(book.genre_codes),
-    book.title,
-    book.series_name ?? '',
+    cleanInpField(book.title),
+    cleanInpField(book.series_name),
     String(Math.round(book.series_index ?? 0)),
-    fileName,
+    cleanInpField(fileName),
     String(book.file_size ?? 0),
-    libId,
+    cleanInpField(libId),
     '0',
-    format,
-    exportDate,
-    book.language ?? 'ru',
-    '0',
-    book.keywords ?? '',
-    String(book.year ?? ''),
-    sourceLib,
+    cleanInpField(format),
+    cleanInpField(exportDate),
     String(insideNo),
+    cleanInpField(book.language ?? 'ru'),
+    rating == null ? '' : cleanInpField(rating),
+    cleanInpField(book.keywords),
+    String(book.year ?? ''),
+    cleanInpField(sourceLib),
   ];
-  return fields.join(FIELD_SEP) + '\r\n';
+  // Canonical INPX rows terminate with a field separator. The 17 named
+  // structure fields therefore produce 18 split segments, matching Flibusta.
+  return fields.join(FIELD_SEPARATOR) + FIELD_SEPARATOR + '\r\n';
+}
+
+export function formatAnnotationXmlEntry(book: InpxAnnotationEntry): string {
+  const fileName = escapeXml(`${book.libId}.${book.format}`);
+  const lines = [`<file name="${fileName}">`];
+  for (const para of book.description.split('\n')) {
+    const text = para.trim();
+    if (text) lines.push(`  <p>${escapeXml(text)}</p>`);
+  }
+  lines.push('</file>');
+  return lines.join('\n');
 }
 
 export function buildAnnotationsXml(books: InpxAnnotationEntry[]): string {
   const lines = ['<?xml version="1.0" encoding="UTF-8"?>', '<annotations>'];
   for (const book of books) {
-    const fileName = escapeXml(`${book.libId}.${book.format}`);
-    lines.push(`<file name="${fileName}">`);
-    for (const para of book.description.split('\n')) {
-      const text = para.trim();
-      if (text) lines.push(`  <p>${escapeXml(text)}</p>`);
-    }
-    lines.push('</file>');
+    lines.push(formatAnnotationXmlEntry(book));
   }
   lines.push('</annotations>');
   return lines.join('\n');

@@ -1,10 +1,20 @@
 import { access } from 'fs/promises';
 import { join } from 'path';
-import { execFile } from 'child_process';
-import { promisify } from 'util';
+import {
+  open7zEntryStream,
+  openZipEntryStream,
+  readStreamToBuffer,
+  readZipEntriesWithPrefix,
+} from '@/services/importers/fileStreaming';
 
-const execFileAsync = promisify(execFile);
 const TAG = '[inpxImageRestore]';
+const MAX_IMAGE_ENTRY_BYTES = 32 * 1024 * 1024;
+const MAX_IMAGES_BYTES = 128 * 1024 * 1024;
+const DEBUG = process.env.DEBUG_INPX_IMAGE_RESTORE === '1';
+
+function debug(message: string): void {
+  if (DEBUG) console.log(message);
+}
 
 // ─── MIME detection ───────────────────────────────────────────────────────────
 
@@ -33,51 +43,18 @@ async function pathExists(p: string): Promise<boolean> {
  * Returns a map: entryName (relative to prefix) → raw bytes.
  * entryName has the prefix stripped, e.g. "79797/cover" → "cover".
  */
-async function readZipEntriesWithPrefix(
-  zipPath: string,
-  prefix: string,  // e.g. "79797/"
-): Promise<Map<string, Buffer>> {
-  const result = new Map<string, Buffer>();
+async function readBookImageEntries(zipPath: string, prefix: string): Promise<Map<string, Buffer>> {
   try {
-    const { ZipReader } = await import('@zip.js/zip.js');
-    const { open } = await import('fs/promises');
-
-    // Use FileHandle for streaming without loading whole zip into memory
-    const fh = await open(zipPath, 'r');
-    const stat = await fh.stat();
-
-    const zipLib = await import('@zip.js/zip.js');
-    class FileHandleReader extends zipLib.Reader<string> {
-      private readonly _fh = fh;
-      constructor() { super(''); this.size = stat.size; }
-      async readUint8Array(index: number, length: number): Promise<Uint8Array> {
-        const buf = new Uint8Array(length);
-        await this._fh.read(buf, 0, length, index);
-        return buf;
-      }
-    }
-
-    const reader = new ZipReader(new FileHandleReader());
-    const entries = await reader.getEntries();
-
-    for (const entry of entries) {
-      if (entry.directory) continue;
-      if (!entry.filename.startsWith(prefix)) continue;
-      const name = entry.filename.slice(prefix.length); // strip prefix
-      if (!name || name.includes('/')) continue;         // only direct children
-
-      if (!('getData' in entry)) continue;
-      const { Uint8ArrayWriter } = await import('@zip.js/zip.js');
-      const data = await (entry as any).getData(new Uint8ArrayWriter());
-      result.set(name, Buffer.from(data));
-    }
-
-    await reader.close().catch(() => {});
-    await fh.close().catch(() => {});
+    const entries = await readZipEntriesWithPrefix(zipPath, prefix, {
+      directChildrenOnly: true,
+      maxEntryBytes: MAX_IMAGE_ENTRY_BYTES,
+      maxTotalBytes: MAX_IMAGES_BYTES,
+    });
+    return new Map([...entries].map(([name, data]) => [name.slice(prefix.length), data]));
   } catch (err) {
     console.warn(`${TAG} failed to read ZIP ${zipPath}:`, err);
   }
-  return result;
+  return new Map();
 }
 
 /**
@@ -85,37 +62,8 @@ async function readZipEntriesWithPrefix(
  */
 async function readZipEntry(zipPath: string, entryName: string): Promise<Buffer | null> {
   try {
-    const { ZipReader } = await import('@zip.js/zip.js');
-    const { open } = await import('fs/promises');
-    const fh = await open(zipPath, 'r');
-    const stat = await fh.stat();
-
-    const zipLib = await import('@zip.js/zip.js');
-    class FileHandleReader extends zipLib.Reader<string> {
-      private readonly _fh = fh;
-      constructor() { super(''); this.size = stat.size; }
-      async readUint8Array(index: number, length: number): Promise<Uint8Array> {
-        const buf = new Uint8Array(length);
-        await this._fh.read(buf, 0, length, index);
-        return buf;
-      }
-    }
-
-    const reader = new ZipReader(new FileHandleReader());
-    const entries = await reader.getEntries();
-
-    for (const entry of entries) {
-      if (entry.directory || entry.filename !== entryName) continue;
-      if (!('getData' in entry)) continue;
-      const { Uint8ArrayWriter } = await import('@zip.js/zip.js');
-      const data = await (entry as any).getData(new Uint8ArrayWriter());
-      await reader.close().catch(() => {});
-      await fh.close().catch(() => {});
-      return Buffer.from(data);
-    }
-
-    await reader.close().catch(() => {});
-    await fh.close().catch(() => {});
+    const { stream } = await openZipEntryStream(zipPath, entryName);
+    return await readStreamToBuffer(stream, MAX_IMAGE_ENTRY_BYTES);
   } catch (err) {
     console.warn(`${TAG} failed to read entry "${entryName}" from ZIP ${zipPath}:`, err);
   }
@@ -127,12 +75,8 @@ async function readZipEntry(zipPath: string, entryName: string): Promise<Buffer 
  */
 async function read7zEntry(archivePath: string, entryName: string): Promise<Buffer | null> {
   try {
-    const { path7za } = require('7zip-bin') as { path7za: string };
-    const { stdout } = await execFileAsync(path7za, ['e', archivePath, entryName, '-so'], {
-      maxBuffer: 32 * 1024 * 1024,
-      encoding: 'buffer',
-    });
-    return stdout as unknown as Buffer;
+    const { stream } = await open7zEntryStream(archivePath, entryName);
+    return await readStreamToBuffer(stream, MAX_IMAGE_ENTRY_BYTES);
   } catch {
     return null;
   }
@@ -156,9 +100,9 @@ async function loadIllustrations(
 
   const zipPath = join(imagesPath, `${folder}.zip`);
   if (await pathExists(zipPath)) {
-    console.log(`${TAG} loading illustrations from ZIP: ${zipPath} prefix="${prefix}"`);
-    const map = await readZipEntriesWithPrefix(zipPath, prefix);
-    console.log(`${TAG} illustrations found: ${map.size}`);
+    debug(`${TAG} loading illustrations from ZIP: ${zipPath} prefix="${prefix}"`);
+    const map = await readBookImageEntries(zipPath, prefix);
+    debug(`${TAG} illustrations found: ${map.size}`);
     return map;
   }
 
@@ -167,7 +111,7 @@ async function loadIllustrations(
     // 7z: list entries and extract each matching one
     // Since 7zip-bin doesn't natively support prefix listing, we skip 7z for images
     // (the C++ reference also primarily uses ZIP for image archives)
-    console.log(`${TAG} 7z images archive not supported, skipping: ${sevenZPath}`);
+    debug(`${TAG} 7z images archive not supported, skipping: ${sevenZPath}`);
   }
 
   return new Map();
@@ -185,15 +129,15 @@ async function loadCover(
 ): Promise<Buffer | null> {
   const zipPath = join(coversPath, `${folder}.zip`);
   if (await pathExists(zipPath)) {
-    console.log(`${TAG} loading cover from ZIP: ${zipPath} entry="${bookId}"`);
+    debug(`${TAG} loading cover from ZIP: ${zipPath} entry="${bookId}"`);
     const buf = await readZipEntry(zipPath, bookId);
-    if (buf) console.log(`${TAG} cover loaded: ${buf.length} bytes`);
+    if (buf) debug(`${TAG} cover loaded: ${buf.length} bytes`);
     return buf;
   }
 
   const sevenZPath = join(coversPath, `${folder}.7z`);
   if (await pathExists(sevenZPath)) {
-    console.log(`${TAG} loading cover from 7z: ${sevenZPath} entry="${bookId}"`);
+    debug(`${TAG} loading cover from 7z: ${sevenZPath} entry="${bookId}"`);
     return read7zEntry(sevenZPath, bookId);
   }
 
@@ -203,19 +147,12 @@ async function loadCover(
 // ─── FB2 XML patcher ──────────────────────────────────────────────────────────
 
 /**
- * Returns true if the string contains only whitespace (empty binary body).
- */
-function isEmptyBody(s: string): boolean {
-  return /^\s*$/.test(s);
-}
-
-/**
  * Extracts `id` attribute value from a <binary> opening tag's attribute string.
  * e.g. ' id="cover.jpg" content-type="image/jpeg"' → "cover.jpg"
  */
 function extractId(attrs: string): string | null {
-  const m = attrs.match(/\bid\s*=\s*"([^"]+)"/i);
-  return m ? m[1] : null;
+  const m = attrs.match(/\bid\s*=\s*(["'])(.*?)\1/i);
+  return m ? m[2] : null;
 }
 
 /**
@@ -232,9 +169,211 @@ function stem(name: string): string {
  */
 function setContentType(attrs: string, mime: string): string {
   if (/content-type\s*=/i.test(attrs)) {
-    return attrs.replace(/content-type\s*=\s*"[^"]*"/i, `content-type="${mime}"`);
+    return attrs.replace(/content-type\s*=\s*(["']).*?\1/i, `content-type="${mime}"`);
   }
   return `${attrs} content-type="${mime}"`;
+}
+
+interface Fb2Encoding {
+  label: string;
+  asciiCompatible: boolean;
+}
+
+interface BytePatch {
+  start: number;
+  end: number;
+  segments: readonly Buffer[];
+  insertedLength: number;
+}
+
+const BINARY_OPEN = Buffer.from('<binary', 'ascii');
+const BINARY_CLOSE = Buffer.from('</binary>', 'ascii');
+const FICTION_BOOK_CLOSE = Buffer.from('</FictionBook>', 'ascii');
+const TAG_END = Buffer.from('>', 'ascii');
+const DOUBLE_QUOTE = Buffer.from('"', 'ascii');
+const SINGLE_QUOTE = Buffer.from("'", 'ascii');
+
+function detectFb2Encoding(content: Buffer): Fb2Encoding {
+  if (content.length >= 2 && content[0] === 0xff && content[1] === 0xfe) {
+    return { label: 'utf-16le', asciiCompatible: false };
+  }
+  if (content.length >= 2 && content[0] === 0xfe && content[1] === 0xff) {
+    return { label: 'utf-16be', asciiCompatible: false };
+  }
+
+  const header = content.subarray(0, Math.min(content.length, 1024)).toString('latin1');
+  const declared = header.match(/<\?xml[\s\S]*?\bencoding\s*=\s*["']([^"']+)["'][\s\S]*?\?>/i)?.[1]
+    ?.trim();
+  const label = declared || 'utf-8';
+  const normalized = label.toLowerCase().replace(/[\s_-]+/g, '');
+  const asciiCompatible = !normalized.startsWith('utf16')
+    && !normalized.startsWith('utf32')
+    && !normalized.startsWith('ucs2')
+    && !normalized.startsWith('ucs4');
+
+  return { label, asciiCompatible };
+}
+
+function decodeXmlFragment(data: Buffer, encoding: string): string {
+  try {
+    return new TextDecoder(encoding, { fatal: true }).decode(data);
+  } catch {
+    // Attribute identifiers are normally ASCII. Latin-1 is a byte-preserving
+    // fallback for unknown legacy labels and cannot corrupt the source buffer.
+    return data.toString('latin1');
+  }
+}
+
+function isXmlWhitespace(data: Buffer, start: number, end: number): boolean {
+  for (let i = start; i < end; i += 1) {
+    const byte = data[i];
+    if (byte !== 0x09 && byte !== 0x0a && byte !== 0x0d && byte !== 0x20) return false;
+  }
+  return true;
+}
+
+function collectImageReferences(
+  content: Buffer,
+  encoding: string,
+): Map<string, Buffer> {
+  const references = new Map<string, Buffer>();
+
+  for (const quote of [DOUBLE_QUOTE, SINGLE_QUOTE]) {
+    const prefix = Buffer.concat([Buffer.from('href=', 'ascii'), quote, Buffer.from('#', 'ascii')]);
+    let cursor = 0;
+    while (cursor < content.length) {
+      const prefixStart = content.indexOf(prefix, cursor);
+      if (prefixStart < 0) break;
+      const idStart = prefixStart + prefix.length;
+      const idEnd = content.indexOf(quote, idStart);
+      if (idEnd < 0) break;
+
+      const idBytes = content.subarray(idStart, idEnd);
+      const id = decodeXmlFragment(idBytes, encoding);
+      references.set(stem(id), idBytes);
+      cursor = idEnd + quote.length;
+    }
+  }
+
+  return references;
+}
+
+function base64Buffer(data: Buffer): Buffer {
+  return Buffer.from(data.toString('base64'), 'ascii');
+}
+
+function applyBytePatches(content: Buffer, patches: BytePatch[]): Buffer {
+  if (patches.length === 0) return content;
+  patches.sort((a, b) => a.start - b.start);
+
+  let resultLength = content.length;
+  let previousEnd = 0;
+  for (const patch of patches) {
+    if (patch.start < previousEnd || patch.end < patch.start) {
+      throw new Error('Overlapping FB2 binary patches');
+    }
+    resultLength += patch.insertedLength - (patch.end - patch.start);
+    previousEnd = patch.end;
+  }
+
+  const chunks: Buffer[] = [];
+  let cursor = 0;
+  for (const patch of patches) {
+    if (patch.start > cursor) chunks.push(content.subarray(cursor, patch.start));
+    chunks.push(...patch.segments);
+    cursor = patch.end;
+  }
+  if (cursor < content.length) chunks.push(content.subarray(cursor));
+
+  return Buffer.concat(chunks, resultLength);
+}
+
+/**
+ * Fast path for UTF-8 and legacy single-byte encodings (including Windows-1251).
+ * It scans only ASCII XML syntax and copies all untouched source bytes verbatim,
+ * so the book text never passes through a lossy decode/encode cycle.
+ */
+function patchAsciiCompatibleFb2(
+  content: Buffer,
+  imageMap: ReadonlyMap<string, Buffer>,
+  encoding: string,
+): Buffer {
+  const remaining = new Map(imageMap);
+  const patches: BytePatch[] = [];
+  let cursor = 0;
+
+  while (cursor < content.length) {
+    const binaryStart = content.indexOf(BINARY_OPEN, cursor);
+    if (binaryStart < 0) break;
+    const openingEnd = content.indexOf(TAG_END, binaryStart + BINARY_OPEN.length);
+    if (openingEnd < 0) break;
+    const closingStart = content.indexOf(BINARY_CLOSE, openingEnd + 1);
+    if (closingStart < 0) break;
+    const closingEnd = closingStart + BINARY_CLOSE.length;
+
+    const attrsBytes = content.subarray(binaryStart + BINARY_OPEN.length, openingEnd);
+    const attrs = decodeXmlFragment(attrsBytes, encoding);
+    const id = extractId(attrs);
+    if (id) {
+      const key = stem(id);
+      if (!isXmlWhitespace(content, openingEnd + 1, closingStart)) {
+        remaining.delete(key);
+      } else {
+        const image = remaining.get(key);
+        if (image) {
+          remaining.delete(key);
+          const mime = detectMimeType(image);
+          const updatedAttrs = setContentType(attrsBytes.toString('latin1'), mime);
+          const opening = Buffer.from(`<binary${updatedAttrs}>`, 'latin1');
+          const encoded = base64Buffer(image);
+          patches.push({
+            start: binaryStart,
+            end: closingEnd,
+            segments: [opening, encoded, content.subarray(closingStart, closingEnd)],
+            insertedLength: opening.length + encoded.length + BINARY_CLOSE.length,
+          });
+          debug(`${TAG} filled binary id="${id}" mime=${mime} size=${image.length}`);
+        }
+      }
+    }
+
+    cursor = closingEnd;
+  }
+
+  if (remaining.size > 0) {
+    const references = collectImageReferences(content, encoding);
+    const segments: Buffer[] = [];
+    let insertedLength = 0;
+    const append = (segment: Buffer): void => {
+      segments.push(segment);
+      insertedLength += segment.length;
+    };
+
+    for (const [key, image] of remaining) {
+      const reference = references.get(key);
+      if (!reference) {
+        debug(`${TAG} image stem="${key}" not referenced in FB2, skipping`);
+        continue;
+      }
+
+      const mime = detectMimeType(image);
+      append(Buffer.from('\n<binary id="', 'ascii'));
+      append(reference);
+      append(Buffer.from(`" content-type="${mime}">`, 'ascii'));
+      append(base64Buffer(image));
+      append(BINARY_CLOSE);
+      debug(`${TAG} appending binary id="${decodeXmlFragment(reference, encoding)}" mime=${mime} size=${image.length}`);
+    }
+
+    if (segments.length > 0) {
+      append(Buffer.from('\n', 'ascii'));
+      const closeStart = content.lastIndexOf(FICTION_BOOK_CLOSE);
+      const insertAt = closeStart >= 0 ? closeStart : content.length;
+      patches.push({ start: insertAt, end: insertAt, segments, insertedLength });
+    }
+  }
+
+  return applyBytePatches(content, patches);
 }
 
 /**
@@ -252,7 +391,7 @@ function setContentType(attrs: string, mime: string): string {
  * Matching: strip extension from id/href to get stem, look up stem in imageMap.
  * The cover image is stored in imageMap under key "cover".
  */
-function patchFb2Binaries(fb2Text: string, imageMap: Map<string, Buffer>): string {
+function patchFb2BinariesText(fb2Text: string, imageMap: ReadonlyMap<string, Buffer>): string {
   if (imageMap.size === 0) return fb2Text;
 
   // Track which images are still unhandled (copy so we can mutate)
@@ -265,7 +404,7 @@ function patchFb2Binaries(fb2Text: string, imageMap: Map<string, Buffer>): strin
     if (!id) return full;
     const key = stem(id);
 
-    if (!isEmptyBody(body)) {
+    if (!/^\s*$/.test(body)) {
       // Already filled — mark as handled so we don't duplicate
       remaining.delete(key);
       return full;
@@ -273,7 +412,7 @@ function patchFb2Binaries(fb2Text: string, imageMap: Map<string, Buffer>): strin
 
     const imgBuf = remaining.get(key);
     if (!imgBuf) {
-      console.log(`${TAG} no image for id="${id}" (stem="${key}")`);
+      debug(`${TAG} no image for id="${id}" (stem="${key}")`);
       return full;
     }
 
@@ -281,7 +420,7 @@ function patchFb2Binaries(fb2Text: string, imageMap: Map<string, Buffer>): strin
     const mime = detectMimeType(imgBuf);
     const updatedAttrs = setContentType(attrs, mime);
     const b64 = imgBuf.toString('base64');
-    console.log(`${TAG} filled binary id="${id}" mime=${mime} size=${imgBuf.length}`);
+    debug(`${TAG} filled binary id="${id}" mime=${mime} size=${imgBuf.length}`);
     return `<binary${updatedAttrs}>${b64}${closeTag}`;
   });
 
@@ -300,13 +439,13 @@ function patchFb2Binaries(fb2Text: string, imageMap: Map<string, Buffer>): strin
     for (const [key, imgBuf] of remaining) {
       // Only insert images actually referenced in the FB2 (avoid polluting with unused entries)
       if (!refById.has(key)) {
-        console.log(`${TAG} image stem="${key}" not referenced in FB2, skipping`);
+        debug(`${TAG} image stem="${key}" not referenced in FB2, skipping`);
         continue;
       }
       const refId = refById.get(key)!;
       const mime = detectMimeType(imgBuf);
       const b64 = imgBuf.toString('base64');
-      console.log(`${TAG} appending binary id="${refId}" mime=${mime} size=${imgBuf.length}`);
+      debug(`${TAG} appending binary id="${refId}" mime=${mime} size=${imgBuf.length}`);
       toAppend.push(`<binary id="${refId}" content-type="${mime}">${b64}</binary>`);
     }
 
@@ -324,6 +463,40 @@ function patchFb2Binaries(fb2Text: string, imageMap: Map<string, Buffer>): strin
   // Return original string reference if nothing changed (avoid alloc)
   if (result === fb2Text) return fb2Text;
   return result;
+}
+
+function rewriteXmlEncodingAsUtf8(text: string): string {
+  return text.replace(
+    /(<\?xml[\s\S]*?\bencoding\s*=\s*)(["'])[^"']+\2/i,
+    '$1"utf-8"',
+  );
+}
+
+/**
+ * Embeds restored images while preserving the FB2 source encoding whenever it
+ * is ASCII-compatible. UTF-16 is a rare fallback: it is decoded strictly and
+ * intentionally normalized to UTF-8 with a matching XML declaration.
+ */
+export function embedFb2Images(
+  fb2Content: Buffer,
+  imageMap: ReadonlyMap<string, Buffer>,
+): Buffer {
+  if (imageMap.size === 0) return fb2Content;
+  const encoding = detectFb2Encoding(fb2Content);
+
+  if (encoding.asciiCompatible) {
+    return patchAsciiCompatibleFb2(fb2Content, imageMap, encoding.label);
+  }
+
+  try {
+    const decoded = new TextDecoder(encoding.label, { fatal: true }).decode(fb2Content);
+    const patched = patchFb2BinariesText(decoded, imageMap);
+    if (patched === decoded) return fb2Content;
+    return Buffer.from(rewriteXmlEncodingAsUtf8(patched), 'utf8');
+  } catch (error) {
+    console.warn(`${TAG} cannot safely decode ${encoding.label}; returning FB2 unchanged:`, error);
+    return fb2Content;
+  }
 }
 
 // ─── Public API ───────────────────────────────────────────────────────────────
@@ -377,7 +550,7 @@ export async function restoreFb2Images(
   ]);
 
   if (!imagesZipExists && !coversZipExists) {
-    console.log(`${TAG} no image archives for folder="${folder}", returning FB2 as-is`);
+    debug(`${TAG} no image archives for folder="${folder}", returning FB2 as-is`);
     return fb2Content;
   }
 
@@ -398,22 +571,20 @@ export async function restoreFb2Images(
   }
 
   if (imageMap.size === 0) {
-    console.log(`${TAG} image archives exist but no matching entries found for bookId="${bookId}"`);
+    debug(`${TAG} image archives exist but no matching entries found for bookId="${bookId}"`);
     return fb2Content;
   }
 
   const tLoaded = Date.now();
-  console.log(`${TAG} images loaded in ${tLoaded - t0}ms: ${imageMap.size} images (${illustrations.size} illustrations + ${cover ? 1 : 0} cover)`);
+  debug(`${TAG} images loaded in ${tLoaded - t0}ms: ${imageMap.size} images (${illustrations.size} illustrations + ${cover ? 1 : 0} cover)`);
 
-  const fb2Text = fb2Content.toString('utf8');
-  const patched = patchFb2Binaries(fb2Text, imageMap);
+  const result = embedFb2Images(fb2Content, imageMap);
 
-  if (patched === fb2Text) {
-    console.log(`${TAG} no image references found in FB2 (${Date.now() - t0}ms total)`);
+  if (result === fb2Content) {
+    debug(`${TAG} no image references found in FB2 (${Date.now() - t0}ms total)`);
     return fb2Content;
   }
 
-  const result = Buffer.from(patched, 'utf8');
-  console.log(`${TAG} done in ${Date.now() - t0}ms: ${fb2Content.length} → ${result.length} bytes`);
+  debug(`${TAG} done in ${Date.now() - t0}ms: ${fb2Content.length} → ${result.length} bytes`);
   return result;
 }

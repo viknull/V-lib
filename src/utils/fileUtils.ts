@@ -5,12 +5,12 @@ import { access, constants } from 'fs/promises';
 
 /** Returns the absolute path to the data directory */
 export function getDataDir(): string {
-  return process.env.DATA_DIR || join(process.cwd(), 'data');
+  return process.env.DATA_DIR || process.cwd().concat(sep, 'data');
 }
 
 /** Returns the absolute root path for a library given its relative path */
 export function resolveLibraryPath(rootPath: string): string {
-  return join(getDataDir(), rootPath);
+  return join(/*turbopackIgnore: true*/ getDataDir(), rootPath);
 }
 
 /**
@@ -24,8 +24,8 @@ export function validateRootPath(relPath: string): { valid: boolean; error?: str
   if (relPath.startsWith('/') || /^[A-Za-z]:/.test(relPath)) {
     return { valid: false, error: 'Absolute paths are not allowed. Use a relative path.' };
   }
-  const dataDir = resolve(getDataDir()); // normalize away any trailing separators
-  const resolved = resolve(join(dataDir, relPath));
+  const dataDir = resolve(/*turbopackIgnore: true*/ getDataDir()); // normalize away any trailing separators
+  const resolved = resolve(join(/*turbopackIgnore: true*/ dataDir, relPath));
   if (!resolved.startsWith(dataDir + sep) && resolved !== dataDir) {
     return { valid: false, error: 'Path must be inside the data directory.' };
   }
@@ -39,7 +39,7 @@ export function validateRootPath(relPath: string): { valid: boolean; error?: str
 export function hashFile(filePath: string): Promise<string> {
   return new Promise((resolve, reject) => {
     const hash = createHash('sha256');
-    const stream = createReadStream(filePath, { highWaterMark: 64 * 1024 });
+    const stream = createReadStream(/*turbopackIgnore: true*/ filePath, { highWaterMark: 64 * 1024 });
     stream.on('data', (chunk) => hash.update(chunk));
     stream.on('end', () => resolve(hash.digest('hex')));
     stream.on('error', reject);
@@ -82,7 +82,7 @@ export async function resolveUniqueFilename(dir: string, filename: string): Prom
   let counter = 1;
   while (true) {
     try {
-      await access(join(dir, candidate), constants.F_OK);
+      await access(join(/*turbopackIgnore: true*/ dir, candidate), constants.F_OK);
       candidate = `${base} (${counter})${ext}`;
       counter++;
     } catch {

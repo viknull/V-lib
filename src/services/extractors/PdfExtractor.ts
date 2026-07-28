@@ -1,6 +1,8 @@
 import { BaseMetadataExtractor, BookMetadata, ExtractOptions } from './BaseExtractor';
 import { parseFilename } from './filenameParser';
 import { isMeaningfulTitle, resolveTitle } from './titleResolver';
+import { runtimeChildPath, runtimeFileExists } from '@/libs/runtimeFileAccess';
+import { extractVerifiedIsbn } from './isbn';
 
 
 /** Измеряет время async-операции и возвращает { result, ms }. Не логирует — timing собирается в extract(). */
@@ -71,6 +73,7 @@ export class PdfExtractor extends BaseMetadataExtractor {
       const xmpAuthors = this.getXmpArray(xmpMetadata, 'dc:creator');
       const xmpDescription = this.getXmpString(xmpMetadata, 'dc:description');
       const xmpPublisher = this.getXmpArray(xmpMetadata, 'dc:publisher')[0] || '';
+      const xmpIdentifiers = this.getXmpArray(xmpMetadata, 'dc:identifier');
       const xmpDate = this.getXmpString(xmpMetadata, 'xmp:CreateDate')
         || this.getXmpString(xmpMetadata, 'dc:date')
         || this.getXmpString(xmpMetadata, 'xmp:MetadataDate');
@@ -166,10 +169,10 @@ export class PdfExtractor extends BaseMetadataExtractor {
       const genres = this.extractGenres(info.Subject || '', xmpMetadata);
       const description = xmpDescription || this.extractDescriptionFromText(firstPageText);
       const date = this.parsePdfDate(info.CreationDate || info.ModDate || xmpDate || '');
+      const isbn = extractVerifiedIsbn([info.Subject, info.Keywords, ...xmpIdentifiers, firstPageText]);
       const tags = this.extractTags(info.Keywords || '');
       const publisher = this.extractPublisher(info, xmpPublisher);
-      const language = info.Language || this.detectLanguageFromText(firstPageText) || 'ru';
-      const series = this.extractSeriesFromPath(options?.filePath || '');
+      const language = info.Language || this.detectLanguageFromText(firstPageText) || '';
 
       const totalTime = performance.now() - t0;
 
@@ -195,9 +198,9 @@ export class PdfExtractor extends BaseMetadataExtractor {
         genres,
         description,
         date,
+        isbn,
         language,
         publisher,
-        series,
         tags,
         coverImage,
         coverFileName,
@@ -213,7 +216,7 @@ export class PdfExtractor extends BaseMetadataExtractor {
         authors: [],
         genres: [],
         description: '',
-        language: 'ru',
+        language: '',
         fileSize: file.size,
       };
     }
@@ -365,14 +368,9 @@ export class PdfExtractor extends BaseMetadataExtractor {
       }
     }
 
-    // Первая строка, удовлетворяющая критериям заголовка
-    for (const line of lines) {
-      const candidate = line.substring(0, 100);
-      if (isMeaningfulTitle(candidate) && !this.containsWatermark(candidate)) {
-        return candidate;
-      }
-    }
-
+    // Text extracted from a PDF page is usually a flattened fragment of
+    // headings, navigation and OCR. It is not a title unless explicitly
+    // labelled; the filename is a safer fallback for bulk import.
     return '';
   }
 
@@ -637,12 +635,9 @@ export class PdfExtractor extends BaseMetadataExtractor {
    * Проверить существует ли обложка в coversPath с любым расширением
    */
   private _resolveCoverFile(baseName: string, coversPath: string): string | null {
-    const { existsSync } = require('fs');
-    const { join } = require('path');
-
     for (const ext of ['jpg', 'jpeg', 'png', 'webp']) {
-      const filePath = join(coversPath, `${baseName}.${ext}`);
-      if (existsSync(filePath)) return filePath;
+      const filePath = runtimeChildPath(coversPath, `${baseName}.${ext}`);
+      if (runtimeFileExists(filePath)) return filePath;
     }
     return null;
   }
@@ -654,11 +649,10 @@ export class PdfExtractor extends BaseMetadataExtractor {
     if (!coversPath) return undefined;
 
     const { writeFileSync, mkdirSync, existsSync } = require('fs');
-    const { join } = require('path');
 
     try {
       if (!existsSync(coversPath)) mkdirSync(coversPath, { recursive: true });
-      const filePath = join(coversPath, coverFileName);
+      const filePath = runtimeChildPath(coversPath, coverFileName);
       writeFileSync(filePath, buffer);
       return filePath;
     } catch (err) {

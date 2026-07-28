@@ -47,7 +47,16 @@ export const inpxExportService = {
     const existing = adminJobService.findLatestRunning('inpx_export');
     if (existing) return existing as AdminJob<InpxExportJobPayload, InpxExportJobResult>;
 
-    const job = adminJobService.createJob('inpx_export', payload);
+    let job: AdminJob<InpxExportJobPayload, InpxExportJobResult>;
+    try {
+      job = adminJobService.createJob('inpx_export', payload) as AdminJob<InpxExportJobPayload, InpxExportJobResult>;
+    } catch (error) {
+      // Migration v13 enforces one active INPX export. If a second request won
+      // the race, return its job rather than creating a competing worker.
+      const running = adminJobService.findLatestRunning('inpx_export');
+      if (running) return running as AdminJob<InpxExportJobPayload, InpxExportJobResult>;
+      throw error;
+    }
 
     try {
       const child = spawnInpxExportWorker(job.id);
@@ -84,8 +93,13 @@ export const inpxExportService = {
 
       child.unref();
     } catch (err: any) {
-      console.warn(`[INPX Export] worker spawn failed (${err.message}), running inline`);
-      this._executeExport(job.id).catch(() => {});
+      console.error(`[INPX Export] worker spawn failed for job ${job.id}:`, err.message);
+      adminJobService.updateJob(job.id, {
+        status: 'failed',
+        currentStage: 'Ошибка запуска worker',
+        errorLog: `Worker process failed to start: ${err.message}`,
+        completedAt: Math.floor(Date.now() / 1000),
+      });
     }
 
     return adminJobService.getJob(job.id)! as AdminJob<InpxExportJobPayload, InpxExportJobResult>;
@@ -101,8 +115,22 @@ export const inpxExportService = {
     const payload = job.payload;
     if (!payload) throw new Error(`Admin job ${jobId} has no payload`);
 
-    const exporter = new InpxExporter();
     const startedAt = Math.floor(Date.now() / 1000);
+
+    if (!adminJobService.claimPendingJob(jobId, startedAt)) {
+      const current = adminJobService.getJob(jobId) as AdminJob<InpxExportJobPayload, InpxExportJobResult> | undefined;
+      if (current?.status === 'cancelling') {
+        adminJobService.updateJob(jobId, {
+          status: 'cancelled',
+          currentStage: 'Остановлено',
+          completedAt: startedAt,
+          errorLog: 'Экспорт остановлен пользователем',
+        });
+      }
+      return adminJobService.getJob(jobId)! as AdminJob<InpxExportJobPayload, InpxExportJobResult>;
+    }
+
+    const exporter = new InpxExporter();
 
     const isCancelled = () => {
       const current = adminJobService.getJob(jobId);
@@ -110,8 +138,6 @@ export const inpxExportService = {
     };
 
     adminJobService.updateJob(jobId, {
-      status: 'running',
-      startedAt,
       currentStage: 'Подготовка...',
       errorLog: null,
       result: null,

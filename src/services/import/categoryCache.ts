@@ -19,12 +19,16 @@ export class CategoryCache {
   private slugCounters = new Map<string, number>(); // "libraryId:slug" -> counter for uniqueness
 
   private stmtFind: any;
+  private stmtFindBySlug: any;
   private stmtInsert: any;
   private stmtSlugExists: any;
 
   constructor(db: any) {
     this.stmtFind = db.prepare(
       `SELECT id FROM categories WHERE library_id = ? AND parent_id IS ? AND name = ?`
+    );
+    this.stmtFindBySlug = db.prepare(
+      `SELECT id FROM categories WHERE library_id = ? AND slug = ? LIMIT 1`
     );
     this.stmtInsert = db.prepare(
       `INSERT INTO categories (library_id, parent_id, name, slug, created_at) VALUES (?, ?, ?, ?, unixepoch())`
@@ -74,5 +78,11 @@ export class CategoryCache {
     }
 
     return parentId;
+  }
+
+  /** Use a seeded category without creating filesystem-shaped category paths. */
+  resolveExistingSlug(slug: string, libraryId: number): number | null {
+    const row = this.stmtFindBySlug.get(libraryId, slug) as { id: number } | undefined;
+    return row?.id ?? null;
   }
 }

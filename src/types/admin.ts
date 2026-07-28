@@ -1,4 +1,4 @@
-export type AdminJobKind = 'inpx_export' | 'filesystem_scan';
+export type AdminJobKind = 'inpx_export' | 'filesystem_scan' | 'duplicate_review_auto_apply';
 
 export type AdminJobStatus =
   | 'pending'
@@ -26,6 +26,7 @@ export interface AdminJob<TPayload = unknown, TResult = unknown> {
 export interface InpxExportJobPayload {
   outputDir: string;
   libraryId?: number;
+  snapshotMode?: 'watermark' | 'database';
   batchSize: number;
   sourceLib: string;
   includeFiles: boolean;
@@ -54,4 +55,19 @@ export interface FilesystemScanJobResult {
   removed: number;
   errors: number;
   errorLog?: string[];
+}
+
+export type DuplicateReviewAutoApplyScope = 'safe' | 'confident';
+
+export interface DuplicateReviewAutoApplyJobPayload {
+  actorId: number;
+  /** Omitted for the complete snapshot of safe clusters; retained for API compatibility. */
+  limit?: number;
+  /** Safe applies only auto-ready clusters; confident also includes review clusters above 90%. */
+  scope?: DuplicateReviewAutoApplyScope;
+}
+
+export interface DuplicateReviewAutoApplyJobResult {
+  applied: number;
+  failed: number;
 }

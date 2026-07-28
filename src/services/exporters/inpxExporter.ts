@@ -12,20 +12,33 @@
  */
 
 import { spawn } from 'child_process';
+import Database from 'better-sqlite3';
 import {
-  copyFileSync, existsSync, linkSync, mkdirSync, writeFileSync,
-  readFileSync, rmSync, readdirSync,
+  createReadStream,
+  createWriteStream,
+  appendFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  writeFileSync,
+  rmSync,
+  readdirSync,
+  renameSync,
 } from 'fs';
-import { dirname, join, extname, resolve } from 'path';
+import { basename, dirname, join, extname, resolve } from 'path';
+import { createRequire } from 'module';
+import { Readable, Writable } from 'stream';
+import { INPX_STRUCTURE_INFO } from '@/services/inpx/constants';
+import { pathToFileURL } from 'url';
 import { getDataDir } from '@/utils/fileUtils';
-import { getImporter } from '@/services/importers';
-import { InpxExportRepository } from '@/services/exporters/inpx/repository';
-import { buildAnnotationsXml, formatInpLine, groupName } from '@/services/exporters/inpx/formatters';
+import { getDb } from '@/libs/database';
+import { InpxExportRepository, type InpxExportSnapshot } from '@/services/exporters/inpx/repository';
+import { formatAnnotationXmlEntry, formatInpLine, groupName } from '@/services/exporters/inpx/formatters';
 import { checkFileAccessible } from '@/services/exporters/inpx/fileAccess';
+import { stageFilesForExport } from '@/services/exporters/inpx/fileStager';
 import type {
   ExportOptions,
   ExportResult,
-  InpxAnnotationEntry,
   InpxCoverEntry,
   InpxExportBookRow,
   ExportProgressEvent,
@@ -36,15 +49,67 @@ export type { ExportOptions, ExportResult } from '@/services/exporters/inpx/type
 
 // ─── JXL conversion ───────────────────────────────────────────────────────────
 
+type JxlEncoder = (data: ImageData, options?: { quality?: number }) => Promise<ArrayBuffer>;
+type JxlEncoderModule = {
+  default: JxlEncoder;
+  init: (module: WebAssembly.Module) => Promise<unknown>;
+};
+
+let wasmJxlEncoder: Promise<JxlEncoder> | null = null;
+let warnedAboutWasmJxl = false;
+let warnedAboutCoverEncodingFailure = false;
+
+async function getWasmJxlEncoder(): Promise<JxlEncoder> {
+  if (!wasmJxlEncoder) {
+    wasmJxlEncoder = (async () => {
+      // @jsquash/jxl tries fetch(file://...) in Node by default. Supplying the
+      // compiled module is portable in Node. Keep the encoder import dynamic:
+      // Turbopack cannot bundle this package's emscripten/WASM loader.
+      const resolveFromProject = createRequire(join(process.cwd(), 'package.json'));
+      const encoderPath = resolveFromProject.resolve('@jsquash/jxl/encode.js');
+      const wasmPath = resolveFromProject.resolve('@jsquash/jxl/codec/enc/jxl_enc.wasm');
+      const { default: encode, init } = await import(pathToFileURL(encoderPath).href) as JxlEncoderModule;
+      await init(new WebAssembly.Module(readFileSync(wasmPath)));
+      return encode;
+    })();
+  }
+  return wasmJxlEncoder;
+}
+
 async function toJxl(coverPath: string): Promise<Buffer | null> {
   if (!existsSync(coverPath)) return null;
   try {
     const sharp = (await import('sharp')).default;
-    return await sharp(coverPath)
-      .resize({ width: 800, withoutEnlargement: true })
-      .toFormat('jxl' as any, { quality: 85, effort: 7 })
-      .toBuffer();
-  } catch {
+    const resize = { width: 800, withoutEnlargement: true };
+    if (sharp.format.jxl?.output.buffer) {
+      return await sharp(coverPath)
+        .resize(resize)
+        .toFormat('jxl' as any, { quality: 85, effort: 7 })
+        .toBuffer();
+    }
+
+    if (!warnedAboutWasmJxl) {
+      warnedAboutWasmJxl = true;
+      console.warn('[inpx-export] sharp has no JPEG XL encoder; using @jsquash/jxl fallback');
+    }
+    const raw = await sharp(coverPath)
+      .resize(resize)
+      .ensureAlpha()
+      .raw()
+      .toBuffer({ resolveWithObject: true });
+    const encode = await getWasmJxlEncoder();
+    const imageData = {
+      data: new Uint8ClampedArray(raw.data.buffer, raw.data.byteOffset, raw.data.byteLength),
+      width: raw.info.width,
+      height: raw.info.height,
+    } as ImageData;
+    return Buffer.from(await encode(imageData, { quality: 85 }));
+  } catch (error) {
+    if (!warnedAboutCoverEncodingFailure) {
+      warnedAboutCoverEncodingFailure = true;
+      const message = error instanceof Error ? error.message : String(error);
+      console.warn(`[inpx-export] cover JXL conversion failed: ${message}`);
+    }
     return null;
   }
 }
@@ -52,7 +117,7 @@ async function toJxl(coverPath: string): Promise<Buffer | null> {
 // ─── ZIP helpers (covers + .inpx) ────────────────────────────────────────────
 
 async function addEntryToZip(
-  writer: import('@zip.js/zip.js').ZipWriter<Blob>,
+  writer: import('@zip.js/zip.js').ZipWriter<unknown>,
   name: string,
   data: Uint8Array,
 ): Promise<void> {
@@ -60,9 +125,21 @@ async function addEntryToZip(
   await writer.add(name, new Uint8ArrayReader(data));
 }
 
-async function finalizeZip(writer: import('@zip.js/zip.js').ZipWriter<Blob>): Promise<Buffer> {
-  const blob = await writer.close();
-  return Buffer.from(await blob.arrayBuffer());
+async function addFileToZip(
+  writer: import('@zip.js/zip.js').ZipWriter<unknown>,
+  name: string,
+  filePath: string,
+): Promise<void> {
+  const readable = Readable.toWeb(createReadStream(filePath)) as ReadableStream<Uint8Array>;
+  await writer.add(name, readable);
+}
+
+async function openZipFileWriter(zipPath: string): Promise<import('@zip.js/zip.js').ZipWriter<unknown>> {
+  const { ZipWriter } = await import('@zip.js/zip.js');
+  // BlobWriter buffers the complete archive in RAM. A Node stream makes ZIP
+  // generation bounded by zip.js chunks even for multi-gigabyte exports.
+  const writable = Writable.toWeb(createWriteStream(zipPath)) as WritableStream<Uint8Array>;
+  return new ZipWriter(writable, { level: 6, dataDescriptor: true });
 }
 
 // ─── 7z helpers ───────────────────────────────────────────────────────────────
@@ -90,19 +167,25 @@ async function run7z(
   archivePath: string,
   srcDir: string,
   onPercent: (percent: number) => void,
+  shouldCancel: () => boolean,
 ): Promise<void> {
   const absoluteArchivePath = resolve(archivePath);
   rmSync(absoluteArchivePath, { force: true });
+  if (shouldCancel()) throw new Error('Export cancelled');
   await new Promise<void>((resolve, reject) => {
     const child = spawn(sevenZa, archiveArgs(absoluteArchivePath), { cwd: srcDir, windowsHide: true });
-    let output = '';
     let progressTail = '';
     let lastPercent = -1;
     let lastEmit = 0;
+    let cancelled = false;
+    const cancellationWatcher = setInterval(() => {
+      if (!shouldCancel() || cancelled) return;
+      cancelled = true;
+      child.kill();
+    }, 200);
 
     const handleChunk = (chunk: Buffer) => {
       const text = chunk.toString('utf8');
-      output += text;
       progressTail = (progressTail + text).slice(-4096);
       const matches = [...progressTail.matchAll(/(\d{1,3})\s*%/g)];
       if (matches.length === 0) return;
@@ -117,13 +200,22 @@ async function run7z(
 
     child.stdout.on('data', handleChunk);
     child.stderr.on('data', handleChunk);
-    child.on('error', reject);
+    child.on('error', (error) => {
+      clearInterval(cancellationWatcher);
+      reject(error);
+    });
     child.on('close', (code) => {
+      clearInterval(cancellationWatcher);
+      if (cancelled) {
+        rmSync(absoluteArchivePath, { force: true });
+        reject(new Error('Export cancelled'));
+        return;
+      }
       if (code === 0) {
         if (lastPercent < 100) onPercent(100);
         resolve();
       } else {
-        reject(new Error(`7z failed with code ${code}: ${output.slice(-2000)}`));
+        reject(new Error(`7z failed with code ${code}: ${progressTail.slice(-2000)}`));
       }
     });
   });
@@ -134,63 +226,44 @@ function resolveOutputDir(outputDir: string): string {
   const projectRelative = /^[\\/](?![\\/])data[\\/]/i.test(trimmed)
     ? trimmed.slice(1)
     : trimmed;
-  return resolve(projectRelative);
+  const resolved = resolve(projectRelative);
+  if (resolved === resolve(resolved, '..')) {
+    throw new Error('outputDir must not be a filesystem root');
+  }
+  return resolved;
 }
 
-function resolveDirectFilePath(sourceType: string, config: any, filePath: string): string | null {
-  if (sourceType === 'filesystem') {
-    const match = filePath.match(/^fs:\/\/\d+\/(.+)$/);
-    const rel = match ? match[1] : filePath;
-    return join(config.root_path, rel);
-  }
-
-  if (sourceType === 'catalog_db') {
-    const match = filePath.match(/^catalog_db:\/\/\d+\/(.+)$/);
-    const rel = match ? match[1] : filePath;
-    return join(config.books_path, rel);
-  }
-
-  if (!/^[a-z_]+:\/\//i.test(filePath) && existsSync(filePath)) {
-    return filePath;
-  }
-
-  return null;
+function resolveExportCoverPath(dataDir: string, row: InpxExportBookRow): string | null {
+  if (row.cover_path && existsSync(row.cover_path)) return row.cover_path;
+  const generatedPath = join(dataDir, 'covers', `${row.id}.jpg`);
+  return existsSync(generatedPath) ? generatedPath : null;
 }
 
-async function stageFileForExport(params: {
-  row: InpxExportBookRow;
-  config: any;
-  targetPath: string;
-}): Promise<boolean> {
-  const { row, config, targetPath } = params;
-  if (!row.file_path || !row.source_type) return false;
-  mkdirSync(dirname(targetPath), { recursive: true });
+function createStagingOutputDir(outputDir: string): string {
+  const parentDir = dirname(outputDir);
+  const stagingDir = join(parentDir, `.${basename(outputDir)}.inpx-export-${process.pid}-${Date.now()}`);
+  rmSync(stagingDir, { recursive: true, force: true });
+  mkdirSync(stagingDir, { recursive: true });
+  return stagingDir;
+}
 
-  const directPath = resolveDirectFilePath(row.source_type, config, row.file_path);
-  if (directPath && existsSync(directPath)) {
-    rmSync(targetPath, { force: true });
-    try {
-      linkSync(directPath, targetPath);
-      return true;
-    } catch {
-      try {
-        copyFileSync(directPath, targetPath);
-        return true;
-      } catch {
-        return false;
-      }
-    }
-  }
-
+function publishExport(stagingDir: string, outputDir: string): void {
+  const backupDir = join(dirname(outputDir), `.${basename(outputDir)}.inpx-previous-${process.pid}`);
+  rmSync(backupDir, { recursive: true, force: true });
+  const hadPrevious = existsSync(outputDir);
   try {
-    const importer = getImporter(row.source_type as any);
-    const fileContent = await importer.getFileContent(config, row.file_path);
-    writeFileSync(targetPath, fileContent);
-    return true;
-  } catch {
-    return false;
+    if (hadPrevious) renameSync(outputDir, backupDir);
+    renameSync(stagingDir, outputDir);
+    rmSync(backupDir, { recursive: true, force: true });
+  } catch (error) {
+    if (hadPrevious && !existsSync(outputDir) && existsSync(backupDir)) {
+      try { renameSync(backupDir, outputDir); } catch {}
+    }
+    throw error;
   }
 }
+
+
 
 // ─── Main exporter ────────────────────────────────────────────────────────────
 
@@ -200,37 +273,56 @@ export class InpxExporter {
     const {
       outputDir: rawOutputDir,
       libraryId,
-      batchSize = 1000,
+      snapshotMode = 'watermark',
+      batchSize: requestedBatchSize = 1000,
       sourceLib = 'book-lib',
       includeFiles = true,
       includeCovers = true,
       includeAnnotations = true,
     } = options;
-    const outputDir = resolveOutputDir(rawOutputDir);
+    if (!Number.isSafeInteger(requestedBatchSize) || requestedBatchSize < 1 || requestedBatchSize > 5_000) {
+      throw new Error('batchSize must be an integer from 1 to 5000');
+    }
+    if (snapshotMode !== 'watermark' && snapshotMode !== 'database') {
+      throw new Error('snapshotMode must be either watermark or database');
+    }
+    const batchSize = requestedBatchSize;
+    const finalOutputDir = resolveOutputDir(rawOutputDir);
+    const outputDir = createStagingOutputDir(finalOutputDir);
+    let published = false;
+    const startedAt = new Date().toISOString();
     const progress = options.onProgress ?? (() => {});
     const shouldCancel = options.shouldCancel ?? (() => false);
     const emitProgress = (done: number, total: number, stage: string, event?: ExportProgressEvent) => {
       progress(done, total, stage, event);
     };
 
-    // ── Prepare output dirs ──────────────────────────────────────────────────
-    mkdirSync(outputDir, { recursive: true });
+    // ── Prepare isolated output dirs ─────────────────────────────────────────
+    // The completed tree is atomically moved into place only after every
+    // archive is finished, so cancellation cannot mix old and new exports.
     if (includeCovers)      mkdirSync(join(outputDir, 'covers'), { recursive: true });
     if (includeAnnotations) mkdirSync(join(outputDir, 'etc'), { recursive: true });
 
-    const sevenZa = await get7za();
-    const repository = new InpxExportRepository();
-    const totalBooks = repository.countBooks(libraryId);
-
-    // ── Work dir inside outputDir: keeps restart cleanup local to the export destination.
+    // ── Work dir inside staging output ───────────────────────────────────────
     const workDir   = join(outputDir, '.work');
-    rmSync(workDir, { recursive: true, force: true });
     const inpDir    = join(workDir, 'inp');
     const etcDir    = join(workDir, 'etc');
     const filesDir  = join(workDir, 'files');
+    const stagedDir = join(workDir, 'staged');
+    const coversDir = join(workDir, 'covers');
     mkdirSync(inpDir, { recursive: true });
     if (includeAnnotations) mkdirSync(etcDir, { recursive: true });
-    if (includeFiles)       mkdirSync(filesDir, { recursive: true });
+    if (includeCovers) mkdirSync(coversDir, { recursive: true });
+    if (includeFiles) {
+      mkdirSync(filesDir, { recursive: true });
+      mkdirSync(stagedDir, { recursive: true });
+    }
+
+    let sevenZa = '';
+    let snapshotDb: Database.Database | null = null;
+    let repository: InpxExportRepository;
+    let snapshot: InpxExportSnapshot = { totalBooks: 0, maxBookId: 0 };
+    let totalBooks = 0;
 
     const exportDate = new Date().toISOString().slice(0, 10);
     const dataDir    = getDataDir();
@@ -243,6 +335,8 @@ export class InpxExporter {
     let skippedFiles  = 0;  // пропущено (файл недоступен или нет записи)
     let groupIndex    = 0;
     let lastBookProgressAt = 0;
+    const bookArchiveNames: string[] = [];
+    const coverArchiveNames: string[] = [];
 
     // Кэш конфигов источников — не парсить JSON для каждой книги
     const sourceConfigCache = new Map<number, any>();
@@ -257,14 +351,19 @@ export class InpxExporter {
     // ── Buffers for current group ─────────────────────────────────────────────
     let inpLines: string[]             = [];
     let coverEntries: InpxCoverEntry[] = [];
-    let annEntries: InpxAnnotationEntry[] = [];
+    let annotationCount = 0;
+    let annotationPath: string | null = null;
+    let annotationBuffer = '';
     let fileEntries: InpxFileEntry[] = [];
 
-    // ── ZIP writer factory (для .inpx) ───────────────────────────────────────
-    const { ZipWriter, BlobWriter } = await import('@zip.js/zip.js');
-
     // Коллектор всех .inp имён для сборки .inpx в конце
-      const inpFileNames: string[] = [];
+    const inpFileNames: string[] = [];
+
+    const flushAnnotationBuffer = () => {
+      if (!annotationPath || annotationBuffer.length === 0) return;
+      appendFileSync(annotationPath, annotationBuffer, 'utf8');
+      annotationBuffer = '';
+    };
 
     async function flushGroup(): Promise<void> {
       if (inpLines.length === 0) return;
@@ -281,7 +380,7 @@ export class InpxExporter {
       if (includeFiles && fileEntries.length > 0) {
         const archivePath = join(outputDir, `${gName}.7z`);
         const groupFilesDir = join(filesDir, gName);
-        const count = readdirSync(groupFilesDir).length;
+        const count = fileEntries.length;
         if (count > 0) {
           emitProgress(scanned, totalBooks, `Упаковка файлов ${gName}: 0%`, {
             phase: 'pack-files',
@@ -294,8 +393,9 @@ export class InpxExporter {
               group: gName,
               percent,
             });
-          });
+          }, shouldCancel);
           totalFiles += count;
+          bookArchiveNames.push(basename(archivePath));
         }
         rmSync(groupFilesDir, { recursive: true, force: true });
       }
@@ -303,77 +403,177 @@ export class InpxExporter {
       // 3. ZIP обложек
       if (includeCovers && coverEntries.length > 0) {
         const coversZipPath = join(outputDir, 'covers', `${gName}.zip`);
-        const zipWriter = new ZipWriter(new BlobWriter('application/zip'), { level: 6 });
-        for (let i = 0; i < coverEntries.length; i++) {
-          const ce = coverEntries[i];
-          await addEntryToZip(zipWriter, ce.libId, ce.jxl);
-          totalCovers++;
-          if (i === 0 || i + 1 === coverEntries.length || (i + 1) % 25 === 0) {
-            emitProgress(scanned, totalBooks, `Упаковка обложек ${gName}: ${i + 1}/${coverEntries.length}`, {
-              phase: 'pack-covers',
-              group: gName,
-              groupDone: i + 1,
-              groupTotal: coverEntries.length,
-            });
+        const zipWriter = await openZipFileWriter(coversZipPath);
+        let closed = false;
+        try {
+          for (let i = 0; i < coverEntries.length; i++) {
+            if (shouldCancel()) throw new Error('Export cancelled');
+            const ce = coverEntries[i];
+            await addFileToZip(zipWriter, ce.libId, ce.path);
+            totalCovers++;
+            if (i === 0 || i + 1 === coverEntries.length || (i + 1) % 25 === 0) {
+              emitProgress(scanned, totalBooks, `Упаковка обложек ${gName}: ${i + 1}/${coverEntries.length}`, {
+                phase: 'pack-covers',
+                group: gName,
+                groupDone: i + 1,
+                groupTotal: coverEntries.length,
+              });
+            }
           }
+          await zipWriter.close();
+          closed = true;
+          // Manifest paths are archive identifiers, not OS paths.
+          coverArchiveNames.push(`covers/${gName}.zip`);
+        } catch (error) {
+          if (!closed) {
+            try { await zipWriter.close(); } catch { /* ignore incomplete ZIP */ }
+          }
+          rmSync(coversZipPath, { force: true });
+          throw error;
+        } finally {
+          rmSync(join(coversDir, gName), { recursive: true, force: true });
         }
-        const buf = await finalizeZip(zipWriter);
-        writeFileSync(coversZipPath, buf);
       }
 
       // 4. XML аннотаций
-      if (includeAnnotations && annEntries.length > 0) {
-        const xml     = buildAnnotationsXml(annEntries);
-        const xmlPath = join(etcDir, `${gName}.7z`); // имя .7z, контент XML
-        writeFileSync(xmlPath, xml, 'utf-8');
-        totalAnn += annEntries.length;
-        emitProgress(scanned, totalBooks, `Запись аннотаций ${gName}: ${annEntries.length}`, {
+      if (includeAnnotations && annotationCount > 0 && annotationPath) {
+        flushAnnotationBuffer();
+        appendFileSync(annotationPath, '</annotations>\n', 'utf8');
+        totalAnn += annotationCount;
+        emitProgress(scanned, totalBooks, `Запись аннотаций ${gName}: ${annotationCount}`, {
           phase: 'write-annotations',
           group: gName,
-          groupDone: annEntries.length,
-          groupTotal: annEntries.length,
+          groupDone: annotationCount,
+          groupTotal: annotationCount,
         });
       }
 
       // Сброс буферов
       inpLines      = [];
       coverEntries  = [];
-      annEntries    = [];
+      annotationCount = 0;
+      annotationPath = null;
+      annotationBuffer = '';
       fileEntries   = [];
       groupIndex++;
     }
 
     // ── Iterate books ─────────────────────────────────────────────────────────
     try {
+      if (shouldCancel()) throw new Error('Export cancelled');
+      if (snapshotMode === 'database') {
+        const snapshotPath = join(workDir, 'catalog-snapshot.db');
+        const sourceDb = getDb();
+        let lastPercent = -1;
+        emitProgress(0, 0, 'Создание согласованного снимка БД: 0%', {
+          phase: 'snapshot',
+          percent: 0,
+        });
+        await sourceDb.backup(snapshotPath, {
+          progress: ({ totalPages, remainingPages }: { totalPages: number; remainingPages: number }) => {
+            if (shouldCancel()) throw new Error('Export cancelled');
+            const percent = totalPages > 0
+              ? Math.min(100, Math.round((totalPages - remainingPages) / totalPages * 100))
+              : 0;
+            if (percent !== lastPercent && (percent === 100 || percent - lastPercent >= 5)) {
+              lastPercent = percent;
+              emitProgress(0, 0, `Создание согласованного снимка БД: ${percent}%`, {
+                phase: 'snapshot',
+                percent,
+              });
+            }
+            return 100;
+          },
+        });
+        if (shouldCancel()) throw new Error('Export cancelled');
+        snapshotDb = new Database(snapshotPath, { readonly: true, fileMustExist: true });
+        repository = new InpxExportRepository(snapshotDb);
+      } else {
+        repository = new InpxExportRepository();
+      }
+
+      // The watermark is fast and prevents new books from entering later
+      // pages. Database mode above also freezes metadata and relationships.
+      snapshot = repository.createSnapshot(libraryId);
+      totalBooks = snapshot.totalBooks;
+      sevenZa = await get7za();
       emitBookProgress('Экспорт книг...', { phase: 'scan' }, true);
 
       let lastId = 0;
       while (true) {
-        const rows = repository.listBooksBatch(libraryId, lastId, batchSize);
+        // This page is independent of the output group size. It lets the
+        // stager extract many files from one INPX archive in one 7z process.
+        const rows = repository.listBooksBatch(
+          libraryId,
+          lastId,
+          snapshot.maxBookId,
+          Math.max(256, Math.min(batchSize, 2_000)),
+        );
         if (rows.length === 0) break;
+
+        const prepared: Array<{
+          row: InpxExportBookRow;
+          config: any;
+          libId: string;
+          ext: string;
+          stagedPath: string;
+        }> = [];
 
         for (const row of rows) {
           if (shouldCancel()) throw new Error('Export cancelled');
           lastId = row.id;
           scanned++;
 
-          // ── Обязательная проверка/получение файла ────────────────────────────
-          // Книга попадает в INPX только если файл доступен.
           if (!row.file_path || !row.source_id || !row.source_type) {
             skippedFiles++;
             emitBookProgress();
             continue;
           }
 
-          let config = sourceConfigCache.get(row.source_id);
-          if (!config) {
-            config = JSON.parse(row.source_config ?? '{}');
-            sourceConfigCache.set(row.source_id, config);
+          let config: any;
+          try {
+            config = sourceConfigCache.get(row.source_id);
+            if (config == null) {
+              config = JSON.parse(row.source_config ?? '{}');
+              sourceConfigCache.set(row.source_id, config);
+            }
+          } catch {
+            skippedFiles++;
+            emitBookProgress();
+            continue;
           }
 
-          const libId    = String(row.id);
-          const insideNo = inpLines.length;
-          const ext = (row.format ?? extname(row.file_path).slice(1) ?? 'bin').toLowerCase();
+          const libId = String(row.id);
+          const ext = (row.format ?? extname(row.file_path).slice(1) ?? 'bin')
+            .toLowerCase()
+            .replace(/[^a-z0-9]/g, '') || 'bin';
+          prepared.push({
+            row,
+            config,
+            libId,
+            ext,
+            stagedPath: join(stagedDir, `${libId}.${ext}`),
+          });
+        }
+
+        const stagedByBook = includeFiles
+          ? await stageFilesForExport({
+              candidates: prepared.map((item) => ({
+                bookId: item.row.id,
+                sourceType: item.row.source_type!,
+                sourceConfig: item.config,
+                filePath: item.row.file_path!,
+                targetPath: item.stagedPath,
+              })),
+              sevenZa,
+              stagingRoot: stagedDir,
+              shouldCancel,
+            })
+          : null;
+
+        for (const item of prepared) {
+          if (shouldCancel()) throw new Error('Export cancelled');
+          const { row, config, libId, ext, stagedPath } = item;
           const currentGroupName = groupName(groupIndex, batchSize);
 
           if (includeFiles) {
@@ -382,47 +582,66 @@ export class InpxExporter {
               group: currentGroupName,
               currentFile: `${libId}.${ext}`,
             });
+            const staged = stagedByBook?.get(row.id);
+            if (!staged?.staged) {
+              skippedFiles++;
+              emitBookProgress();
+              continue;
+            }
             const groupFilesDir = join(filesDir, currentGroupName);
-            const stagedFile = join(groupFilesDir, `${libId}.${ext}`);
-            const staged = await stageFileForExport({ row, config, targetPath: stagedFile });
-            if (!staged) {
+            const groupFilePath = join(groupFilesDir, `${libId}.${ext}`);
+            try {
+              mkdirSync(groupFilesDir, { recursive: true });
+              rmSync(groupFilePath, { force: true });
+              renameSync(stagedPath, groupFilePath);
+              fileEntries.push({ src: groupFilePath, name: `${libId}.${ext}`, temp: true });
+            } catch {
               skippedFiles++;
               emitBookProgress();
               continue;
             }
-            fileEntries.push({ src: stagedFile, name: `${libId}.${ext}`, temp: true });
-          } else {
-            // Быстрая проверка — только убеждаемся что архив существует
-            if (!checkFileAccessible(row.source_type, config, row.file_path)) {
-              skippedFiles++;
-              emitBookProgress();
-              continue;
-            }
+          } else if (!checkFileAccessible(row.source_type!, config, row.file_path!)) {
+            // Metadata-only mode performs a cheap archive/path availability
+            // check. Exact entry verification is available when files are staged.
+            skippedFiles++;
+            emitBookProgress();
+            continue;
           }
 
-          // ── Файл доступен — включаем книгу в экспорт ─────────────────────────
+          const insideNo = inpLines.length;
           inpLines.push(formatInpLine(row, libId, insideNo, exportDate, sourceLib));
 
-          // Обложка
-          if (includeCovers && row.cover_path) {
-            const coverPath = join(dataDir, 'covers', `${row.id}.jpg`);
+          const coverPath = includeCovers ? resolveExportCoverPath(dataDir, row) : null;
+          if (coverPath) {
             const jxl = await toJxl(coverPath);
-            if (jxl) coverEntries.push({ libId, jxl });
+            if (jxl) {
+              const coverGroupDir = join(coversDir, currentGroupName);
+              const coverTempPath = join(coverGroupDir, `${libId}.jxl`);
+              mkdirSync(coverGroupDir, { recursive: true });
+              writeFileSync(coverTempPath, jxl);
+              coverEntries.push({ libId, path: coverTempPath });
+            }
           }
 
-          // Аннотация
           if (includeAnnotations && row.description) {
-            annEntries.push({
+            if (!annotationPath) {
+              annotationPath = join(etcDir, `${currentGroupName}.7z`); // имя .7z, контент XML
+              writeFileSync(annotationPath, '<?xml version="1.0" encoding="UTF-8"?>\n<annotations>\n', 'utf8');
+            }
+            annotationBuffer += formatAnnotationXmlEntry({
               libId,
               format: (row.format ?? 'fb2').toLowerCase(),
               description: row.description,
-            });
+            }) + '\n';
+            annotationCount++;
+            if (Buffer.byteLength(annotationBuffer, 'utf8') >= 64 * 1024) {
+              flushAnnotationBuffer();
+            }
           }
 
           exported++;
           emitBookProgress();
 
-          // Flush group when full
           if (inpLines.length >= batchSize) {
             await flushGroup();
           }
@@ -436,20 +655,29 @@ export class InpxExporter {
       // ── Собрать export.inpx ──────────────────────────────────────────────
       emitProgress(scanned, totalBooks, 'Сборка export.inpx...', { phase: 'pack-inpx' });
       if (shouldCancel()) throw new Error('Export cancelled');
-      const inpxWriter = new ZipWriter(new BlobWriter('application/zip'), { level: 6 });
-      const { Uint8ArrayReader: UAR } = await import('@zip.js/zip.js');
+      const inpxPath = join(outputDir, 'export.inpx');
+      const inpxWriter = await openZipFileWriter(inpxPath);
+      let inpxClosed = false;
+      try {
+        // collection.info и version.info
+        const enc = new TextEncoder();
+        await addEntryToZip(inpxWriter, 'collection.info', enc.encode(`${sourceLib} export ${exportDate}`));
+        await addEntryToZip(inpxWriter, 'version.info', enc.encode('2.0'));
+        await addEntryToZip(inpxWriter, 'structure.info', enc.encode(INPX_STRUCTURE_INFO));
 
-      // collection.info и version.info
-      const enc = new TextEncoder();
-      await inpxWriter.add('collection.info', new UAR(enc.encode(`${sourceLib} export ${exportDate}`)));
-      await inpxWriter.add('version.info',    new UAR(enc.encode('2.0')));
-
-      for (const name of inpFileNames) {
-        const content = readFileSync(join(inpDir, name));
-        await inpxWriter.add(name, new UAR(content));
+        for (const name of inpFileNames) {
+          if (shouldCancel()) throw new Error('Export cancelled');
+          await addFileToZip(inpxWriter, name, join(inpDir, name));
+        }
+        await inpxWriter.close();
+        inpxClosed = true;
+      } catch (error) {
+        if (!inpxClosed) {
+          try { await inpxWriter.close(); } catch { /* ignore incomplete ZIP */ }
+        }
+        rmSync(inpxPath, { force: true });
+        throw error;
       }
-      const inpxBuf = await finalizeZip(inpxWriter);
-      writeFileSync(join(outputDir, 'export.inpx'), inpxBuf);
 
       // ── Собрать annotations.7z ───────────────────────────────────────────
       if (includeAnnotations) {
@@ -462,13 +690,63 @@ export class InpxExporter {
               phase: 'pack-annotations',
               percent,
             });
-          });
+          }, shouldCancel);
         }
       }
 
+      if (shouldCancel()) throw new Error('Export cancelled');
+      // Keep an auditable, machine-readable boundary for the export. The
+      // watermark is deliberately recorded instead of holding a long SQLite
+      // read transaction, which would otherwise grow WAL during a 1M-book run.
+      writeFileSync(join(outputDir, 'export.manifest.json'), JSON.stringify({
+        schemaVersion: 1,
+        startedAt,
+        completedAt: new Date().toISOString(),
+        snapshot: {
+          mode: snapshotMode,
+          libraryId: libraryId ?? null,
+          maxBookId: snapshot.maxBookId,
+          totalBooks,
+        },
+        options: {
+          sourceLib,
+          batchSize,
+          includeFiles,
+          includeCovers,
+          includeAnnotations,
+        },
+        result: {
+          totalBooks: exported,
+          totalFiles,
+          totalCovers,
+          totalAnnotations: totalAnn,
+          skippedFiles,
+          groupCount: groupIndex,
+          durationMs: Date.now() - t0,
+        },
+        artifacts: {
+          index: 'export.inpx',
+          bookArchives: bookArchiveNames,
+          coverArchives: coverArchiveNames,
+          annotations: includeAnnotations && totalAnn > 0 ? 'etc/annotations.7z' : null,
+        },
+      }, null, 2) + '\n', 'utf8');
+      // Windows keeps the copied database locked until its read-only handle is
+      // closed, so release it before removing the staging work directory.
+      try { snapshotDb?.close(); } catch { /* ignore */ }
+      snapshotDb = null;
+      rmSync(workDir, { recursive: true, force: true });
+      emitProgress(scanned, totalBooks, 'Публикация результата...', { phase: 'cleanup' });
+      publishExport(outputDir, finalOutputDir);
+      published = true;
+
     } finally {
       emitProgress(scanned, totalBooks, 'Очистка временных файлов...', { phase: 'cleanup' });
+      try { snapshotDb?.close(); } catch { /* ignore */ }
       try { rmSync(workDir, { recursive: true, force: true }); } catch { /* ignore */ }
+      if (!published) {
+        try { rmSync(outputDir, { recursive: true, force: true }); } catch { /* ignore */ }
+      }
     }
 
     return {
@@ -477,7 +755,7 @@ export class InpxExporter {
       totalCovers,
       totalAnnotations: totalAnn,
       skippedFiles,
-      outputDir,
+      outputDir: finalOutputDir,
       durationMs: Date.now() - t0,
     };
   }

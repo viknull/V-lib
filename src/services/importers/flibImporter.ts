@@ -1,8 +1,8 @@
 import type { SourceConfig, MysqlSourceConfig } from '@/types/library';
-import type { BookImporter, ImportedBook, ValidationResult, ScanOptions } from './types';
+import type { BookImporter, ImportedBook, ValidationResult, ScanOptions, FileContentStream } from './types';
+import { openLocalFileStream, resolvePathInRoot } from './fileStreaming';
 import { readFileSync } from 'fs';
-import { join } from 'path';
-import { existsSync } from 'fs';
+import { runtimeChildPath, runtimeFileExists, runtimeReadFileSync } from '@/libs/runtimeFileAccess';
 
 /**
  * Flib (Flibusta) importer — reads from MariaDB flib database.
@@ -90,8 +90,13 @@ export class FlibImporter implements BookImporter {
     const [totalDeleted] = await conn.execute('SELECT COUNT(*) as cnt FROM libbook WHERE Deleted = 1') as any;
     const [countRows] = await conn.execute('SELECT COUNT(*) as cnt FROM libbook WHERE Deleted != 1') as any;
     const active = countRows[0].cnt;
-    const total = options?.limit ? Math.min(active, options.limit) : active;
+    const hasFilters = Boolean(options?.languages?.length || options?.formats?.length);
+    const total = options?.limit && !hasFilters ? Math.min(active, options.limit) : active;
     log(`всего в БД: ${totalAll[0].cnt.toLocaleString()}, удалённых: ${totalDeleted[0].cnt.toLocaleString()}, к импорту: ${total.toLocaleString()}`);
+    // Publish the total before the first matching row is yielded. Otherwise a
+    // restrictive language/format filter leaves the UI in "Подготовка" with
+    // neither percent nor ETA for a long time.
+    options?.onProgress?.(0, total);
 
     // Load genre map (small table, load all at once)
     log('loading genre map...');
@@ -121,6 +126,7 @@ export class FlibImporter implements BookImporter {
     const BATCH = 5000;
     let lastId = 0;
     let processed = 0;
+    let inspected = 0;
     let batchNum = 0;
 
     log('starting batch scan...');
@@ -145,6 +151,8 @@ export class FlibImporter implements BookImporter {
       // Filter out bad IDs and collect valid book IDs for batch queries
       const validBooks: any[] = [];
       for (const row of bookRows) {
+        inspected++;
+        options?.onProgress?.(Math.min(inspected, total), total);
         if (badIds.has(row.BookId)) continue;
         const lang = (row.Lang || '').toLowerCase();
         if (options?.languages && lang && !options.languages.includes(lang)) continue;
@@ -285,7 +293,6 @@ export class FlibImporter implements BookImporter {
         };
 
         processed++;
-        options?.onProgress?.(processed, total);
 
         yield book;
       }
@@ -303,10 +310,19 @@ export class FlibImporter implements BookImporter {
     // Virtual path: flib://sourceId/BookId.format
     const match = filePath.match(/^flib:\/\/\d+\/(.+)$/);
     if (match) {
-      return readFileSync(join(c.books_path, match[1]));
+      return readFileSync(resolvePathInRoot(c.books_path, match[1]));
     }
     // Backward compat: real path stored before virtual paths were introduced
     return readFileSync(filePath);
+  }
+
+  async getFileStream(config: SourceConfig, filePath: string): Promise<FileContentStream> {
+    const c = config as MysqlSourceConfig;
+    const match = filePath.match(/^flib:\/\/\d+\/(.+)$/);
+    const realPath = match
+      ? resolvePathInRoot(c.books_path, match[1])
+      : filePath;
+    return openLocalFileStream(realPath, match ? c.books_path : undefined);
   }
 
   async getCover(config: SourceConfig, book: ImportedBook): Promise<Buffer | null> {
@@ -317,9 +333,9 @@ export class FlibImporter implements BookImporter {
     if (!flibId) return null;
 
     for (const ext of ['jpg', 'jpeg', 'png']) {
-      const coverPath = join(c.covers_path, `${flibId}.${ext}`);
-      if (existsSync(coverPath)) {
-        return readFileSync(coverPath);
+      const coverPath = runtimeChildPath(c.covers_path, `${flibId}.${ext}`);
+      if (runtimeFileExists(coverPath)) {
+        return runtimeReadFileSync(coverPath);
       }
     }
 

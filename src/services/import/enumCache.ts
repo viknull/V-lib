@@ -1,144 +1,258 @@
-// ─── In-memory enum cache ────────────────────────────────────────────────────
-// Preloads all existing enum values at startup → 0 SQL for known values.
-// For new values: single INSERT OR IGNORE + SELECT (2 queries, once per unique value).
+// ─── Bounded enum cache ─────────────────────────────────────────────────────
+//
+// Importing a large catalog used to preload every enum table into JavaScript.
+// A million-book catalog can have hundreds of thousands of authors, which made
+// the importer spend a long time starting and retain a large heap even when an
+// incoming source touched only a small subset of them. Values are now loaded
+// on demand and kept in a bounded LRU cache. SQLite remains the canonical
+// lookup store, while UPSERT … RETURNING resolves a new value in one statement.
+
+const DEFAULT_MAX_ENTRIES = 100_000;
+
+function parsePositiveInt(value: string | undefined, fallback: number): number {
+  const parsed = Number.parseInt(value || '', 10);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+class BoundedIdCache {
+  private readonly entries = new Map<string, number>();
+
+  constructor(private readonly maxEntries: number) {}
+
+  get(key: string): number | undefined {
+    const value = this.entries.get(key);
+    if (value == null) return undefined;
+
+    // Refresh the key so frequently used authors/genres remain resident.
+    this.entries.delete(key);
+    this.entries.set(key, value);
+    return value;
+  }
+
+  set(key: string, value: number): void {
+    if (this.entries.has(key)) this.entries.delete(key);
+    this.entries.set(key, value);
+    if (this.entries.size > this.maxEntries) {
+      const oldest = this.entries.keys().next().value as string | undefined;
+      if (oldest != null) this.entries.delete(oldest);
+    }
+  }
+
+  get size(): number {
+    return this.entries.size;
+  }
+}
+
+class BoundedKeySet {
+  private readonly entries = new Map<string, true>();
+
+  constructor(private readonly maxEntries: number) {}
+
+  has(key: string): boolean {
+    if (!this.entries.has(key)) return false;
+    this.entries.delete(key);
+    this.entries.set(key, true);
+    return true;
+  }
+
+  add(key: string): void {
+    if (this.entries.has(key)) this.entries.delete(key);
+    this.entries.set(key, true);
+    if (this.entries.size > this.maxEntries) {
+      const oldest = this.entries.keys().next().value as string | undefined;
+      if (oldest != null) this.entries.delete(oldest);
+    }
+  }
+}
+
+interface ReturnedId {
+  id: number;
+}
+
+interface ReturnedGenreId extends ReturnedId {
+  fb2_code: string | null;
+}
+
+interface EnumCacheOptions {
+  maxEntries?: number;
+}
 
 export class EnumCache {
-  private authors = new Map<string, number>();
-  private genres = new Map<string, number>();    // displayName → id
-  private genreFb2 = new Map<string, number>();  // fb2Code → id
-  private series = new Map<string, number>();
-  private tags = new Map<string, number>();
-  private languages = new Map<string, number>();
-  private publishers = new Map<string, number>();
+  private authors: BoundedIdCache;
+  private genres: BoundedIdCache;    // displayName → id
+  private genreFb2: BoundedIdCache;  // fb2Code → id
+  private genreEnrichments: BoundedKeySet;
+  private series: BoundedIdCache;
+  private tags: BoundedIdCache;
+  private languages: BoundedIdCache;
+  private publishers: BoundedIdCache;
 
   private stmts: {
-    insertAuthor: any; getAuthor: any;
-    insertGenre: any; getGenre: any; getGenreByFb2: any;
-    insertSeries: any; getSeries: any;
-    insertTag: any; getTag: any;
-    insertLanguage: any; getLanguage: any;
-    insertPublisher: any; getPublisher: any;
+    upsertAuthor: any;
+    findGenreByFb2: any;
+    upsertGenre: any;
+    findGenreByName: any;
+    upsertSeries: any;
+    upsertTag: any;
+    upsertLanguage: any;
+    upsertPublisher: any;
   };
 
-  constructor(db: any) {
-    // Preload all existing enums into memory
-    for (const r of db.prepare('SELECT id, name FROM enum_authors').all() as any[])
-      this.authors.set(r.name, r.id);
-    for (const r of db.prepare('SELECT id, name, fb2_code FROM enum_genres').all() as any[]) {
-      this.genres.set(r.name, r.id);
-      if (r.fb2_code) this.genreFb2.set(r.fb2_code, r.id);
-    }
-    for (const r of db.prepare('SELECT id, name FROM enum_series').all() as any[])
-      this.series.set(r.name, r.id);
-    for (const r of db.prepare('SELECT id, name FROM enum_tags').all() as any[])
-      this.tags.set(r.name, r.id);
-    for (const r of db.prepare('SELECT id, code FROM enum_languages').all() as any[])
-      this.languages.set(r.code, r.id);
-    for (const r of db.prepare('SELECT id, name FROM enum_publishers').all() as any[])
-      this.publishers.set(r.name, r.id);
-
-    console.log(`  EnumCache preloaded: ${this.authors.size} authors, ${this.genres.size} genres, ${this.series.size} series, ${this.tags.size} tags`);
+  constructor(db: any, options: EnumCacheOptions = {}) {
+    const maxEntries = options.maxEntries ?? parsePositiveInt(
+      process.env.BOOKLIB_ENUM_CACHE_MAX,
+      DEFAULT_MAX_ENTRIES,
+    );
+    this.authors = new BoundedIdCache(maxEntries);
+    this.genres = new BoundedIdCache(maxEntries);
+    this.genreFb2 = new BoundedIdCache(maxEntries);
+    this.genreEnrichments = new BoundedKeySet(maxEntries);
+    this.series = new BoundedIdCache(maxEntries);
+    this.tags = new BoundedIdCache(maxEntries);
+    this.languages = new BoundedIdCache(maxEntries);
+    this.publishers = new BoundedIdCache(maxEntries);
 
     this.stmts = {
-      insertAuthor: db.prepare(`INSERT OR IGNORE INTO enum_authors (name) VALUES (?)`),
-      getAuthor: db.prepare(`SELECT id FROM enum_authors WHERE name = ?`),
-      insertGenre: db.prepare(`
+      upsertAuthor: db.prepare(`
+        INSERT INTO enum_authors (name) VALUES (?)
+        ON CONFLICT(name) DO UPDATE SET name = excluded.name
+        RETURNING id
+      `),
+      findGenreByFb2: db.prepare(`SELECT id FROM enum_genres WHERE fb2_code = ? LIMIT 1`),
+      upsertGenre: db.prepare(`
         INSERT INTO enum_genres (name, group_name, fb2_code, parent_id) VALUES (?, ?, ?, ?)
         ON CONFLICT(name) DO UPDATE SET
           group_name = COALESCE(excluded.group_name, group_name),
           fb2_code   = COALESCE(fb2_code, excluded.fb2_code),
           parent_id  = COALESCE(parent_id, excluded.parent_id)
+        RETURNING id, fb2_code
       `),
-      getGenre: db.prepare(`SELECT id FROM enum_genres WHERE name = ?`),
-      getGenreByFb2: db.prepare(`SELECT id, name FROM enum_genres WHERE fb2_code = ?`),
-      insertSeries: db.prepare(`INSERT OR IGNORE INTO enum_series (name) VALUES (?)`),
-      getSeries: db.prepare(`SELECT id FROM enum_series WHERE name = ?`),
-      insertTag: db.prepare(`INSERT OR IGNORE INTO enum_tags (name) VALUES (?)`),
-      getTag: db.prepare(`SELECT id FROM enum_tags WHERE name = ?`),
-      insertLanguage: db.prepare(`INSERT OR IGNORE INTO enum_languages (code) VALUES (?)`),
-      getLanguage: db.prepare(`SELECT id FROM enum_languages WHERE code = ?`),
-      insertPublisher: db.prepare(`INSERT OR IGNORE INTO enum_publishers (name) VALUES (?)`),
-      getPublisher: db.prepare(`SELECT id FROM enum_publishers WHERE name = ?`),
+      findGenreByName: db.prepare(`SELECT id FROM enum_genres WHERE name = ? LIMIT 1`),
+      upsertSeries: db.prepare(`
+        INSERT INTO enum_series (name) VALUES (?)
+        ON CONFLICT(name) DO UPDATE SET name = excluded.name
+        RETURNING id
+      `),
+      upsertTag: db.prepare(`
+        INSERT INTO enum_tags (name) VALUES (?)
+        ON CONFLICT(name) DO UPDATE SET name = excluded.name
+        RETURNING id
+      `),
+      upsertLanguage: db.prepare(`
+        INSERT INTO enum_languages (code) VALUES (?)
+        ON CONFLICT(code) DO UPDATE SET code = excluded.code
+        RETURNING id
+      `),
+      upsertPublisher: db.prepare(`
+        INSERT INTO enum_publishers (name) VALUES (?)
+        ON CONFLICT(name) DO UPDATE SET name = excluded.name
+        RETURNING id
+      `),
     };
+
+    console.log(`  EnumCache initialized lazily (up to ${maxEntries.toLocaleString()} entries per enum)`);
   }
 
   authorId(name: string): number {
-    let id = this.authors.get(name);
-    if (id != null) return id;
-    this.stmts.insertAuthor.run(name);
-    id = (this.stmts.getAuthor.get(name) as { id: number }).id;
+    const cached = this.authors.get(name);
+    if (cached != null) return cached;
+    const id = this.returnId(this.stmts.upsertAuthor.get(name), `author "${name}"`);
     this.authors.set(name, id);
     return id;
   }
 
   genreId(name: string, groupName?: string, fb2Code?: string): number {
-    // Fast path: look up by display name
-    let id = this.genres.get(name);
-    if (id != null) {
-      if (groupName || fb2Code) {
-        // Fill in any missing metadata (group, fb2_code, parent_id)
+    const enrichmentKey = `${name}\0${groupName || ''}\0${fb2Code || ''}`;
+    const cached = this.genres.get(name);
+    if (cached != null) {
+      if ((groupName || fb2Code) && !this.genreEnrichments.has(enrichmentKey)) {
         const parentId = groupName ? this.getParentId(groupName) : null;
-        this.stmts.insertGenre.run(name, groupName || null, fb2Code || null, parentId);
+        const row = this.returnGenre(this.stmts.upsertGenre.get(
+          name,
+          groupName || null,
+          fb2Code || null,
+          parentId,
+        ), `genre "${name}"`);
+        if (row.fb2_code) this.genreFb2.set(row.fb2_code, row.id);
+        this.genreEnrichments.add(enrichmentKey);
       }
-      return id;
+      return cached;
     }
 
-    // Look up by fb2Code if provided (e.g., same genre has different display name in DB)
+    // A legacy catalog can describe the same FB2 code under another display
+    // name. Preserve the original behavior by reusing that row first.
     if (fb2Code) {
-      const existing = this.genreFb2.get(fb2Code);
+      const existing = this.genreFb2.get(fb2Code)
+        ?? (this.stmts.findGenreByFb2.get(fb2Code) as ReturnedId | undefined)?.id;
       if (existing != null) {
-        this.genres.set(name, existing); // also register display name
+        this.genreFb2.set(fb2Code, existing);
+        this.genres.set(name, existing);
         return existing;
       }
     }
 
     const parentId = groupName ? this.getParentId(groupName) : null;
-    this.stmts.insertGenre.run(name, groupName || null, fb2Code || null, parentId);
-    id = (this.stmts.getGenre.get(name) as { id: number }).id;
-    this.genres.set(name, id);
-    if (fb2Code) this.genreFb2.set(fb2Code, id);
-    return id;
-  }
-
-  /** Look up parent genre id by group name (parent genres are pre-seeded). */
-  private getParentId(groupName: string): number | null {
-    const parentId = this.genres.get(groupName);
-    return parentId ?? null;
+    const row = this.returnGenre(this.stmts.upsertGenre.get(
+      name,
+      groupName || null,
+      fb2Code || null,
+      parentId,
+    ), `genre "${name}"`);
+    this.genres.set(name, row.id);
+    if (groupName || fb2Code) this.genreEnrichments.add(enrichmentKey);
+    if (row.fb2_code) this.genreFb2.set(row.fb2_code, row.id);
+    if (fb2Code) this.genreFb2.set(fb2Code, row.id);
+    return row.id;
   }
 
   seriesId(name: string): number {
-    let id = this.series.get(name);
-    if (id != null) return id;
-    this.stmts.insertSeries.run(name);
-    id = (this.stmts.getSeries.get(name) as { id: number }).id;
+    const cached = this.series.get(name);
+    if (cached != null) return cached;
+    const id = this.returnId(this.stmts.upsertSeries.get(name), `series "${name}"`);
     this.series.set(name, id);
     return id;
   }
 
   tagId(name: string): number {
-    let id = this.tags.get(name);
-    if (id != null) return id;
-    this.stmts.insertTag.run(name);
-    id = (this.stmts.getTag.get(name) as { id: number }).id;
+    const cached = this.tags.get(name);
+    if (cached != null) return cached;
+    const id = this.returnId(this.stmts.upsertTag.get(name), `tag "${name}"`);
     this.tags.set(name, id);
     return id;
   }
 
   languageId(code: string): number {
-    let id = this.languages.get(code);
-    if (id != null) return id;
-    this.stmts.insertLanguage.run(code);
-    id = (this.stmts.getLanguage.get(code) as { id: number }).id;
+    const cached = this.languages.get(code);
+    if (cached != null) return cached;
+    const id = this.returnId(this.stmts.upsertLanguage.get(code), `language "${code}"`);
     this.languages.set(code, id);
     return id;
   }
 
   publisherId(name: string): number {
-    let id = this.publishers.get(name);
-    if (id != null) return id;
-    this.stmts.insertPublisher.run(name);
-    id = (this.stmts.getPublisher.get(name) as { id: number }).id;
+    const cached = this.publishers.get(name);
+    if (cached != null) return cached;
+    const id = this.returnId(this.stmts.upsertPublisher.get(name), `publisher "${name}"`);
     this.publishers.set(name, id);
     return id;
+  }
+
+  private getParentId(groupName: string): number | null {
+    const cached = this.genres.get(groupName);
+    if (cached != null) return cached;
+    const row = this.stmts.findGenreByName.get(groupName) as ReturnedId | undefined;
+    if (!row) return null;
+    this.genres.set(groupName, row.id);
+    return row.id;
+  }
+
+  private returnId(row: ReturnedId | undefined, label: string): number {
+    if (row?.id == null) throw new Error(`Failed to resolve ${label}`);
+    return row.id;
+  }
+
+  private returnGenre(row: ReturnedGenreId | undefined, label: string): ReturnedGenreId {
+    if (row?.id == null) throw new Error(`Failed to resolve ${label}`);
+    return row;
   }
 }

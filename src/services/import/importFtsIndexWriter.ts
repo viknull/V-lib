@@ -8,28 +8,30 @@ export interface ImportFtsRow {
 interface BuildImportFtsIndexParams {
   db: any;
   ftsBuffer: ImportFtsRow[];
-  setStage: (msg: string) => void;
-  logStage: (msg: string) => void;
 }
 
 function yieldToEventLoop(): Promise<void> {
   return new Promise(resolve => setImmediate(resolve));
 }
 
-export async function buildImportFtsIndex(params: BuildImportFtsIndexParams): Promise<void> {
-  const { db, ftsBuffer, setStage, logStage } = params;
+/**
+ * Persist the current import batch to FTS and release its strings afterwards.
+ * Keeping this bounded is essential for million-book imports: an import-wide
+ * buffer used to retain every new title and author until the final phase.
+ */
+export async function flushImportFtsIndex(params: BuildImportFtsIndexParams): Promise<void> {
+  const { db, ftsBuffer } = params;
   if (ftsBuffer.length === 0) return;
 
-  setStage('Построение поискового индекса...');
-  logStage(`building FTS index for ${ftsBuffer.length.toLocaleString()} books...`);
+  const rows = ftsBuffer.slice();
 
   const insertFts = db.prepare(
     `INSERT INTO books_fts (rowid, title, author_text, series_text) VALUES (?, ?, ?, ?)`
   );
   const FTS_BATCH = 10000;
 
-  for (let i = 0; i < ftsBuffer.length; i += FTS_BATCH) {
-    const chunk = ftsBuffer.slice(i, i + FTS_BATCH);
+  for (let i = 0; i < rows.length; i += FTS_BATCH) {
+    const chunk = rows.slice(i, i + FTS_BATCH);
     db.transaction(() => {
       for (const row of chunk) {
         try {
@@ -37,11 +39,10 @@ export async function buildImportFtsIndex(params: BuildImportFtsIndexParams): Pr
         } catch { /* FTS may fail on edge cases */ }
       }
     })();
-    if (i % 50000 === 0 && i > 0) {
-      logStage(`FTS: ${i.toLocaleString()} / ${ftsBuffer.length.toLocaleString()}`);
-    }
     await yieldToEventLoop();
   }
 
-  logStage('FTS index built.');
+  // The runner is single-writer, so no rows can be appended while this async
+  // flush yields. Clear only after all chunks were committed.
+  ftsBuffer.splice(0, rows.length);
 }

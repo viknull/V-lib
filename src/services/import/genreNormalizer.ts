@@ -33,6 +33,18 @@ function isValidTagCandidate(raw: string | null | undefined): boolean {
 
 const EMPTY_GENRE = { genre: null, group: null, tag: null } as const;
 const genreNormCache = new Map<string, { genre: string | null; group: string | null; tag: string | null }>();
+const MAX_GENRE_CACHE_ENTRIES = 25_000;
+
+function cacheGenreNormalization(
+  key: string,
+  value: { genre: string | null; group: string | null; tag: string | null },
+): void {
+  if (!genreNormCache.has(key) && genreNormCache.size >= MAX_GENRE_CACHE_ENTRIES) {
+    const oldest = genreNormCache.keys().next().value as string | undefined;
+    if (oldest !== undefined) genreNormCache.delete(oldest);
+  }
+  genreNormCache.set(key, value);
+}
 
 function normalizeGenre(name: string): { genre: string | null; group: string | null; tag: string | null } {
   const cached = genreNormCache.get(name);
@@ -67,7 +79,7 @@ function normalizeGenre(name: string): { genre: string | null; group: string | n
     }
   }
 
-  genreNormCache.set(name, result);
+  cacheGenreNormalization(name, result);
   return result;
 }
 
@@ -76,7 +88,7 @@ function normalizeBookGenres(
   genreGroups?: string[],
   tags?: string[],
 ): NormalizedGenres {
-  const outGenres: string[] = [];
+  const outGenres = new Set<string>();
   const outGroups = new Set<string>(genreGroups || []);
   const outTags = new Set<string>((tags || []).filter(isValidTagCandidate));
   const genreToGroup = new Map<string, string>();
@@ -86,7 +98,7 @@ function normalizeBookGenres(
       const n = normalizeGenre(g);
       if (n.tag && isValidTagCandidate(n.tag)) outTags.add(n.tag);
       if (n.genre) {
-        outGenres.push(n.genre);
+        outGenres.add(n.genre);
         const group = n.group || GENRE_DISPLAY_TO_GROUP[n.genre];
         if (group) {
           genreToGroup.set(n.genre, group);
@@ -97,7 +109,7 @@ function normalizeBookGenres(
   }
 
   return {
-    genres: outGenres,
+    genres: [...outGenres],
     genreGroups: [...outGroups],
     tags: [...outTags],
     genreToGroup,
@@ -107,11 +119,13 @@ function normalizeBookGenres(
 export function normalizeImportedGenres(sourceType: string, book: ImportedBook): NormalizedGenres {
   if (sourceType === 'catalog_db' && book.genres && book.genres.length > 0) {
     const catNorm = normalizeCatalogGenres(book.genres);
-    const genreNames = catNorm.genres.map(g => g.genre);
+    const genreNames = [...new Set(catNorm.genres.map(g => g.genre))];
     const genreGroups = [...new Set(catNorm.genres.map(g => g.group))];
     const genreToGroup = new Map<string, string>();
     for (const g of catNorm.genres) genreToGroup.set(g.genre, g.group);
-    const allTags = [...(book.keywords || []), ...catNorm.tags].filter(isValidTagCandidate);
+    const allTags = [...new Set(
+      [...(book.keywords || []), ...catNorm.tags].filter(isValidTagCandidate),
+    )];
     return { genres: genreNames, genreGroups, tags: allTags, genreToGroup };
   }
 

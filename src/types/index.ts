@@ -9,6 +9,7 @@ export const FIXED_LAYOUT_FORMATS: Set<BookFormat> = new Set(['PDF', 'CBZ', 'DJV
 export interface BookMetadata {
   title: string;
   author?: string;
+  isbn?: string;
   language?: string;
   subjects?: string[];
   coverImageBlobUrl?: string;
@@ -24,6 +25,7 @@ export interface Book {
   title: string;
   author?: string;             // Основной автор (для отображения, денормализованный)
   authors?: string[];          // Все авторы из junction table
+  authorLinks?: { id: number; name: string; position: number }[];
   year?: number;
   description?: string;
   isbn?: string;
@@ -72,6 +74,41 @@ export interface BookSection {
   size?: number; // размер секции в байтах
   isLinear: boolean; // часть ли основного контента
   level?: number;      // TOC depth: 0 = root chapter, 1 = sub-chapter, etc.
+}
+
+export interface BookReview {
+  id: number;
+  reviewer: string | null;
+  reviewText: string;
+  reviewedAt: string | null;
+  sourceName: string | null;
+  rating: number | null;
+}
+
+export interface BookReviewPage {
+  reviews: BookReview[];
+  total: number;
+  offset: number;
+  limit: number;
+  hasMore: boolean;
+}
+
+export interface BookRatingBreakdownItem {
+  rating: number;
+  count: number;
+}
+
+export interface BookRatingDetails {
+  rating: number | null;
+  ratingCount: number | null;
+  ratingSum: number | null;
+  catalogRating: number | null;
+  origin: string | null;
+  isManual: boolean;
+  sourceName: string | null;
+  sourceType: string | null;
+  reviewBreakdown: BookRatingBreakdownItem[];
+  ratedReviewCount: number;
 }
 
 export interface User {

@@ -1,6 +1,8 @@
 export interface ExportOptions {
   outputDir: string;
   libraryId?: number;
+  /** `database` creates a temporary consistent SQLite copy; needs disk space ≈ catalog DB. */
+  snapshotMode?: 'watermark' | 'database';
   batchSize?: number;
   sourceLib?: string;
   includeFiles?: boolean;
@@ -11,7 +13,7 @@ export interface ExportOptions {
 }
 
 export interface ExportProgressEvent {
-  phase: 'scan' | 'stage-file' | 'pack-files' | 'pack-covers' | 'write-annotations' | 'pack-annotations' | 'pack-inpx' | 'cleanup';
+  phase: 'snapshot' | 'scan' | 'stage-file' | 'pack-files' | 'pack-covers' | 'write-annotations' | 'pack-annotations' | 'pack-inpx' | 'cleanup';
   group?: string;
   currentFile?: string;
   groupDone?: number;
@@ -33,6 +35,7 @@ export interface InpxExportBookRow {
   id: number;
   title: string;
   year: number | null;
+  rating: number | null;
   description: string | null;
   cover_path: string | null;
   language: string | null;
@@ -51,7 +54,7 @@ export interface InpxExportBookRow {
 
 export interface InpxCoverEntry {
   libId: string;
-  jxl: Buffer;
+  path: string;
 }
 
 export interface InpxAnnotationEntry {

@@ -1,79 +1,119 @@
-import { basename } from 'path';
-import type { Source } from '@/types/library';
 import type { ImportedBook } from '../importers/types';
-import { isSafeTitleForDedup } from '../extractors/filenameParser';
+import {
+  isSafeTitleForDedup,
+  normalizeIsbn,
+  normText,
+} from './dedupKeyNormalizer';
+import { DatabaseDedup, IndexedDatabaseDedup, disposeDatabaseDedupTables } from './databaseDedup';
+import type { StrongDuplicateReason } from './dedupPolicy';
+import { physicalIdentityKey } from './physicalFileIdentity';
+import {
+  ensurePeriodicalDetection,
+  periodicalIdentityKey,
+} from '@/services/periodicals/periodicalDetector';
+
+export { normalizeIsbn, normText } from './dedupKeyNormalizer';
 
 export interface DupMatch {
   bookId: number;
-  reason: string;
+  reason: StrongDuplicateReason;
   title: string;
 }
 
-interface CoverMd5Lookup {
-  getOrCompute(filename: string | undefined): string | undefined;
+const DEFAULT_IN_MEMORY_BOOK_LIMIT = 250_000;
+
+function parsePositiveInt(value: string | undefined, fallback: number): number {
+  const parsed = Number.parseInt(value || '', 10);
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : fallback;
 }
 
-const TITLE_WATERMARK_RE = /\b(?:tlgm|t\.me\/\S+|@\w{3,}|it[_-]?boooks?|flibusta)\b.*/i;
-
-export function normText(s: string): string {
-  return s.toLowerCase()
-    .replace(TITLE_WATERMARK_RE, '')
-    .replace(/ё/g, 'е')
-    .replace(/[-—]/g, ' ')
-    .replace(/[«»""''.,!?()[\]{}/\\#№@;:+*~`^%$&=|<>_]/g, '')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
-
-function fileStemFromPath(filePath: string): string {
-  const withoutQuery = filePath.split(/[?#]/, 1)[0] || filePath;
-  const lastPart = basename(withoutQuery.replace(/\\/g, '/'));
-  return lastPart
-    .replace(/\.(fb2|epub|djvu?|pdf|mobi|azw3?|cbz|txt|md|docx?|rtf|html?)(\.(zip|gz|rar))?$/i, '')
-    .replace(/\.[^/.]{1,5}$/i, '')
-    .replace(/[_\-.]+/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
-
-function filenameDedupKey(filePath: string | undefined, fallbackName?: string): string {
-  const stem = fileStemFromPath(fallbackName || filePath || '');
-  if (!stem || !isSafeTitleForDedup(stem)) return '';
-  const key = normText(stem);
-  const significantWords = key.split(/\s+/).filter(word => word.length > 2);
-  if (key.length < 8 || significantWords.length < 2) return '';
-  if (/^\d+(?:\s+\d+)*$/.test(key)) return '';
-  return key;
-}
-
-function normalizeIsbn(raw: string): string | null {
-  const normalized = raw.replace(/[\-\s]/g, '').toUpperCase();
-  if (normalized.length < 10) return null;
-  if (/^[0\-\.NA_]+$/i.test(normalized)) return null;
-  return normalized;
+export interface FastDedupOptions {
+  /** Maximum active books for the low-latency in-memory mode. */
+  maxInMemoryBooks?: number;
+  /** Use persistent catalog indexes without preloading every existing book. */
+  strategy?: 'auto' | 'indexed';
 }
 
 export class FastDedup {
   private md5Map = new Map<string, { bookId: number; title: string }>();
   private isbnMap = new Map<string, { bookId: number; title: string }>();
   private inpxMap = new Map<string, { bookId: number; title: string }>();
+  private physicalFileMap = new Map<string, { bookId: number; title: string }>();
+  private periodicalIssueMap = new Map<string, { bookId: number; title: string }>();
+  private filesystemWorkMap = new Map<string, { bookId: number; title: string }>();
   private flibMap = new Map<string, { bookId: number; title: string }>();
   private libgenMap = new Map<string, { bookId: number; title: string }>();
-  private filenameMap = new Map<string, { bookId: number; title: string }>();
-  private ambiguousFilenameKeys = new Set<string>();
-  private coverMd5Map = new Map<string, { bookId: number; title: string }>();
-  private ambiguousCoverMd5 = new Set<string>();
   private titleAuthorMap = new Map<string, number>();
-  private titleOnlyMap = new Map<string, number>();
-  private titleYearMap = new Map<string, number>();
+  private databaseDedup: DatabaseDedup | null = null;
+  private indexedDedup: IndexedDatabaseDedup | null = null;
+  private readonly insertFilesystemWork: any;
+  private readonly upsertPhysicalFileIdentity: any;
 
-  constructor(db: any) {
+  constructor(db: any, options: FastDedupOptions = {}) {
+    this.insertFilesystemWork = db.prepare(`
+      INSERT INTO book_source_filesystem_groups (
+        source_id, work_key, book_id, representative_path, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, unixepoch(), unixepoch())
+      ON CONFLICT(source_id, work_key) DO NOTHING
+    `);
+    this.upsertPhysicalFileIdentity = db.prepare(`
+      INSERT INTO book_file_identities (
+        source_id, file_path, storage_key, relative_path_key, book_id, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, unixepoch(), unixepoch())
+      ON CONFLICT(source_id, file_path) DO UPDATE SET
+        storage_key = excluded.storage_key,
+        relative_path_key = excluded.relative_path_key,
+        book_id = excluded.book_id,
+        updated_at = unixepoch()
+    `);
+    if (options.strategy === 'indexed') {
+      this.indexedDedup = new IndexedDatabaseDedup(db);
+      console.log('  FastDedup: using persistent indexed lookups for delta import');
+      return;
+    }
+
+    const maxInMemoryBooks = options.maxInMemoryBooks ?? parsePositiveInt(
+      process.env.BOOKLIB_DEDUP_IN_MEMORY_MAX_BOOKS,
+      DEFAULT_IN_MEMORY_BOOK_LIMIT,
+    );
+    const activeBookCount = (db.prepare(`
+      SELECT COUNT(*) AS count FROM books WHERE deleted_at IS NULL
+    `).get() as { count: number }).count;
+    if (activeBookCount > maxInMemoryBooks) {
+      console.log(
+        `  FastDedup: ${activeBookCount.toLocaleString()} active books exceed ` +
+        `${maxInMemoryBooks.toLocaleString()}; using disk-backed lookup`,
+      );
+      try {
+        this.databaseDedup = new DatabaseDedup(db);
+      } catch (error) {
+        disposeDatabaseDedupTables(db);
+        throw error;
+      }
+      return;
+    }
+
     for (const r of db.prepare(`
       SELECT bf.md5, bf.book_id as bookId, b.title
       FROM book_files bf JOIN books b ON b.id = bf.book_id
       WHERE bf.md5 IS NOT NULL
     `).all() as any[]) {
       this.md5Map.set(String(r.md5).toLowerCase(), { bookId: r.bookId, title: r.title });
+    }
+
+    for (const r of db.prepare(`
+      SELECT p.code, pi.edition_key, pi.issue_key, bpi.book_id AS bookId, b.title
+      FROM book_periodical_issues bpi
+      JOIN periodical_issues pi ON pi.id = bpi.issue_id
+      JOIN periodicals p ON p.id = pi.periodical_id
+      JOIN books b ON b.id = bpi.book_id
+      WHERE b.deleted_at IS NULL AND bpi.status IN ('auto', 'confirmed')
+      ORDER BY bpi.book_id ASC
+    `).all() as any[]) {
+      const key = `${r.code}\0${r.edition_key}\0${r.issue_key}`;
+      if (!this.periodicalIssueMap.has(key)) {
+        this.periodicalIssueMap.set(key, { bookId: r.bookId, title: r.title });
+      }
     }
 
     for (const r of db.prepare(`
@@ -86,9 +126,40 @@ export class FastDedup {
 
     for (const r of db.prepare(`
       SELECT bsi.source_id, bsi.lib_id, bsi.folder, bsi.book_id as bookId, b.title
+      FROM book_source_inpx_records bsi JOIN books b ON b.id = bsi.book_id
+      UNION ALL
+      SELECT bsi.source_id, bsi.lib_id, bsi.folder, bsi.book_id as bookId, b.title
       FROM book_source_inpx bsi JOIN books b ON b.id = bsi.book_id
+      WHERE NOT EXISTS (
+        SELECT 1 FROM book_source_inpx_records exact
+        WHERE exact.source_id = bsi.source_id
+          AND IFNULL(exact.folder, '') = IFNULL(bsi.folder, '')
+          AND exact.lib_id = bsi.lib_id
+      )
     `).all() as any[]) {
       this.inpxMap.set(`${r.source_id}:${r.folder || ''}:${r.lib_id}`, { bookId: r.bookId, title: r.title });
+    }
+
+    for (const r of db.prepare(`
+      SELECT i.storage_key, i.relative_path_key, i.book_id AS bookId, b.title
+      FROM book_file_identities i
+      JOIN books b ON b.id = i.book_id
+      WHERE b.deleted_at IS NULL
+      ORDER BY i.book_id ASC, i.source_id ASC, i.file_path ASC
+    `).all() as any[]) {
+      const key = `${r.storage_key}\0${r.relative_path_key}`;
+      if (!this.physicalFileMap.has(key)) {
+        this.physicalFileMap.set(key, { bookId: r.bookId, title: r.title });
+      }
+    }
+
+    for (const r of db.prepare(`
+      SELECT g.source_id, g.work_key, g.book_id AS bookId, b.title
+      FROM book_source_filesystem_groups g
+      JOIN books b ON b.id = g.book_id
+      WHERE b.deleted_at IS NULL
+    `).all() as any[]) {
+      this.filesystemWorkMap.set(`${r.source_id}:${r.work_key}`, { bookId: r.bookId, title: r.title });
     }
 
     for (const r of db.prepare(`
@@ -106,57 +177,50 @@ export class FastDedup {
     }
 
     for (const r of db.prepare(`
-      SELECT bf.file_path, bf.book_id as bookId, b.title
-      FROM book_files bf JOIN books b ON b.id = bf.book_id
-      WHERE bf.file_path IS NOT NULL AND b.deleted_at IS NULL
-    `).all() as any[]) {
-      const key = filenameDedupKey(r.file_path);
-      if (!key || this.ambiguousFilenameKeys.has(key)) continue;
-      const existing = this.filenameMap.get(key);
-      if (!existing) {
-        this.filenameMap.set(key, { bookId: r.bookId, title: r.title });
-      } else if (existing.bookId !== r.bookId) {
-        this.filenameMap.delete(key);
-        this.ambiguousFilenameKeys.add(key);
-      }
-    }
-
-    for (const r of db.prepare(`
       SELECT id, title, author, year FROM books WHERE deleted_at IS NULL AND title IS NOT NULL
     `).all() as any[]) {
       const normTitle = normText(r.title);
-      if (normTitle.length < 2 || !isSafeTitleForDedup(r.title)) continue;
-      const key = normTitle + '\0' + normText(r.author || '');
+      const normAuthor = normText(r.author || '');
+      if (normTitle.length < 2 || !normAuthor || !isSafeTitleForDedup(r.title)) continue;
+      const key = normTitle + '\0' + normAuthor;
       if (!this.titleAuthorMap.has(key)) {
         this.titleAuthorMap.set(key, r.id);
-      }
-      if (!this.titleOnlyMap.has(normTitle)) {
-        this.titleOnlyMap.set(normTitle, r.id);
-      }
-      if (r.year && r.year > 1900) {
-        const tyKey = normTitle + '\0' + r.year;
-        if (!this.titleYearMap.has(tyKey)) {
-          this.titleYearMap.set(tyKey, r.id);
-        }
       }
     }
 
     console.log(
       `  FastDedup preloaded: ${this.md5Map.size} md5, ${this.isbnMap.size} isbn, ` +
-      `${this.inpxMap.size} inpx, ${this.flibMap.size} flib, ${this.libgenMap.size} libgen, ` +
-      `${this.filenameMap.size} filenames, ` +
-      `${this.coverMd5Map.size} cover-md5, ` +
-      `${this.titleAuthorMap.size} title+author, ${this.titleOnlyMap.size} title-only, ` +
-      `${this.titleYearMap.size} title+year`
+      `${this.inpxMap.size} inpx, ${this.physicalFileMap.size} physical files, ${this.filesystemWorkMap.size} filesystem work, ` +
+        `${this.periodicalIssueMap.size} periodical issues, ${this.flibMap.size} flib, ${this.libgenMap.size} libgen, ` +
+      `${this.titleAuthorMap.size} title+author`
     );
   }
 
   check(book: ImportedBook, sourceId: number): DupMatch | null {
+    if (this.indexedDedup) return this.indexedDedup.check(book, sourceId);
+    if (this.databaseDedup) return this.databaseDedup.check(book, sourceId);
     const meta = book.sourceMetadata;
 
     if (meta?.libId) {
       const hit = this.inpxMap.get(`${sourceId}:${meta.folder || ''}:${meta.libId}`);
       if (hit) return { ...hit, reason: 'inpx_lib_id' };
+    }
+
+    const physicalKey = physicalIdentityKey(meta?.physicalFileIdentity);
+    if (physicalKey) {
+      const hit = this.physicalFileMap.get(physicalKey);
+      if (hit) return { ...hit, reason: 'physical_file_identity' };
+    }
+
+    const periodicalKey = periodicalIdentityKey(ensurePeriodicalDetection(book));
+    if (periodicalKey) {
+      const hit = this.periodicalIssueMap.get(periodicalKey);
+      if (hit) return { ...hit, reason: 'periodical_issue' };
+    }
+
+    if (typeof meta?.filesystemWorkKey === 'string' && meta.filesystemWorkKey) {
+      const hit = this.filesystemWorkMap.get(`${sourceId}:${meta.filesystemWorkKey}`);
+      if (hit) return { ...hit, reason: 'filesystem_work_key' };
     }
 
     if (book.md5) {
@@ -182,40 +246,14 @@ export class FastDedup {
       if (hit) return { ...hit, reason: 'libgen_id' };
     }
 
-    const filenameKey = filenameDedupKey(book.filePath, meta?.originalFilename);
-    if (filenameKey) {
-      const hit = this.filenameMap.get(filenameKey);
-      if (hit && !this.ambiguousFilenameKeys.has(filenameKey)) return { ...hit, reason: 'filename' };
-    }
-
-    const coverMd5 = typeof meta?.coverMd5 === 'string' ? meta.coverMd5.toLowerCase() : '';
-    if (coverMd5 && !this.ambiguousCoverMd5.has(coverMd5)) {
-      const hit = this.coverMd5Map.get(coverMd5);
-      if (hit) return { ...hit, reason: 'cover_md5' };
-    }
-
     if (book.title) {
       const normTitle = normText(book.title);
       if (normTitle.length > 1 && isSafeTitleForDedup(book.title)) {
-        const taKey = normTitle + '\0' + normText(book.authors?.[0] || '');
-        const taBookId = this.titleAuthorMap.get(taKey);
-        if (taBookId != null) {
-          return { bookId: taBookId, title: book.title, reason: 'title_author' };
-        }
-
-        const hasNoAuthors = !book.authors || book.authors.length === 0 || book.authors.every(a => !a?.trim());
-        if (hasNoAuthors) {
-          const titleOnlyId = this.titleOnlyMap.get(normTitle);
-          if (titleOnlyId != null) {
-            return { bookId: titleOnlyId, title: book.title, reason: 'title_author' };
-          }
-        }
-
-        if (book.year && book.year > 1900) {
-          const tyKey = normTitle + '\0' + book.year;
-          const tyBookId = this.titleYearMap.get(tyKey);
-          if (tyBookId != null) {
-            return { bookId: tyBookId, title: book.title, reason: 'title_year' };
+        const normAuthor = normText(book.authors?.[0] || '');
+        if (normAuthor) {
+          const taBookId = this.titleAuthorMap.get(normTitle + '\0' + normAuthor);
+          if (taBookId != null) {
+            return { bookId: taBookId, title: book.title, reason: 'title_author' };
           }
         }
       }
@@ -225,6 +263,14 @@ export class FastDedup {
   }
 
   register(book: ImportedBook, sourceId: number, bookId: number): void {
+    if (this.indexedDedup) {
+      this.indexedDedup.register(book, sourceId, bookId);
+      return;
+    }
+    if (this.databaseDedup) {
+      this.databaseDedup.register(book, sourceId, bookId);
+      return;
+    }
     const title = book.title;
     if (book.md5) this.md5Map.set(String(book.md5).toLowerCase(), { bookId, title });
     if (book.isbn) {
@@ -232,70 +278,44 @@ export class FastDedup {
       if (isbnKey) this.isbnMap.set(isbnKey, { bookId, title });
     }
     const meta = book.sourceMetadata;
+    const physical = meta?.physicalFileIdentity;
+    const physicalKey = physicalIdentityKey(physical);
+    if (physicalKey && physical) {
+      this.upsertPhysicalFileIdentity.run(
+        sourceId, book.filePath, physical.storageKey, physical.relativePathKey, bookId,
+      );
+      if (!this.physicalFileMap.has(physicalKey)) {
+        this.physicalFileMap.set(physicalKey, { bookId, title });
+      }
+    }
+    const periodicalKey = periodicalIdentityKey(ensurePeriodicalDetection(book));
+    if (periodicalKey) this.periodicalIssueMap.set(periodicalKey, { bookId, title });
+    if (typeof meta?.filesystemWorkKey === 'string' && meta.filesystemWorkKey) {
+      this.insertFilesystemWork.run(sourceId, meta.filesystemWorkKey, bookId, book.filePath);
+      this.filesystemWorkMap.set(`${sourceId}:${meta.filesystemWorkKey}`, { bookId, title });
+    }
     if (meta?.libId) this.inpxMap.set(`${sourceId}:${meta.folder || ''}:${meta.libId}`, { bookId, title });
     if (meta?.flibId) this.flibMap.set(String(meta.flibId), { bookId, title });
     if (meta?.libgenId) this.libgenMap.set(String(meta.libgenId), { bookId, title });
-    const filenameKey = filenameDedupKey(book.filePath, meta?.originalFilename);
-    if (filenameKey && !this.ambiguousFilenameKeys.has(filenameKey)) {
-      const existing = this.filenameMap.get(filenameKey);
-      if (!existing) {
-        this.filenameMap.set(filenameKey, { bookId, title });
-      } else if (existing.bookId !== bookId) {
-        this.filenameMap.delete(filenameKey);
-        this.ambiguousFilenameKeys.add(filenameKey);
-      }
-    }
-    this.registerCoverMd5(book.sourceMetadata?.coverMd5, bookId, title);
     if (title) {
       const normTitle = normText(title);
       if (normTitle.length > 1 && isSafeTitleForDedup(title)) {
-        const taKey = normTitle + '\0' + normText(book.authors?.[0] || '');
-        if (!this.titleAuthorMap.has(taKey)) {
-          this.titleAuthorMap.set(taKey, bookId);
-        }
-        if (!this.titleOnlyMap.has(normTitle)) {
-          this.titleOnlyMap.set(normTitle, bookId);
-        }
-        if (book.year && book.year > 1900) {
-          const tyKey = normTitle + '\0' + book.year;
-          if (!this.titleYearMap.has(tyKey)) {
-            this.titleYearMap.set(tyKey, bookId);
+        const normAuthor = normText(book.authors?.[0] || '');
+        if (normAuthor) {
+          const taKey = normTitle + '\0' + normAuthor;
+          if (!this.titleAuthorMap.has(taKey)) {
+            this.titleAuthorMap.set(taKey, bookId);
           }
         }
       }
     }
   }
 
-  registerCoverMd5(rawHash: unknown, bookId: number, title: string): void {
-    if (typeof rawHash !== 'string' || !/^[a-f0-9]{32}$/i.test(rawHash)) return;
-    const hash = rawHash.toLowerCase();
-    if (this.ambiguousCoverMd5.has(hash)) return;
-    const existing = this.coverMd5Map.get(hash);
-    if (!existing) {
-      this.coverMd5Map.set(hash, { bookId, title });
-    } else if (existing.bookId !== bookId) {
-      this.coverMd5Map.delete(hash);
-      this.ambiguousCoverMd5.add(hash);
-    }
-  }
-
-  preloadCoverMd5FromSource(db: any, source: Source, store: CoverMd5Lookup | null): void {
-    if (!store || (source.type !== 'filesystem' && source.type !== 'catalog_db')) return;
-    const rows = source.type === 'filesystem'
-      ? db.prepare(`
-          SELECT bfs.cover_filename as coverFilename, bfs.book_id as bookId, b.title
-          FROM book_source_filesystem bfs JOIN books b ON b.id = bfs.book_id
-          WHERE bfs.source_id = ? AND bfs.cover_filename IS NOT NULL
-        `).all(source.id) as { coverFilename: string; bookId: number; title: string }[]
-      : db.prepare(`
-          SELECT bsc.cover_filename as coverFilename, bsc.book_id as bookId, b.title
-          FROM book_source_catalog bsc JOIN books b ON b.id = bsc.book_id
-          WHERE bsc.source_id = ? AND bsc.cover_filename IS NOT NULL
-        `).all(source.id) as { coverFilename: string; bookId: number; title: string }[];
-
-    for (const row of rows) {
-      const hash = store.getOrCompute(row.coverFilename);
-      if (hash) this.registerCoverMd5(hash, row.bookId, row.title);
-    }
+  /** Release temporary tables as soon as an import finishes or fails. */
+  dispose(): void {
+    this.indexedDedup?.dispose();
+    this.indexedDedup = null;
+    this.databaseDedup?.dispose();
+    this.databaseDedup = null;
   }
 }

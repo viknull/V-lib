@@ -23,7 +23,7 @@ export class DjvuExtractor extends BaseMetadataExtractor {
       genres: [],
       description: '',
       date: parsed.year ? `${parsed.year}` : undefined,
-      language: 'ru',
+      language: '',
       fileSize: file.size,
     };
   }

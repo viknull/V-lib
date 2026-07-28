@@ -1,10 +1,18 @@
 import { access } from 'fs/promises';
 import { join } from 'path';
-import { execFile } from 'child_process';
-import { promisify } from 'util';
+import { open7zEntryStream, readStreamToBuffer } from '@/services/importers/fileStreaming';
 
-const execFileAsync = promisify(execFile);
 const TAG = '[inpxCoverService]';
+const MAX_COVER_BYTES = 32 * 1024 * 1024;
+const configuredArchiveLimit = Number.parseInt(process.env.INPX_COVER_ARCHIVE_CACHE_MAX ?? '32', 10);
+const MAX_OPEN_ARCHIVES = Number.isFinite(configuredArchiveLimit)
+  ? Math.min(128, Math.max(1, configuredArchiveLimit))
+  : 32;
+const DEBUG = process.env.DEBUG_INPX_COVER_ARCHIVES === '1';
+
+function debug(message: string): void {
+  if (DEBUG) console.log(message);
+}
 
 // ─── Archive index cache ──────────────────────────────────────────────────────
 //
@@ -24,6 +32,7 @@ interface ArchiveCacheEntry {
   zipReader: any;            // ZipReader instance (kept open)
   closeArchive: () => Promise<void>;
   lastUsed: number;
+  activeReads: number;
 }
 
 const archiveCache = new Map<string, ArchiveCacheEntry>();
@@ -33,39 +42,63 @@ const archiveInflight = new Map<string, Promise<ArchiveCacheEntry | null>>();
 const cleanupTimer = setInterval(async () => {
   const now = Date.now();
   for (const [path, arc] of archiveCache) {
-    if (now - arc.lastUsed > IDLE_CLOSE_MS) {
-      archiveCache.delete(path);
-      console.log(`${TAG} [archiveIndex] closing idle archive: ${path}`);
-      await arc.closeArchive().catch(() => {});
+    if (now - arc.lastUsed > IDLE_CLOSE_MS && arc.activeReads === 0) {
+      await evictArchive(path, arc, 'idle');
     }
   }
+  await evictOverflowArchives();
 }, 30_000);
 // Don't keep the process alive just for cleanup
 if (typeof cleanupTimer.unref === 'function') cleanupTimer.unref();
+
+async function evictArchive(path: string, archive: ArchiveCacheEntry, reason: 'idle' | 'capacity'): Promise<void> {
+  if (archiveCache.get(path) !== archive || archive.activeReads > 0) return;
+  archiveCache.delete(path);
+  debug(`${TAG} [archiveIndex] closing ${reason} archive: ${path}`);
+  await archive.closeArchive().catch(() => {});
+}
+
+async function evictOverflowArchives(): Promise<void> {
+  while (archiveCache.size > MAX_OPEN_ARCHIVES) {
+    let oldest: [string, ArchiveCacheEntry] | undefined;
+    for (const candidate of archiveCache) {
+      if (candidate[1].activeReads > 0) continue;
+      if (!oldest || candidate[1].lastUsed < oldest[1].lastUsed) oldest = candidate;
+    }
+    if (!oldest) return;
+    await evictArchive(oldest[0], oldest[1], 'capacity');
+  }
+}
 
 /**
  * Returns a cached ZipEntry for the given archive + entry name.
  * Opens the archive (reads central directory) at most once per path;
  * concurrent callers for the same archive share a single open operation.
  */
-async function getOrOpenZipEntry(zipPath: string, entryName: string): Promise<any | null> {
+async function getOrOpenZipEntry(
+  zipPath: string,
+  entryName: string,
+): Promise<{ archive: ArchiveCacheEntry; entry: any } | null> {
   // Fast path: archive already open and indexed
   const cached = archiveCache.get(zipPath);
   if (cached) {
     cached.lastUsed = Date.now();
     const entry = cached.entries.get(entryName);
-    if (!entry) console.log(`${TAG} [archiveIndex] entry "${entryName}" not in cached index`);
-    return entry ?? null;
+    if (!entry) debug(`${TAG} [archiveIndex] entry "${entryName}" not in cached index`);
+    return entry ? { archive: cached, entry } : null;
   }
 
   // Dedup: only one openZipArchive() per path at a time
   let pending = archiveInflight.get(zipPath);
   if (!pending) {
-    console.log(`${TAG} [archiveIndex] opening archive: ${zipPath}`);
+    debug(`${TAG} [archiveIndex] opening archive: ${zipPath}`);
     pending = (async () => {
       try {
         const arc = await openZipArchive(zipPath);
-        if (arc) archiveCache.set(zipPath, arc);
+        if (arc) {
+          archiveCache.set(zipPath, arc);
+          await evictOverflowArchives();
+        }
         return arc;
       } finally {
         archiveInflight.delete(zipPath);
@@ -73,14 +106,15 @@ async function getOrOpenZipEntry(zipPath: string, entryName: string): Promise<an
     })();
     archiveInflight.set(zipPath, pending);
   } else {
-    console.log(`${TAG} [archiveIndex] waiting for in-flight open: ${zipPath}`);
+    debug(`${TAG} [archiveIndex] waiting for in-flight open: ${zipPath}`);
   }
 
   const arc = await pending;
   if (!arc) return null;
 
   arc.lastUsed = Date.now();
-  return arc.entries.get(entryName) ?? null;
+  const entry = arc.entries.get(entryName);
+  return entry ? { archive: arc, entry } : null;
 }
 
 // Lazily-created FileHandleReader class (defined after zip.js is imported so
@@ -141,7 +175,7 @@ async function openZipArchive(zipPath: string): Promise<ArchiveCacheEntry | null
       if (!entry.directory) entries.set(entry.filename, entry);
     }
 
-    console.log(`${TAG} [archiveIndex] indexed: ${zipPath} (${entries.size} entries)`);
+    debug(`${TAG} [archiveIndex] indexed: ${zipPath} (${entries.size} entries)`);
 
     return {
       entries,
@@ -151,6 +185,7 @@ async function openZipArchive(zipPath: string): Promise<ArchiveCacheEntry | null
         await fileReader.closeHandle();
       },
       lastUsed: Date.now(),
+      activeReads: 0,
     };
   } catch (err) {
     console.warn(`${TAG} failed to open/index ${zipPath}:`, err);
@@ -186,44 +221,67 @@ export async function readCoverFromArchive(
   // network RTT per request for cached archives.
   const zipKnown = archiveCache.has(zipPath) || archiveInflight.has(zipPath);
   if (zipKnown || await pathExists(zipPath)) {
-    if (!zipKnown) console.log(`${TAG} trying ZIP: ${zipPath} → entry "${filename}"`);
+    if (!zipKnown) debug(`${TAG} trying ZIP: ${zipPath} → entry "${filename}"`);
     const result = await readFromZip(zipPath, filename);
     if (result) {
-      console.log(`${TAG} found in ZIP (${result.length} bytes)`);
+      debug(`${TAG} found in ZIP (${result.length} bytes)`);
       return result;
     }
-    console.log(`${TAG} entry "${filename}" not found in ZIP`);
+    debug(`${TAG} entry "${filename}" not found in ZIP`);
   } else {
-    console.log(`${TAG} ZIP not found: ${zipPath}`);
+    debug(`${TAG} ZIP not found: ${zipPath}`);
   }
 
   if (await pathExists(sevenZPath)) {
-    console.log(`${TAG} trying 7z: ${sevenZPath} → entry "${filename}"`);
+    debug(`${TAG} trying 7z: ${sevenZPath} → entry "${filename}"`);
     const result = await readFrom7z(sevenZPath, filename);
     if (result) {
-      console.log(`${TAG} found in 7z (${result.length} bytes)`);
+      debug(`${TAG} found in 7z (${result.length} bytes)`);
       return result;
     }
-    console.log(`${TAG} entry "${filename}" not found in 7z`);
+    debug(`${TAG} entry "${filename}" not found in 7z`);
   } else {
-    console.log(`${TAG} 7z not found: ${sevenZPath}`);
+    debug(`${TAG} 7z not found: ${sevenZPath}`);
   }
 
-  console.log(`${TAG} cover not found: folder="${folder}" filename="${filename}"`);
+  debug(`${TAG} cover not found: folder="${folder}" filename="${filename}"`);
   return null;
+}
+
+/** Close cached archive handles. Useful during process shutdown and isolated tests. */
+export async function closeInpxCoverArchives(): Promise<void> {
+  for (const [path, archive] of [...archiveCache]) {
+    await evictArchive(path, archive, 'idle');
+  }
 }
 
 // ─── Internal readers ─────────────────────────────────────────────────────────
 
 async function readFromZip(zipPath: string, entryName: string): Promise<Buffer | null> {
   try {
-    const entry = await getOrOpenZipEntry(zipPath, entryName);
-    if (!entry) return null;
+    const resolved = await getOrOpenZipEntry(zipPath, entryName);
+    if (!resolved) return null;
+    const { archive, entry } = resolved;
+    if (typeof entry.uncompressedSize === 'number' && entry.uncompressedSize > MAX_COVER_BYTES) {
+      console.warn(`${TAG} ZIP cover exceeds ${MAX_COVER_BYTES} bytes: ${zipPath}/${entryName}`);
+      return null;
+    }
 
-    const { Uint8ArrayWriter } = await import('@zip.js/zip.js');
-    const writer = new Uint8ArrayWriter();
-    const data = await entry.getData(writer);
-    return Buffer.from(data);
+    archive.activeReads++;
+    try {
+      const { Uint8ArrayWriter } = await import('@zip.js/zip.js');
+      const data = await entry.getData(new Uint8ArrayWriter());
+      const buffer = Buffer.from(data);
+      if (buffer.length > MAX_COVER_BYTES) {
+        console.warn(`${TAG} ZIP cover exceeds ${MAX_COVER_BYTES} bytes after extraction: ${zipPath}/${entryName}`);
+        return null;
+      }
+      return buffer;
+    } finally {
+      archive.activeReads--;
+      archive.lastUsed = Date.now();
+      void evictOverflowArchives();
+    }
   } catch (err) {
     console.warn(`${TAG} ZIP read error for ${zipPath}/${entryName}:`, err);
     return null;
@@ -232,12 +290,8 @@ async function readFromZip(zipPath: string, entryName: string): Promise<Buffer |
 
 async function readFrom7z(archivePath: string, entryName: string): Promise<Buffer | null> {
   try {
-    const { path7za } = require('7zip-bin') as { path7za: string };
-    const { stdout } = await execFileAsync(path7za, ['e', archivePath, entryName, '-so'], {
-      maxBuffer: 32 * 1024 * 1024,
-      encoding: 'buffer',
-    });
-    return stdout as unknown as Buffer;
+    const { stream } = await open7zEntryStream(archivePath, entryName);
+    return await readStreamToBuffer(stream, MAX_COVER_BYTES);
   } catch (err) {
     console.warn(`${TAG} 7z read error for ${archivePath}/${entryName}:`, err);
     return null;

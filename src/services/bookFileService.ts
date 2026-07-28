@@ -1,5 +1,6 @@
-import { readFile } from 'fs/promises';
+import { realpath, stat } from 'fs/promises';
 import { resolve, sep } from 'path';
+import type { FileContentStream } from '@/services/importers/types';
 import { getDb } from '@/libs/database';
 import { getDataDir } from '@/utils/fileUtils';
 import { sourceService } from '@/services/sourceService';
@@ -18,11 +19,25 @@ export class BookFileServiceError extends Error {
   }
 }
 
-export interface BookFilePayload {
+export type BookFilePayload = {
+  kind: 'buffer';
   content: Buffer;
   mimeType: string;
   downloadName: string;
-}
+  size: number;
+} | {
+  kind: 'stream';
+  stream: FileContentStream['stream'];
+  mimeType: string;
+  downloadName: string;
+  size?: number;
+} | {
+  kind: 'file';
+  filePath: string;
+  mimeType: string;
+  downloadName: string;
+  size: number;
+};
 
 interface SourceRootRow {
   config: string;
@@ -60,7 +75,11 @@ function getMimeType(format: string): string {
 }
 
 function isPathInside(path: string, root: string): boolean {
-  return path.startsWith(root + sep) || path.startsWith(root + '/');
+  const normalizedPath = resolve(path);
+  const normalizedRoot = resolve(root);
+  const candidate = process.platform === 'win32' ? normalizedPath.toLowerCase() : normalizedPath;
+  const boundary = process.platform === 'win32' ? normalizedRoot.toLowerCase() : normalizedRoot;
+  return candidate === boundary || candidate.startsWith(boundary + sep);
 }
 
 function resolveSourceRoot(rootPath: string, dataDir: string): string {
@@ -70,7 +89,7 @@ function resolveSourceRoot(rootPath: string, dataDir: string): string {
 
 function assertAllowedFilesystemPath(filePath: string): void {
   const resolved = resolve(filePath);
-  const dataDir = resolve(getDataDir());
+  const dataDir = resolve(/*turbopackIgnore: true*/ getDataDir());
   const inDataDir = isPathInside(resolved, dataDir);
 
   let inSource = false;
@@ -78,12 +97,17 @@ function assertAllowedFilesystemPath(filePath: string): void {
     const db = getDb();
     const sources = db.prepare(`SELECT config FROM sources`).all() as SourceRootRow[];
     for (const src of sources) {
-      const cfg = JSON.parse(src.config || '{}');
+      let cfg: Record<string, unknown>;
+      try {
+        cfg = JSON.parse(src.config || '{}') as Record<string, unknown>;
+      } catch {
+        continue;
+      }
       const paths: string[] = [
         cfg.root_path,
         cfg.archives_path,
         cfg.books_path,
-      ].filter(Boolean);
+      ].filter((value): value is string => typeof value === 'string' && value.length > 0);
 
       for (const path of paths) {
         if (isPathInside(resolved, resolveSourceRoot(path, dataDir))) {
@@ -97,6 +121,27 @@ function assertAllowedFilesystemPath(filePath: string): void {
 
   if (!inDataDir && !inSource) {
     throw new BookFileServiceError('Invalid file path', 400);
+  }
+}
+
+async function resolveAllowedFile(filePath: string): Promise<{ path: string; size: number }> {
+  let resolvedPath: string;
+  try {
+    // Check the canonical target, rather than the supplied path, so a symlink
+    // inside data/ cannot expose an arbitrary file outside configured roots.
+    resolvedPath = await realpath(resolve(filePath));
+  } catch {
+    throw new BookFileServiceError('Book file not found', 404);
+  }
+
+  assertAllowedFilesystemPath(resolvedPath);
+  try {
+    const info = await stat(resolvedPath);
+    if (!info.isFile()) throw new BookFileServiceError('Book file is not a regular file', 400);
+    return { path: resolvedPath, size: info.size };
+  } catch (error) {
+    if (error instanceof BookFileServiceError) throw error;
+    throw new BookFileServiceError('Book file not found', 404);
   }
 }
 
@@ -121,7 +166,7 @@ function getPrimaryBookFile(book: Book): { filePath: string; fileFormat: string 
   };
 }
 
-async function readVirtualFile(filePath: string, includeCover: boolean): Promise<Buffer> {
+async function readVirtualFile(filePath: string, includeCover: boolean): Promise<Buffer | FileContentStream> {
   const virtualMatch = filePath.match(/^(\w+):\/\/(\d+)\//);
   if (!virtualMatch) throw new BookFileServiceError('Invalid virtual file path', 400);
 
@@ -133,6 +178,8 @@ async function readVirtualFile(filePath: string, includeCover: boolean): Promise
 
   try {
     const importer = getImporter(source.type);
+    const stream = await importer.getFileStream?.(source.config, filePath, { includeCover });
+    if (stream) return stream;
     return await importer.getFileContent(source.config, filePath, { includeCover });
   } catch (err) {
     throw new BookFileServiceError('Failed to extract file from archive', 500, String(err));
@@ -217,12 +264,18 @@ export const bookFileService = {
     return { bookFile: this.create(file), isNew: true };
   },
 
-  /** Update file metadata */
-  update(id: number, updates: Partial<Pick<BookFile, 'md5' | 'fileSize' | 'fileMtime' | 'isPrimary'>>): void {
+  /** Update file metadata or its resolved path after a filesystem move. */
+  update(id: number, updates: Partial<Pick<BookFile, 'filePath' | 'md5' | 'fileSize' | 'fileMtime' | 'isPrimary'>>): void {
     const db = getDb();
     const fields: string[] = [];
     const values: any[] = [];
 
+    const oldPath = updates.filePath !== undefined
+      ? db.prepare(`SELECT source_id, file_path FROM book_files WHERE id = ?`).get(id) as
+        | { source_id: number; file_path: string }
+        | undefined
+      : undefined;
+    if (updates.filePath !== undefined) { fields.push('file_path = ?'); values.push(updates.filePath); }
     if (updates.md5 !== undefined) { fields.push('md5 = ?'); values.push(updates.md5); }
     if (updates.fileSize !== undefined) { fields.push('file_size = ?'); values.push(updates.fileSize); }
     if (updates.fileMtime !== undefined) { fields.push('file_mtime = ?'); values.push(updates.fileMtime); }
@@ -239,19 +292,36 @@ export const bookFileService = {
 
     if (fields.length === 0) return;
     values.push(id);
-    db.prepare(`UPDATE book_files SET ${fields.join(', ')} WHERE id = ?`).run(...values);
+    db.transaction(() => {
+      if (oldPath && updates.filePath !== oldPath.file_path) {
+        db.prepare(`DELETE FROM book_file_identities WHERE source_id = ? AND file_path = ?`)
+          .run(oldPath.source_id, oldPath.file_path);
+      }
+      db.prepare(`UPDATE book_files SET ${fields.join(', ')} WHERE id = ?`).run(...values);
+    })();
   },
 
   /** Delete a file record */
   delete(id: number): boolean {
     const db = getDb();
-    return db.prepare(`DELETE FROM book_files WHERE id = ?`).run(id).changes > 0;
+    return db.transaction(() => {
+      const file = db.prepare(`SELECT source_id, file_path FROM book_files WHERE id = ?`).get(id) as
+        | { source_id: number; file_path: string }
+        | undefined;
+      if (!file) return false;
+      db.prepare(`DELETE FROM book_file_identities WHERE source_id = ? AND file_path = ?`)
+        .run(file.source_id, file.file_path);
+      return db.prepare(`DELETE FROM book_files WHERE id = ?`).run(id).changes > 0;
+    })();
   },
 
   /** Delete all files from a source */
   deleteBySource(sourceId: number): number {
     const db = getDb();
-    return db.prepare(`DELETE FROM book_files WHERE source_id = ?`).run(sourceId).changes;
+    return db.transaction(() => {
+      db.prepare(`DELETE FROM book_file_identities WHERE source_id = ?`).run(sourceId);
+      return db.prepare(`DELETE FROM book_files WHERE source_id = ?`).run(sourceId).changes;
+    })();
   },
 
   /** Get available formats for a book */
@@ -294,18 +364,34 @@ export const bookFileService = {
     const { filePath } = requested;
     const fileFormat = requested.fileFormat.toLowerCase();
     const virtualMatch = filePath.match(/^(\w+):\/\/(\d+)\//);
-    const content = virtualMatch
-      ? await readVirtualFile(filePath, options.download === true)
-      : await (async () => {
-          assertAllowedFilesystemPath(filePath);
-          return readFile(filePath);
-        })();
-
     const safeTitle = book.title.replace(/[<>:"/\\|?*]/g, '_');
+    if (virtualMatch) {
+      const content = await readVirtualFile(filePath, options.download === true);
+      if (!Buffer.isBuffer(content)) {
+        return {
+          kind: 'stream',
+          stream: content.stream,
+          mimeType: getMimeType(fileFormat),
+          downloadName: `${safeTitle}.${fileFormat}`,
+          size: content.size,
+        };
+      }
+      return {
+        kind: 'buffer',
+        content,
+        mimeType: getMimeType(fileFormat),
+        downloadName: `${safeTitle}.${fileFormat}`,
+        size: content.length,
+      };
+    }
+
+    const localFile = await resolveAllowedFile(filePath);
     return {
-      content,
+      kind: 'file',
+      filePath: localFile.path,
       mimeType: getMimeType(fileFormat),
       downloadName: `${safeTitle}.${fileFormat}`,
+      size: localFile.size,
     };
   },
 };

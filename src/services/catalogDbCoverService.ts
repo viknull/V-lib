@@ -1,7 +1,7 @@
-import { access } from 'fs/promises';
 import { join } from 'path';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
+import { runtimeChildPath, runtimeFileExists, runtimeReadFile } from '@/libs/runtimeFileAccess';
 
 const execFileAsync = promisify(execFile);
 const TAG = '[catalogDbCover]';
@@ -202,21 +202,19 @@ export async function readCover(
 
   // 3. Direct file by cover_filename
   if (coverFilename) {
-    const fullPath = join(coversPath, coverFilename);
+    const fullPath = runtimeChildPath(coversPath, coverFilename);
     if (await pathExists(fullPath)) {
       console.log(`${TAG} found by coverFilename: ${coverFilename}`);
-      const { readFile } = await import('fs/promises');
-      return readFile(fullPath);
+      return runtimeReadFile(fullPath);
     }
   }
 
   // 4. Direct file by catalog ID
-  const { readFile } = await import('fs/promises');
   for (const ext of ['jpg', 'jpeg', 'png', 'webp']) {
-    const directPath = join(coversPath, `${catalogId}.${ext}`);
+    const directPath = runtimeChildPath(coversPath, `${catalogId}.${ext}`);
     if (await pathExists(directPath)) {
       console.log(`${TAG} found direct: ${catalogId}.${ext}`);
-      return readFile(directPath);
+      return runtimeReadFile(directPath);
     }
   }
 
@@ -265,5 +263,5 @@ async function readFrom7z(archivePath: string, entryName: string): Promise<Buffe
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
 async function pathExists(p: string): Promise<boolean> {
-  try { await access(p); return true; } catch { return false; }
+  return runtimeFileExists(p);
 }

@@ -1,17 +1,50 @@
 import type { SourceConfig, FilesystemSourceConfig } from '@/types/library';
-import type { BookImporter, ImportedBook, ValidationResult, ScanOptions } from './types';
-import { readdirSync, statSync, readFileSync, writeFileSync, mkdirSync, existsSync, type Stats } from 'fs';
+import type {
+  BookImporter,
+  ImportedBook,
+  ValidationResult,
+  ScanOptions,
+  FileContentStream,
+  ImportScanPlan,
+} from './types';
+import { openLocalFileStream, resolvePathInRoot } from './fileStreaming';
+import { createReadStream, statSync, readFileSync, writeFileSync, mkdirSync, existsSync, type Stats } from 'fs';
+import { opendir, readFile } from 'fs/promises';
 import { join, extname, basename, relative, parse as parsePath } from 'path';
+import { availableParallelism } from 'os';
 import { getDataDir } from '@/utils/fileUtils';
 import { createHash } from 'crypto';
 import { parseFilename, stripExtension } from '@/services/extractors/filenameParser';
 import { resolveTitle } from '@/services/extractors/titleResolver';
 import { cleanBookAuthors, cleanBookDescription, cleanBookTitle } from './metadataNormalize';
+import { makeFilesystemWorkKey } from '../import/filesystemWorkKey';
+import { makePhysicalFileIdentity } from '../import/physicalFileIdentity';
+import { classifyFilesystemCandidate } from './filesystemFileClassifier';
+import { FilesystemMetadataWorkerPool } from './filesystemMetadataWorkerPool';
+import type {
+  FilesystemExtractedMetadata,
+  FilesystemMetadataResult,
+} from './filesystemMetadataWorkerTypes';
+import { runtimeChildPath, runtimeFileExists, runtimeReadFileSync } from '@/libs/runtimeFileAccess';
 
 const BOOK_EXTENSIONS = new Set([
   'epub', 'fb2', 'fbz', 'pdf', 'mobi', 'azw', 'azw3', 'cbz',
   'txt', 'md', 'djvu', 'doc', 'docx', 'rtf', 'htm', 'html',
 ]);
+const METADATA_EXTENSIONS = new Set(['epub', 'fb2', 'fbz', 'pdf', 'djvu', 'txt', 'md']);
+const MAX_METADATA_FILE_SIZE = 64 * 1024 * 1024;
+
+function metadataWorkerCount(): number {
+  const configured = Number(process.env.FILESYSTEM_METADATA_WORKERS);
+  if (Number.isSafeInteger(configured) && configured > 0) return Math.min(8, configured);
+  return Math.min(4, Math.max(1, availableParallelism() - 1));
+}
+
+async function hashFile(filePath: string): Promise<string> {
+  const hash = createHash('md5');
+  for await (const chunk of createReadStream(filePath)) hash.update(chunk as Buffer);
+  return hash.digest('hex');
+}
 
 /**
  * Extract publication year from filename.
@@ -36,39 +69,6 @@ function extractYearFromFilename(fileName: string): number | undefined {
 }
 
 /**
- * Извлечь серию/коллекцию из пути к файлу.
- * Ищет родительские директории с признаками серии (ключевые слова, годы в скобках).
- */
-function extractSeriesFromPath(filePath: string): string | undefined {
-  if (!filePath) return undefined;
-  const parts = filePath.replace(/\\/g, '/').split('/').filter(p => p.length > 0);
-  if (parts.length < 3) return undefined;
-
-  const dirs = parts.slice(Math.max(0, parts.length - 5), parts.length - 1);
-
-  const seriesParts: string[] = [];
-  for (const dir of dirs) {
-    if (dir.length < 3) continue;
-    if (/^[a-zA-Z]:?$/.test(dir)) continue;
-    if (/^(books?|lib|library|downloads?|documents?|data|files?|uploads?|tmp|temp|src|dist|public|static|home|users?|var|opt|mnt|media|volumes?)$/i.test(dir)) continue;
-
-    const isSeriesLike =
-      /серия|series|сборник|коллекция|collection|подбор|собрание|журнал|journal/i.test(dir) ||
-      /\[\d{4}/.test(dir) ||
-      /\(\d{4}/.test(dir) ||
-      /\[\d+\s+(книг|book)/i.test(dir);
-
-    const isAuthorFolder = /^[А-ЯA-Z][а-яa-z]+\s+[А-ЯA-Z]\.?(\s|$)/.test(dir) && dir.length < 40;
-
-    if (isSeriesLike || (seriesParts.length > 0 && isAuthorFolder)) {
-      seriesParts.push(dir);
-    }
-  }
-
-  return seriesParts.length > 0 ? seriesParts.join('; ') : undefined;
-}
-
-/**
  * Разделить строку авторов из имени файла на массив.
  * "Болотов А.А., Гашков С.Б." → ["Болотов А.А.", "Гашков С.Б."]
  * "Кондратьев, Кучма" → ["Кондратьев", "Кучма"]
@@ -83,58 +83,114 @@ function splitFilenameAuthors(raw: string): string[] {
 }
 
 /**
- * Объединить серию из метаданных экстрактора и из пути к файлу.
- * Приоритет: extractorSeries. pathSeries добавляется только если не является
- * подстрокой extractorSeries (и наоборот). Дубли через "; " не создаём.
+ * Prefer valid structured authors, but never let a non-empty garbage extractor
+ * field suppress a trustworthy author parsed from the filename.
  */
-function mergeSeries(extractorSeries: string | undefined, pathSeries: string | undefined): string | undefined {
-  if (!extractorSeries && !pathSeries) return undefined;
-  if (!pathSeries) return extractorSeries;
-  if (!extractorSeries) return pathSeries;
-  if (extractorSeries === pathSeries) return extractorSeries;
-
-  // Нормализуем для сравнения (нижний регистр, без лишних пробелов)
-  const normExt = extractorSeries.toLowerCase().trim();
-  const normPath = pathSeries.toLowerCase().trim();
-
-  // Если одна серия содержится в другой — берём более длинную
-  if (normExt.includes(normPath) || normPath.includes(normExt)) {
-    return extractorSeries.length >= pathSeries.length ? extractorSeries : pathSeries;
+export function resolveFilesystemAuthors(
+  extractedAuthors: Array<string | null | undefined> | null | undefined,
+  derivedAuthor?: string,
+  filenameAuthor?: string,
+): string[] {
+  const structuredAuthors = cleanBookAuthors(extractedAuthors);
+  if (structuredAuthors.length > 0) return structuredAuthors;
+  if (derivedAuthor) {
+    const resolvedAuthors = cleanBookAuthors(splitFilenameAuthors(derivedAuthor));
+    if (resolvedAuthors.length > 0) return resolvedAuthors;
   }
-
-  // Обе серии дают разную информацию — объединяем, но pathSeries первой (топологический контекст)
-  // Ограничение: если pathSeries слишком длинная (>100 символов, вероятно набор папок) — не добавляем
-  if (pathSeries.length > 100) return extractorSeries;
-
-  return `${pathSeries}; ${extractorSeries}`;
+  return filenameAuthor ? cleanBookAuthors(splitFilenameAuthors(filenameAuthor)) : [];
 }
 
 interface FileEntry { path: string; stat: Stats }
 
-/** Recursively collect book files with their already-fetched stat */
-function collectFiles(dir: string, recursive: boolean, maxDepth = 10, depth = 0): FileEntry[] {
-  if (depth > maxDepth) return [];
-  const files: FileEntry[] = [];
-
-  let items: string[];
-  try { items = readdirSync(dir); } catch { return []; }
-
-  for (const item of items) {
-    const fullPath = join(dir, item);
-    try {
-      const stat = statSync(fullPath);
-      if (stat.isDirectory() && recursive) {
-        files.push(...collectFiles(fullPath, recursive, maxDepth, depth + 1));
-      } else if (stat.isFile()) {
-        const ext = extname(item).slice(1).toLowerCase();
-        if (BOOK_EXTENSIONS.has(ext)) {
-          files.push({ path: fullPath, stat });
-        }
-      }
-    } catch { /* skip inaccessible */ }
+/**
+ * Stream filesystem candidates instead of materialising a whole library. This
+ * matters on network shares and million-file roots: hashing/extraction can
+ * begin while later directories are still being enumerated.
+ */
+async function* walkBookFiles(
+  dir: string,
+  recursive: boolean,
+  maxDepth = 10,
+  depth = 0,
+): AsyncGenerator<FileEntry> {
+  if (depth > maxDepth) return;
+  let handle: Awaited<ReturnType<typeof opendir>>;
+  try {
+    handle = await opendir(dir);
+  } catch {
+    return;
   }
 
-  return files;
+  try {
+    for await (const entry of handle) {
+      const fullPath = join(dir, entry.name);
+      try {
+        if (entry.isDirectory()) {
+          if (recursive) yield* walkBookFiles(fullPath, recursive, maxDepth, depth + 1);
+          continue;
+        }
+        if (!entry.isFile()) continue;
+        const ext = extname(entry.name).slice(1).toLowerCase();
+        if (!BOOK_EXTENSIONS.has(ext)) continue;
+        yield { path: fullPath, stat: statSync(fullPath) };
+      } catch {
+        // A network entry may disappear between enumeration and stat.
+      }
+    }
+  } finally {
+    try { await handle.close(); } catch { /* async iterator may have closed it */ }
+  }
+}
+
+/**
+ * Count importable paths without materialising the catalogue or opening book
+ * contents. The filesystem scanner deliberately streams the expensive read
+ * phase, but the UI needs an exact total to show percent and ETA. Directory
+ * enumeration is comparatively cheap next to hashing hundreds of GiB.
+ *
+ * Language is known only after extraction, therefore the number represents
+ * files to check rather than the smaller number that will pass that filter.
+ */
+async function countBookFiles(
+  rootPath: string,
+  recursive: boolean,
+  options?: ScanOptions,
+): Promise<number | undefined> {
+  const limit = options?.limit && options.limit > 0 ? options.limit : Number.POSITIVE_INFINITY;
+  let total = 0;
+
+  const visit = async (dir: string, depth: number): Promise<void> => {
+    if (depth > 10 || total >= limit) return;
+    let handle: Awaited<ReturnType<typeof opendir>>;
+    try {
+      handle = await opendir(dir);
+    } catch {
+      return;
+    }
+
+    try {
+      for await (const entry of handle) {
+        if (total >= limit) break;
+        const fullPath = join(dir, entry.name);
+        if (entry.isDirectory()) {
+          if (recursive) await visit(fullPath, depth + 1);
+          continue;
+        }
+        if (!entry.isFile()) continue;
+        const ext = extname(entry.name).slice(1).toLowerCase();
+        if (!BOOK_EXTENSIONS.has(ext)) continue;
+        const relPath = relative(rootPath, fullPath);
+        if (classifyFilesystemCandidate(relPath).kind === 'material') continue;
+        if (options?.formats && !options.formats.includes(ext.toUpperCase())) continue;
+        total++;
+      }
+    } finally {
+      try { await handle.close(); } catch { /* async iterator may have closed it */ }
+    }
+  };
+
+  await visit(rootPath, 0);
+  return total;
 }
 
 /** Concurrency limiter — avoids importing p-limit */
@@ -264,92 +320,156 @@ export class FilesystemImporter implements BookImporter {
       return { valid: false, errors, warnings };
     }
 
-    // Quick scan for stats
-    const files = collectFiles(c.root_path, c.recursive !== false);
-    if (files.length === 0) {
-      warnings.push('No book files found in the specified directory');
-    }
-
     return {
       valid: errors.length === 0,
       errors,
       warnings,
-      stats: { totalFiles: files.length },
     };
   }
 
-  async *scan(sourceId: number, config: SourceConfig, options?: ScanOptions): AsyncGenerator<ImportedBook> {
+  async prepareScan(
+    _sourceId: number,
+    config: SourceConfig,
+    options?: ScanOptions,
+  ): Promise<ImportScanPlan> {
+    const c = config as FilesystemSourceConfig;
+    options?.onStage?.('Подсчёт файлов для оценки времени…');
+    const totalItems = await countBookFiles(c.root_path, c.recursive !== false, options);
+
+    return {
+      sourceType: this.type,
+      mode: 'bulk',
+      isEmpty: totalItems === 0,
+      totalItems,
+      summary: totalItems == null
+        ? 'Сканирование файлов…'
+        : `Найдено файлов для проверки: ${totalItems.toLocaleString()}`,
+    };
+  }
+
+  async *scan(
+    sourceId: number,
+    config: SourceConfig,
+    options?: ScanOptions,
+    preparedPlan?: ImportScanPlan,
+  ): AsyncGenerator<ImportedBook> {
     const c = config as FilesystemSourceConfig;
     const rootPath = c.root_path;
-    const allFiles = collectFiles(rootPath, c.recursive !== false);
+    options?.onStage?.('Чтение файлов и извлечение метаданных…');
 
     // Hoist module imports outside the loop
-    const { extractMetadata } = await import('@/services/extractors');
     const { mapGenres, getGenreGroup } = await import('@/services/inpx/genreMap');
 
-    // Apply format filter and limit up-front
-    const filtered = allFiles.filter(({ path }) => {
-      const fmt = extname(path).slice(1).toUpperCase();
-      return !options?.formats || options.formats.includes(fmt);
-    });
-    const limited = options?.limit ? filtered.slice(0, options.limit) : filtered;
-    const total = limited.length;
+    const concurrency = metadataWorkerCount();
+    const sem = new Semaphore(concurrency);
+    const metadataPoolRef: { current: FilesystemMetadataWorkerPool | null } = { current: null };
 
-    const sem = new Semaphore(4); // 4 files in parallel
+    const extractInline = async (
+      absFilePath: string,
+      ext: string,
+      existingCoverPath: string | undefined,
+    ): Promise<FilesystemMetadataResult> => {
+      const fileBuffer = await readFile(absFilePath);
+      const md5 = createHash('md5').update(fileBuffer).digest('hex');
+      try {
+        const { extractMetadata } = await import('@/services/extractors');
+        const file = new File([new Blob([fileBuffer])], basename(absFilePath), { type: getMimeType(ext) });
+        const extracted = await extractMetadata(file, {
+          filePath: absFilePath,
+          coversPath: c.covers_path,
+          buffer: fileBuffer,
+          profile: 'import-fast',
+          skipCover: !!existingCoverPath,
+        });
+        return {
+          md5,
+          metadata: {
+            title: extracted.title || undefined,
+            authors: extracted.authors || [],
+            subjects: extracted.subjects || [],
+            date: extracted.date || undefined,
+            isbn: extracted.isbn || undefined,
+            language: extracted.language || undefined,
+            description: extracted.description || undefined,
+            publisher: extracted.publisher || undefined,
+            pageCount: extracted.pageCount || undefined,
+            series: extracted.series || undefined,
+            coverSavedPath: extracted.coverSavedPath || undefined,
+          },
+        };
+      } catch (error) {
+        return {
+          md5,
+          extractionError: error instanceof Error ? error.message : String(error),
+        };
+      }
+    };
 
     const processFile = async ({ path: absFilePath, stat }: FileEntry): Promise<ImportedBook | null> => {
       await sem.acquire();
       try {
         const ext = extname(absFilePath).slice(1).toLowerCase();
 
-        // Single read: buffer reused for MD5 and extractor
-        const fileBuffer = readFileSync(absFilePath);
-        const md5 = createHash('md5').update(fileBuffer).digest('hex');
-
         // Проверить существует ли уже обложка в covers_path перед извлечением
         const baseName = basename(absFilePath, extname(absFilePath));
         let existingCoverPath: string | undefined;
         if (c.covers_path) {
           for (const coverExt of ['jpg', 'jpeg', 'png', 'webp']) {
-            const candidate = join(c.covers_path, `${baseName}.${coverExt}`);
-            if (existsSync(candidate)) {
+            const candidate = runtimeChildPath(c.covers_path, `${baseName}.${coverExt}`);
+            if (runtimeFileExists(candidate)) {
               existingCoverPath = candidate;
               break;
             }
           }
         }
 
-        let metadata: Partial<ImportedBook> & { coverSavedPath?: string } = {};
-        try {
-          const blob = new Blob([fileBuffer]);
-          const file = new File([blob], basename(absFilePath), { type: getMimeType(ext) });
-          const extracted = await extractMetadata(file, {
-            filePath: absFilePath,
-            coversPath: c.covers_path,
-            buffer: fileBuffer,
-            profile: 'import-fast',
-            skipCover: !!existingCoverPath,
-          });
-          if (extracted) {
-            const subjects = extracted.subjects || [];
-            const extractedYear = extracted.date
-              ? parseInt(extracted.date.substring(0, 4)) || undefined
-              : undefined;
-            metadata = {
-              title: extracted.title || undefined,
-              authors: extracted.authors || [],
-              year: extractedYear,
-              language: extracted.language || undefined,
-              description: extracted.description || undefined,
-              genres: subjects.length > 0 ? mapGenres(subjects) : [],
-              genreGroups: subjects.map(g => getGenreGroup(g)).filter(Boolean) as string[],
-              publisher: extracted.publisher || undefined,
-              pages: extracted.pageCount || undefined,
-              series: extracted.series || undefined,
-              coverSavedPath: extracted.coverSavedPath,
-            };
+        let md5: string;
+        let extractedMetadata: FilesystemExtractedMetadata | undefined;
+        if (METADATA_EXTENSIONS.has(ext) && stat.size <= MAX_METADATA_FILE_SIZE) {
+          let extraction: FilesystemMetadataResult;
+          try {
+            metadataPoolRef.current ??= new FilesystemMetadataWorkerPool(concurrency);
+            extraction = await metadataPoolRef.current.run({
+              filePath: absFilePath,
+              fileName: basename(absFilePath),
+              mimeType: getMimeType(ext),
+              coversPath: c.covers_path,
+              skipCover: !!existingCoverPath,
+            });
+          } catch {
+            // Worker startup/crash must not lose a book. Fall back to the same
+            // in-process path used before the pool was introduced.
+            extraction = await extractInline(absFilePath, ext, existingCoverPath);
           }
-        } catch { /* metadata extraction failed, use filename */ }
+          md5 = extraction.md5;
+          extractedMetadata = extraction.metadata;
+        } else {
+          // Unsupported and very large files only need a streaming hash; this
+          // keeps peak memory bounded and falls back to filename metadata.
+          md5 = await hashFile(absFilePath);
+        }
+
+        let metadata: Partial<ImportedBook> & { coverSavedPath?: string } = {};
+        if (extractedMetadata) {
+          const subjects = extractedMetadata.subjects || [];
+          const extractedYear = extractedMetadata.date
+            ? parseInt(extractedMetadata.date.substring(0, 4)) || undefined
+            : undefined;
+          metadata = {
+            title: extractedMetadata.title || undefined,
+            authors: extractedMetadata.authors || [],
+            year: extractedYear,
+            isbn: extractedMetadata.isbn || undefined,
+            language: extractedMetadata.language || undefined,
+            description: extractedMetadata.description || undefined,
+            genres: subjects.length > 0 ? mapGenres(subjects) : [],
+            genreGroups: subjects.map(g => getGenreGroup(g)).filter(Boolean) as string[],
+            publisher: extractedMetadata.publisher || undefined,
+            pages: extractedMetadata.pageCount || undefined,
+            series: extractedMetadata.series || undefined,
+            coverSavedPath: extractedMetadata.coverSavedPath,
+          };
+        }
 
         // Парсим имя файла для всех форматов — получаем title, author, year
         const filenameStem = stripExtension(basename(absFilePath));
@@ -363,16 +483,12 @@ export class FilesystemImporter implements BookImporter {
           fallbackTitle: filenameFallback,
         });
 
-        let authors: string[];
-        if (metadata.authors && metadata.authors.length > 0) {
-          authors = cleanBookAuthors(metadata.authors);
-        } else if (resolvedTitle.derivedAuthor) {
-          authors = cleanBookAuthors(splitFilenameAuthors(resolvedTitle.derivedAuthor));
-        } else if (filenameInfo.author) {
-          authors = cleanBookAuthors(splitFilenameAuthors(filenameInfo.author));
-        } else {
-          authors = [];
-        }
+        const extractedAuthors = cleanBookAuthors(metadata.authors);
+        const authors = resolveFilesystemAuthors(
+          metadata.authors,
+          resolvedTitle.derivedAuthor,
+          filenameInfo.author,
+        );
 
         const title = cleanBookTitle(resolvedTitle.title) ||
           cleanBookTitle(filenameInfo.title) ||
@@ -381,25 +497,63 @@ export class FilesystemImporter implements BookImporter {
         const description = cleanBookDescription(metadata.description, title, authors);
 
         const relPath = relative(rootPath, absFilePath).replace(/\\/g, '/');
+        const filesystemWorkKey = makeFilesystemWorkKey(relPath);
+        const physicalFileIdentity = makePhysicalFileIdentity('filesystem', c, relPath);
         const resolvedCoverPath = metadata.coverSavedPath || existingCoverPath;
         const coverFilename = resolvedCoverPath
           ? parsePath(resolvedCoverPath).base
           : undefined;
 
-        const year = metadata.year || resolvedTitle.derivedYear || filenameInfo.year || extractYearFromFilename(basename(absFilePath));
+        const filenameYear = resolvedTitle.derivedYear
+          || filenameInfo.year
+          || extractYearFromFilename(basename(absFilePath));
+        // PDF CreationDate/ModDate describes the file production workflow, not
+        // the publication. It used to override filename evidence and produced
+        // historic junk years such as 1601 in the imported catalogue.
+        const structuredYear = ['epub', 'fb2', 'fbz'].includes(ext) ? metadata.year : undefined;
+        const year = structuredYear || filenameYear;
 
-        // Серия: предпочитаем метаданные экстрактора; из пути добавляем только если нет дубля
+        // A folder is organisation, not a bibliographic series. Keep only a
+        // series explicitly supplied by a structured container.
         const extractorSeries = metadata.series;
-        const pathSeries = extractSeriesFromPath(absFilePath);
-        const series = mergeSeries(extractorSeries, pathSeries);
+        const series = extractorSeries;
 
         // Относительные папки для создания категорий (без имени файла)
         const folderPath = relPath.includes('/') ? relPath.substring(0, relPath.lastIndexOf('/')) : undefined;
+        const structuredContainer = ['epub', 'fb2', 'fbz'].includes(ext);
+        const fieldProvenance = {
+          title: structuredContainer && extractedMetadata?.title ? `${ext}-structured` : resolvedTitle.source,
+          authors: structuredContainer && extractedAuthors.length > 0 ? `${ext}-structured` : 'filename',
+          year: structuredYear ? `${ext}-structured` : filenameYear ? 'filename' : undefined,
+          isbn: extractedMetadata?.isbn ? `${ext}-structured` : undefined,
+          language: extractedMetadata?.language ? `${ext}-extractor` : undefined,
+          publisher: extractedMetadata?.publisher ? `${ext}-extractor` : undefined,
+          series: structuredContainer && extractedMetadata?.series ? `${ext}-structured` : undefined,
+        };
+        const metadataObservation = {
+          extractor: extractedMetadata ? ext : 'filename',
+          observedTitle: extractedMetadata?.title,
+          resolvedTitle: title,
+          observedAuthors: extractedAuthors,
+          // Only structured container metadata and filename evidence can be
+          // publication years. PDF dates are technical provenance and stay in
+          // `technicalDate` below.
+          observedYear: structuredYear || filenameYear,
+          technicalDate: ext === 'pdf' ? extractedMetadata?.date : undefined,
+          isbn: extractedMetadata?.isbn,
+          language: extractedMetadata?.language,
+          publisher: extractedMetadata?.publisher,
+          description: extractedMetadata?.description,
+          series: extractedMetadata?.series,
+          pages: extractedMetadata?.pageCount,
+          fieldProvenance,
+        };
 
         const book: ImportedBook = {
           title,
           authors,
           year,
+          isbn: metadata.isbn,
           description,
           language: metadata.language,
           publisher: metadata.publisher,
@@ -417,6 +571,12 @@ export class FilesystemImporter implements BookImporter {
             fileMtime: Math.floor(stat.mtimeMs / 1000),
             coverFilename,
             folderPath,
+            relativePath: relPath,
+            filesystemWorkKey,
+            physicalFileIdentity,
+            extractedDate: extractedMetadata?.date,
+            technicalPdfDate: ext === 'pdf' ? extractedMetadata?.date : undefined,
+            metadataObservation,
           },
         };
 
@@ -431,26 +591,74 @@ export class FilesystemImporter implements BookImporter {
       }
     };
 
-    // Process in batches of 16 (4 concurrent), yield in original order
+    // Process short discovery windows, keeping order inside a window without
+    // keeping the source tree itself in memory.
     const BATCH = 16;
-    let processed = 0;
+    // Count inspected files, not just yielded books: a language filter is
+    // evaluated only after metadata was read from the file.
+    let inspected = 0;
+    const total = preparedPlan?.totalItems ?? options?.limit ?? 0;
+    let skippedMaterials = 0;
+    let accepted = 0;
+    let pending: FileEntry[] = [];
 
-    for (let i = 0; i < limited.length; i += BATCH) {
-      const batch = limited.slice(i, i + BATCH);
-      const results = await Promise.all(batch.map(processFile));
+    const flush = async (): Promise<Array<ImportedBook | null>> => {
+      if (pending.length === 0) return [];
+      const batch = pending;
+      pending = [];
+      return Promise.all(batch.map(processFile));
+    };
 
+    try {
+      for await (const file of walkBookFiles(rootPath, c.recursive !== false)) {
+        const relPath = relative(rootPath, file.path);
+        if (classifyFilesystemCandidate(relPath).kind === 'material') {
+          skippedMaterials++;
+          continue;
+        }
+        const format = extname(file.path).slice(1).toUpperCase();
+        if (options?.formats && !options.formats.includes(format)) continue;
+        if (options?.limit && accepted >= options.limit) break;
+        accepted++;
+        pending.push(file);
+        if (pending.length < BATCH) continue;
+
+        const results = await flush();
+        for (const book of results) {
+          inspected++;
+          options?.onProgress?.(inspected, total);
+          if (!book) continue;
+          yield book;
+        }
+      }
+
+      const results = await flush();
       for (const book of results) {
+        inspected++;
+        options?.onProgress?.(inspected, total);
         if (!book) continue;
-        processed++;
-        options?.onProgress?.(processed, total);
         yield book;
       }
+      if (skippedMaterials > 0) {
+        options?.onStage?.(`Пропущено вспомогательных файлов: ${skippedMaterials}`);
+      }
+    } finally {
+      await metadataPoolRef.current?.close();
     }
   }
 
   async getFileContent(config: SourceConfig, filePath: string): Promise<Buffer> {
     const c = config as FilesystemSourceConfig;
     return readFileSync(resolveRealPath(c.root_path, filePath));
+  }
+
+  async getFileStream(config: SourceConfig, filePath: string): Promise<FileContentStream> {
+    const c = config as FilesystemSourceConfig;
+    const match = filePath.match(/^fs:\/\/\d+\/(.+)$/);
+    const realPath = match
+      ? resolvePathInRoot(c.root_path, match[1])
+      : filePath;
+    return openLocalFileStream(realPath, match ? c.root_path : undefined);
   }
 
   async getCover(config: SourceConfig, book: ImportedBook): Promise<Buffer | null> {
@@ -463,16 +671,17 @@ export class FilesystemImporter implements BookImporter {
     // Check covers directory for pre-existing cover file
     if (c.covers_path) {
       for (const ext of ['jpg', 'jpeg', 'png', 'webp']) {
-        const coverPath = join(c.covers_path, `${name}.${ext}`);
-        if (existsSync(coverPath)) {
-          return readFileSync(coverPath);
+        const coverPath = runtimeChildPath(c.covers_path, `${name}.${ext}`);
+        if (runtimeFileExists(coverPath)) {
+          return runtimeReadFileSync(coverPath);
         }
       }
     }
 
     // Check main data/covers cache (saved by a previous extraction)
     if (book.md5) {
-      const cachedPath = join(getDataDir(), 'covers', `${book.md5}.jpg`);
+      const coversDir = join(/*turbopackIgnore: true*/ getDataDir(), 'covers');
+      const cachedPath = runtimeChildPath(coversDir, `${book.md5}.jpg`);
       if (existsSync(cachedPath)) {
         return readFileSync(cachedPath);
       }
@@ -495,13 +704,13 @@ export class FilesystemImporter implements BookImporter {
         if (c.covers_path) {
           try {
             if (!existsSync(c.covers_path)) mkdirSync(c.covers_path, { recursive: true });
-            writeFileSync(join(c.covers_path, `${name}.jpg`), coverBuf);
+            writeFileSync(runtimeChildPath(c.covers_path, `${name}.jpg`), coverBuf);
           } catch { /* ignore save error */ }
         } else if (book.md5) {
           try {
-            const coversDir = join(getDataDir(), 'covers');
+            const coversDir = join(/*turbopackIgnore: true*/ getDataDir(), 'covers');
             if (!existsSync(coversDir)) mkdirSync(coversDir, { recursive: true });
-            writeFileSync(join(coversDir, `${book.md5}.jpg`), coverBuf);
+            writeFileSync(runtimeChildPath(coversDir, `${book.md5}.jpg`), coverBuf);
           } catch { /* ignore save error */ }
         }
         return coverBuf;
@@ -522,13 +731,13 @@ export class FilesystemImporter implements BookImporter {
       if (c.covers_path) {
         try {
           if (!existsSync(c.covers_path)) mkdirSync(c.covers_path, { recursive: true });
-          writeFileSync(join(c.covers_path, `${name}.jpg`), coverBuf);
+          writeFileSync(runtimeChildPath(c.covers_path, `${name}.jpg`), coverBuf);
         } catch { /* ignore save error */ }
       } else if (book.md5) {
         try {
-          const coversDir = join(getDataDir(), 'covers');
+          const coversDir = join(/*turbopackIgnore: true*/ getDataDir(), 'covers');
           if (!existsSync(coversDir)) mkdirSync(coversDir, { recursive: true });
-          writeFileSync(join(coversDir, `${book.md5}.jpg`), coverBuf);
+          writeFileSync(runtimeChildPath(coversDir, `${book.md5}.jpg`), coverBuf);
         } catch { /* ignore save error */ }
       }
 

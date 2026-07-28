@@ -1,7 +1,8 @@
 import type { SourceConfig, MysqlSourceConfig } from '@/types/library';
-import type { BookImporter, ImportedBook, ValidationResult, ScanOptions } from './types';
-import { existsSync, readFileSync } from 'fs';
-import { join } from 'path';
+import type { BookImporter, ImportedBook, ValidationResult, ScanOptions, FileContentStream } from './types';
+import { openLocalFileStream, resolvePathInRoot } from './fileStreaming';
+import { readFileSync } from 'fs';
+import { runtimeChildPath, runtimeFileExists, runtimeReadFileSync } from '@/libs/runtimeFileAccess';
 
 /**
  * Library Genesis importer — reads from MariaDB libgen database.
@@ -86,12 +87,17 @@ export class LibgenImporter implements BookImporter {
     // Count
     log('counting books...');
     const [countRows] = await conn.execute('SELECT COUNT(*) as cnt FROM updated') as any;
-    const total = options?.limit ? Math.min(countRows[0].cnt, options.limit) : countRows[0].cnt;
+    const hasFilters = Boolean(options?.languages?.length || options?.formats?.length);
+    const total = options?.limit && !hasFilters
+      ? Math.min(countRows[0].cnt, options.limit)
+      : countRows[0].cnt;
     log(`всего в БД: ${countRows[0].cnt.toLocaleString()}, к импорту: ${total.toLocaleString()}`);
+    options?.onProgress?.(0, total);
 
     const BATCH = 5000;
     let lastId = 0;
     let processed = 0;
+    let inspected = 0;
     let batchNum = 0;
 
     log('starting batch scan...');
@@ -119,6 +125,8 @@ export class LibgenImporter implements BookImporter {
       if (bookRows.length === 0) break;
 
       for (const row of bookRows) {
+        inspected++;
+        options?.onProgress?.(Math.min(inspected, total), total);
         // Language filter
         const language = (row.Language || '').toLowerCase();
         if (options?.languages && language) {
@@ -203,7 +211,6 @@ export class LibgenImporter implements BookImporter {
         };
 
         processed++;
-        options?.onProgress?.(processed, total);
 
         yield book;
       }
@@ -227,10 +234,19 @@ export class LibgenImporter implements BookImporter {
     // Virtual path: libgen://sourceId/MD5.format
     const match = filePath.match(/^libgen:\/\/\d+\/(.+)$/);
     if (match) {
-      return readFileSync(join(c.books_path, match[1]));
+      return readFileSync(resolvePathInRoot(c.books_path, match[1]));
     }
     // Backward compat: real path stored before virtual paths were introduced
     return readFileSync(filePath);
+  }
+
+  async getFileStream(config: SourceConfig, filePath: string): Promise<FileContentStream> {
+    const c = config as MysqlSourceConfig;
+    const match = filePath.match(/^libgen:\/\/\d+\/(.+)$/);
+    const realPath = match
+      ? resolvePathInRoot(c.books_path, match[1])
+      : filePath;
+    return openLocalFileStream(realPath, match ? c.books_path : undefined);
   }
 
   async getCover(config: SourceConfig, book: ImportedBook): Promise<Buffer | null> {
@@ -241,9 +257,9 @@ export class LibgenImporter implements BookImporter {
     if (!md5) return null;
 
     for (const ext of ['jpg', 'jpeg', 'png']) {
-      const coverPath = join(c.covers_path, `${md5}.${ext}`);
-      if (existsSync(coverPath)) {
-        return readFileSync(coverPath);
+      const coverPath = runtimeChildPath(c.covers_path, `${md5}.${ext}`);
+      if (runtimeFileExists(coverPath)) {
+        return runtimeReadFileSync(coverPath);
       }
     }
 
